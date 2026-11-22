@@ -60,6 +60,113 @@ pub fn route_scroll_to(_window: WindowHandle) -> AppResult<()> {
     Ok(())
 }
 
+/// 最近一次发合成滚轮的时刻：全局监听收到的滚轮落在这之后一小段时间里，就当是我们自己发的
+/// （`NSEvent` 上看不出事件来源；拿 CGEvent 的来源字段要再开一组绑定，时间窗够用了）
+static LAST_SYNTH_SCROLL: parking_lot::Mutex<Option<std::time::Instant>> =
+    parking_lot::Mutex::new(None);
+/// 合成滚轮发出后多久内收到的滚轮算我们自己的。事件从发出到全局监听收到一般只要几毫秒，
+/// 留宽一些给主线程忙的时候；这期间用户恰好也滚了一下的话，下一下就能认出来
+const SYNTH_SCROLL_WINDOW: Duration = Duration::from_millis(200);
+/// 一步拆成每份最多这么多点、间隔一点发：一次给太大的量有的程序会截断，分开发也更像真人滚
+const SCROLL_CHUNK_PT: i32 = 40;
+
+/// 刚刚发过合成滚轮（见 `LAST_SYNTH_SCROLL`）
+pub(super) fn recently_scrolled() -> bool {
+    LAST_SYNTH_SCROLL
+        .lock()
+        .is_some_and(|t| t.elapsed() <= SYNTH_SCROLL_WINDOW)
+}
+
+/// 发合成滚轮要「辅助功能」权限。`prompt`：没有的话弹系统的授权引导
+pub fn can_synthesize_scroll(prompt: bool) -> bool {
+    if permissions::accessibility_granted() {
+        return true;
+    }
+    if prompt {
+        permissions::request_accessibility();
+    }
+    false
+}
+
+/// 长截图自动滚动：在屏幕物理坐标 `at` 处滚 `delta`（像素单位，负数 = 往下看）。
+/// 鼠标指针在 `region`（选区）里就直接在指针处滚，否则把事件的位置设成 `at` —— 滚轮事件按
+/// 事件位置找窗口；系统会顺带把指针挪过去，滚完放回原处（看起来指针不动）。
+pub fn synthesize_scroll(
+    at: (i32, i32),
+    region: crate::platform::PhysicalRect,
+    delta: i32,
+) -> AppResult<()> {
+    if !permissions::accessibility_granted() {
+        return Err(AppError::msg(
+            "需要「辅助功能」权限：系统设置 → 隐私与安全性 → 辅助功能，打开 DATO OCR 后重试",
+        ));
+    }
+    let inside = cursor_position().is_some_and(|(x, y)| region.contains_point(x, y));
+    // 指针不在选区里时：带位置的滚轮事件发出去，系统会把指针一起挪到那个位置（实测如此），
+    // 滚完要放回原处
+    let restore = if inside { None } else { window_enum::cursor_point() };
+    let location = if inside {
+        window_enum::cursor_point()
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        let screens = geometry::screens();
+        geometry::rect_to_points_in(&screens, crate::platform::PhysicalRect::new(at.0, at.1, 1, 1))
+            .origin
+    });
+    let sign = delta.signum();
+    let mut left = delta.abs();
+    let mut phase = ffi::kCGScrollPhaseBegan;
+    while left > 0 {
+        let part = left.min(SCROLL_CHUNK_PT);
+        left -= part;
+        post_scroll(location, part * sign, phase)?;
+        phase = ffi::kCGScrollPhaseChanged;
+        if left > 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // 像触控板那样收个尾：一步滚完就结束这一段手势，下一步重新开始
+    post_scroll(location, 0, ffi::kCGScrollPhaseEnded)?;
+    if let Some(back) = restore {
+        // SAFETY: 纯调用，参数是值。
+        unsafe {
+            ffi::CGWarpMouseCursorPosition(back);
+            ffi::CGAssociateMouseAndMouseCursorPosition(1);
+        }
+    }
+    *LAST_SYNTH_SCROLL.lock() = Some(std::time::Instant::now());
+    Ok(())
+}
+
+/// 发一个像素单位的滚轮事件。必须带滚动阶段（开始 / 进行 / 结束）：不带阶段的连续滚动事件，
+/// 新版 macOS 上网页（Safari、本程序自己的 WebView）一概不理，自动滚动会"滚不动"
+fn post_scroll(location: ffi::CGPoint, delta: i32, phase: i64) -> AppResult<()> {
+    *LAST_SYNTH_SCROLL.lock() = Some(std::time::Instant::now());
+    // SAFETY: 事件在本段内创建、发送、释放。
+    unsafe {
+        let e = ffi::CGEventCreateScrollWheelEvent2(
+            std::ptr::null_mut(),
+            ffi::kCGScrollEventUnitPixel,
+            1,
+            delta,
+            0,
+            0,
+        );
+        if e.is_null() {
+            return Err(AppError::msg("创建滚轮事件失败"));
+        }
+        ffi::CGEventSetLocation(e, location);
+        // 不带修饰键：用户手上按着 ⌘ / ⌥ 时滚轮会变成缩放、横滚
+        ffi::CGEventSetFlags(e, 0);
+        ffi::CGEventSetIntegerValueField(e, ffi::kCGScrollWheelEventScrollPhase, phase);
+        ffi::CGEventPost(ffi::kCGSessionEventTap, e);
+        ffi::CFRelease(e.cast_const());
+    }
+    Ok(())
+}
+
 /// 发 ⌘+某键。事件上只带 ⌘ 这一个修饰键标志，用户手上还按着的 ⌥（刚按完 ⌥V）不会混进去。
 ///
 /// ⌘ 本身也要按下、松开各发一次：只在那个键上打"带着 ⌘"的标志的话，系统记的合成按键状态里 ⌘ 就一直
@@ -186,13 +293,37 @@ pub fn debug_wheel(at: (f64, f64), count: u32, delta: i32, units: u32, every_ms:
                 }
             }
             let delta = if std::env::var_os("CHENOCR_WHEEL_VARY").is_some() { delta * (1 + (k as i32 * 7) % 12) } else { delta };
-            let e = ffi::CGEventCreateScrollWheelEvent2(std::ptr::null_mut(), units, 1, delta, 0, 0);
+            // units 的十位以上是试验开关（排查合成滚轮不生效用）：1 设事件位置、2 用 HID 状态的来源、
+            // 4 发到 HID 层、8 标成连续滚动、16 带滚动阶段（开始 / 进行 / 结束）。
+            // 新版 macOS 上网页只认带滚动阶段的：要真的滚动起来，units 用 160（像素 + 阶段）
+            let variant = units / 10;
+            let source = if variant & 2 != 0 { ffi::CGEventSourceCreate(1) } else { std::ptr::null_mut() };
+            let e = ffi::CGEventCreateScrollWheelEvent2(source, units % 10, 1, delta, 0, 0);
             if e.is_null() {
                 return Err(AppError::msg("建不出滚轮事件"));
             }
             ffi::CGEventSetFlags(e, 0);
-            ffi::CGEventPost(ffi::kCGSessionEventTap, e);
+            if variant & 1 != 0 {
+                ffi::CGEventSetLocation(e, ffi::CGPoint::new(at.0, at.1));
+            }
+            if variant & 8 != 0 {
+                ffi::CGEventSetIntegerValueField(e, 88, 1);
+            }
+            if variant & 16 != 0 {
+                let phase = if k == 0 {
+                    ffi::kCGScrollPhaseBegan
+                } else if k + 1 == count {
+                    ffi::kCGScrollPhaseEnded
+                } else {
+                    ffi::kCGScrollPhaseChanged
+                };
+                ffi::CGEventSetIntegerValueField(e, ffi::kCGScrollWheelEventScrollPhase, phase);
+            }
+            ffi::CGEventPost(if variant & 4 != 0 { 0 } else { ffi::kCGSessionEventTap }, e);
             ffi::CFRelease(e.cast_const());
+            if !source.is_null() {
+                ffi::CFRelease(source.cast_const());
+            }
             std::thread::sleep(Duration::from_millis(every_ms));
         }
     }

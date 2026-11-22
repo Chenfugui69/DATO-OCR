@@ -11,13 +11,14 @@ import { useTranslation } from 'react-i18next';
 
 import { useEvent } from '@/lib/events';
 import { useElementSize } from '@/lib/hooks';
-import { editor } from '@/lib/ipc';
+import { editor, redact as redactIpc } from '@/lib/ipc';
 import { shotUrl } from '@/lib/platform';
 import { useSettings } from '@/lib/settings';
 import { DEFAULT_GROUPS, MID_ACTIONS, TAIL_ACTIONS, type EditorAction, type EditorDoc } from '@/lib/types';
 import { Spinner } from '@/ui/controls';
 import { notify } from '@/ui/overlays';
 import { TitleBar } from '@/ui/TitleBar';
+import { cancelRedact, runRedact, useRedactBusy } from '@/views/annotate/autoRedact';
 import { AnnotationEngine, toolOf } from '@/views/annotate/engine';
 import { BRUSH_RANGE, defaultToolOptions, PEN_RANGE, watermarkOf, type Tool, type ToolOptions } from '@/views/annotate/model';
 import { saveTemplate } from '@/views/annotate/templates';
@@ -38,7 +39,9 @@ export default function EditorView() {
   const cfg = useSettings()?.capture;
   const groups = cfg?.toolbarGroups ?? DEFAULT_GROUPS;
   // 这些只在截图时有用（编辑一张已有的图没有长截图、录制、识别选区）；组里全是这些的组也就不显示了
-  const editorHidden = [...(cfg?.toolbarHidden ?? []), ...CAPTURE_ONLY];
+  // 没设置上传接口：上传按钮也不放出来
+  const editorHidden = [...(cfg?.toolbarHidden ?? []), ...CAPTURE_ONLY, ...(cfg?.upload?.endpoint?.trim() ? [] : ['upload'])];
+  const redacting = useRedactBusy();
   useEngineVersion(engine);
   const [doc, setDoc] = useState<EditorDoc | null>(null);
   const [tool, setTool] = useState<Tool | null>(null);
@@ -60,28 +63,78 @@ export default function EditorView() {
   const committed = useRef<HTMLCanvasElement>(null);
   const drafting = useRef<HTMLCanvasElement>(null);
 
-  const adopt = useCallback((d: EditorDoc | null) => {
-    engine.reset();
-    setDoc(d);
-    setReady(false);
-    setShown(false);
-    setTool(null);
-    if (!d) return;
-    engine.setClip({ x: 0, y: 0, width: d.width, height: d.height });
-    fetch(shotUrl(d.imageId))
-      .then((r) => r.blob())
-      .then((b) => createImageBitmap(b, { colorSpaceConversion: 'none' }))
-      .then((bitmap) => {
-        engine.setBackdrop({ pixels: bitmapSource(bitmap), bitmap });
-        setReady(true);
-      })
-      .catch(notify.error);
+  /** 当前这张图解码出来的位图：换图、关窗时要 close()，不然整张图（长图几百兆）一直占着内存 */
+  const bitmapRef = useRef<ImageBitmap | null>(null);
+  /** 每换一次图加一：图还没解码完又换了 / 关了，迟到的位图直接丢掉 */
+  const generation = useRef(0);
+
+  /** 放掉当前的位图：先从引擎上摘下来（关掉的位图再画会抛错），再 close */
+  const dropBitmap = useCallback(() => {
+    engine.setBackdrop({ pixels: null, bitmap: null });
+    bitmapRef.current?.close();
+    bitmapRef.current = null;
   }, []);
+
+  const adopt = useCallback(
+    (d: EditorDoc | null) => {
+      const gen = ++generation.current;
+      // 换图了：上一张还在识字的自动打码结果不要了
+      cancelRedact(true);
+      engine.reset();
+      dropBitmap();
+      setDoc(d);
+      setReady(false);
+      setShown(false);
+      setTool(null);
+      if (!d) return;
+      engine.setClip({ x: 0, y: 0, width: d.width, height: d.height });
+      fetch(shotUrl(d.imageId))
+        .then((r) => r.blob())
+        .then((b) => createImageBitmap(b, { colorSpaceConversion: 'none' }))
+        .then((bitmap) => {
+          if (gen !== generation.current) {
+            bitmap.close();
+            return;
+          }
+          bitmapRef.current = bitmap;
+          engine.setBackdrop({ pixels: bitmapSource(bitmap), bitmap });
+          setReady(true);
+        })
+        .catch(notify.error);
+    },
+    [dropBitmap],
+  );
 
   useEffect(() => {
     editor.current().then(adopt).catch(notify.error);
   }, [adopt]);
   useEvent('editor-open', adopt);
+
+  // 关窗只是隐藏（后端 editor::close 把图从图库里删了、窗口留着下次用），页面里的位图和两块画布却还在。
+  // 后端关窗时不通知页面，这里看页面变成不可见、且窗口确实是被藏起来了（不是最小化、不是被别的窗口挡住）
+  // 才释放；下次打开会随 editor-open 重新加载
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState !== 'hidden') return;
+      const gen = generation.current;
+      const win = getCurrentWindow();
+      void Promise.all([win.isVisible(), win.isMinimized()])
+        .then(([visible, minimized]) => {
+          // 查的这一会儿又打开了新图 / 又显示出来了：不动
+          if (visible || minimized || gen !== generation.current || document.visibilityState !== 'hidden') return;
+          adopt(null);
+          for (const c of [committed.current, drafting.current]) {
+            if (!c) continue;
+            c.width = 0;
+            c.height = 0;
+          }
+        })
+        .catch(() => undefined);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [adopt]);
+  useEffect(() => dropBitmap, [dropBitmap]);
 
   // 默认按物理像素 1:1 显示（150% 屏上就是截图时看到的样子），宽了再缩小
   const dpr = window.devicePixelRatio;
@@ -183,9 +236,26 @@ export default function EditorView() {
     }
   }, [doc, finish, t]);
 
+  /** 自动打码：认原图里的字（不含已画的标注），手机号、邮箱这些原地盖上矩形马赛克；再点一下取消 */
+  const autoRedact = () => {
+    if (!doc) return;
+    const gen = generation.current;
+    void runRedact({
+      engine,
+      fetch: () => redactIpc.editorBlocks(doc.id),
+      kinds: cfg?.redactKinds,
+      clip: { x: 0, y: 0, width: doc.width, height: doc.height },
+      scale: engine.scale,
+      mosaic: options.mosaic,
+      blurReady: () => ready,
+      stillValid: () => gen === generation.current,
+    });
+  };
+
   const onAction = (id: ActionId) => {
     if (id === 'cancel') void getCurrentWindow().close();
     else if (id === 'done') void done();
+    else if (id === 'redact') autoRedact();
     else if (id !== 'longshot' && id !== 'record' && id !== 'undo' && id !== 'qr' && id !== 'table' && id !== 'formula') void finish(id);
   };
 
@@ -337,6 +407,8 @@ export default function EditorView() {
             group={groups.find((g) => g.id === openGroup)!}
             tool={tool}
             hidden={editorHidden}
+            disabledActions={{ redact: !ready && !redacting }}
+            busyActions={redacting ? { redact: t('redact.busy') } : undefined}
             onTool={(next) => {
               if (engine.text) engine.commitText();
               engine.select(null);
@@ -388,7 +460,8 @@ export default function EditorView() {
           actions={[cfg?.toolbarActions?.length ? cfg.toolbarActions : MID_ACTIONS, cfg?.toolbarOrder?.length ? cfg.toolbarOrder : TAIL_ACTIONS]}
           onAction={onAction}
           disabledTools={{ mosaic: !ready }}
-          disabledActions={{ done: busy, save: busy }}
+          disabledActions={{ done: busy, save: busy, upload: busy, redact: !ready && !redacting }}
+          busyActions={redacting ? { redact: t('redact.busy') } : undefined}
         />
       </footer>
     </div>

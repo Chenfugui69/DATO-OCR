@@ -49,6 +49,7 @@ import { ORB_COLORS, WaterOrb } from '@/views/clipboard-panel/WaterOrb';
 import '@/views/clipboard-panel/orb.css';
 import { FrameStyleRows } from './FrameStyleRows';
 import { ToolbarOrder } from './ToolbarOrder';
+import { CaptureRedactUpload } from './CaptureRedactUpload';
 import { Group, Row, SettingsSectionContext } from './settingsParts';
 import { StorageCleanRows } from './StorageClean';
 import { TranslateSettingsGroups } from './TranslateSettings';
@@ -163,7 +164,8 @@ export function SettingsPage({ section }: { section: string | null }) {
     const shown = toDefault ? (info.data?.defaultDataDir ?? '') : `${dir!.replace(/[\\/]+$/, '')}${isMac ? '/' : '\\'}DATO OCR`;
     const ok = await confirmDialog({
       title: t('settings.storage.moveTitle', { path: /[\\/]DATO OCR$/.test(dir ?? '') ? dir : shown }),
-      body: t('settings.storage.moveBody'),
+      // 搬的时候一个窗口都没有，数据多时用户以为卡死会强退：先说清楚要搬多少、要等、别强退
+      body: `${t('settings.storage.moveBody')} ${t('settings.storage.moveWait', { size: info.data ? formatBytes(info.data.dataBytes) : '…' })}`,
       confirmLabel: t('settings.storage.moveConfirm'),
     });
     if (!ok) return;
@@ -281,6 +283,39 @@ export function SettingsPage({ section }: { section: string | null }) {
             </Row>
             <Row title={t('settings.general.offline')} desc={t('settings.general.offlineDesc')}>
               <Switch checked={settings.general.offlineMode} onChange={(v) => set((d) => void (d.general.offlineMode = v))} />
+            </Row>
+            {/* 导出 / 导入设置：对话框由后端弹、路径不经过页面；密钥在数据库里，不会被导出 */}
+            <Row title={t('settings.general.exportSettings')} desc={t('settings.general.exportSettingsDesc')}>
+              <Button
+                size="sm"
+                onClick={() =>
+                  void system
+                    .exportSettings()
+                    .then((path) => path && notify.success(t('settings.general.exportDone', { path })))
+                    .catch(notify.error)
+                }
+              >
+                {t('settings.general.exportButton')}
+              </Button>
+            </Row>
+            <Row title={t('settings.general.importSettings')} desc={t('settings.general.importSettingsDesc')}>
+              <Button
+                size="sm"
+                onClick={() =>
+                  void system
+                    .importSettings()
+                    .then((next) => {
+                      if (!next) return;
+                      // 后端已经发了 settings-changed；这里再直接换上，免得事件晚到时界面先显示旧值
+                      useSettingsStore.setState({ settings: next });
+                      void qc.invalidateQueries({ queryKey: ['hotkeys'] });
+                      notify.success(t('settings.general.importDone'));
+                    })
+                    .catch(notify.error)
+                }
+              >
+                {t('settings.general.importButton')}
+              </Button>
             </Row>
           </Group>
 
@@ -456,6 +491,9 @@ export function SettingsPage({ section }: { section: string | null }) {
             </Row>
           </Group>
 
+          {/* 截图下面的两小节：自动打码识别哪几类、截图上传（图床） */}
+          <CaptureRedactUpload settings={settings} set={set} />
+
           <Group id="record" title={t('settings.section.record')}>
             <Row title={t('settings.record.gifResolution')} desc={t('settings.record.gifResolutionDesc')}>
               <Segmented
@@ -573,6 +611,16 @@ export function SettingsPage({ section }: { section: string | null }) {
                 value={String(settings.longshot.maxHeight)}
                 options={['8000', '16000', '32000'].map((v) => ({ value: v, label: `${Number(v).toLocaleString()} px` }))}
                 onChange={(v) => set((d) => void (d.longshot.maxHeight = Number(v)))}
+              />
+            </Row>
+            <Row title={t('settings.longshot.autoScroll')} desc={t('settings.longshot.autoScrollDesc')}>
+              <Switch checked={settings.longshot.autoScroll} onChange={(v) => set((d) => void (d.longshot.autoScroll = v))} />
+            </Row>
+            <Row title={t('settings.longshot.autoSpeed')}>
+              <Segmented
+                value={settings.longshot.autoScrollSpeed}
+                options={(['slow', 'medium', 'fast'] as const).map((v) => ({ value: v, label: t(`settings.longshot.autoSpeedOpt.${v}`) }))}
+                onChange={(v) => set((d) => void (d.longshot.autoScrollSpeed = v))}
               />
             </Row>
           </Group>
@@ -755,9 +803,24 @@ export function SettingsPage({ section }: { section: string | null }) {
                 />
               </>
             </Row>
-            <Row title={t('settings.clipboard.respectPrivacy')} desc={t('settings.clipboard.respectPrivacyDesc')}>
-              <Switch checked={cb.respectPrivacyFlag} onChange={(v) => set((d) => void (d.clipboard.respectPrivacyFlag = v))} />
+            {/* 密码管理器标了"别记录"的内容：三选一，下面一行写清这一档具体怎么处理 */}
+            <Row title={t('settings.clipboard.privacyMode')} desc={`${t('settings.clipboard.privacyModeDesc')} ${t(`settings.clipboard.privacyOptDesc.${cb.privacyMode}`)}`}>
+              <Segmented
+                value={cb.privacyMode}
+                options={(['record', 'protect', 'skip'] as const).map((v) => ({ value: v, label: t(`settings.clipboard.privacyOpt.${v}`) }))}
+                onChange={(v) => set((d) => void (d.clipboard.privacyMode = v))}
+              />
             </Row>
+            {cb.privacyMode === 'protect' && (
+              <Row title={t('settings.clipboard.privacyExpire')} desc={t('settings.clipboard.privacyExpireDesc')}>
+                <Select
+                  value={['0', '1', '5', '10', '30', '60'].includes(String(cb.privacyExpireMins)) ? String(cb.privacyExpireMins) : '10'}
+                  width={120}
+                  options={['1', '5', '10', '30', '60', '0'].map((v) => ({ value: v, label: t(`settings.clipboard.privacyExpireOpt.${v}`) }))}
+                  onChange={(v) => set((d) => void (d.clipboard.privacyExpireMins = Number(v)))}
+                />
+              </Row>
+            )}
             <Row title={t('settings.clipboard.blacklist')} desc={t('settings.clipboard.blacklistDesc')}>
               <Switch checked={cb.useBlacklist} onChange={(v) => set((d) => void (d.clipboard.useBlacklist = v))} />
             </Row>
@@ -826,7 +889,7 @@ export function SettingsPage({ section }: { section: string | null }) {
           </Group>
 
           <Group id="hotkeys" title={t('settings.section.hotkeys')} note={t('settings.hotkeys.note')}>
-            {(['capture', 'instant', 'longshot', 'ocr', 'clipboard', 'translate', 'inputTranslate', 'ai', 'pinClipboard'] as HotkeyAction[]).map((a) => {
+            {(['capture', 'instant', 'longshot', 'ocr', 'clipboard', 'translate', 'inputTranslate', 'ai', 'pinClipboard', 'pasteNext'] as HotkeyAction[]).map((a) => {
               const status = hk(a);
               return (
                 <Row key={a} title={t(`settings.hotkeys.${a}`)} desc={status && !status.ok ? <span className="set-row__error">{status.error}</span> : undefined}>
@@ -842,7 +905,7 @@ export function SettingsPage({ section }: { section: string | null }) {
                   // 默认热键每个平台一套，由 Rust 那边给
                   void system
                     .defaultHotkeys()
-                    .then((defaults) => set((d) => void (d.hotkeys = { ...d.hotkeys, ...defaults, ai: d.hotkeys.ai, pinClipboard: d.hotkeys.pinClipboard, inputTranslate: d.hotkeys.inputTranslate })))
+                    .then((defaults) => set((d) => void (d.hotkeys = { ...d.hotkeys, ...defaults, ai: d.hotkeys.ai, pinClipboard: d.hotkeys.pinClipboard, inputTranslate: d.hotkeys.inputTranslate, pasteNext: d.hotkeys.pasteNext })))
                     .catch(notify.error)
                 }
               >
@@ -999,6 +1062,12 @@ export function SettingsPage({ section }: { section: string | null }) {
               </div>
             </div>
             <Row title={t('settings.about.credits')} desc="Tauri · React · xcap · RapidOCR · SQLite · Lucide · Radix UI" />
+            {/* 把"看过引导"清掉，主窗口（MainView）就会把引导重新盖上来 */}
+            <Row title={t('settings.about.onboarding')} desc={t('settings.about.onboardingDesc')}>
+              <Button size="sm" onClick={() => set((d) => void (d.general.onboarded = false))}>
+                {t('settings.about.onboardingButton')}
+              </Button>
+            </Row>
             <Row title={t('settings.about.quit')}>
               <Button size="sm" onClick={() => void system.quit()}>
                 {t('settings.about.quitButton')}

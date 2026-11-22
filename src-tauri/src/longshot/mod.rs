@@ -1,4 +1,5 @@
-//! 长截图（规格 03）：**只做手动滚动**（铁律 5）。
+//! 长截图（规格 03）：默认手动滚动（铁律 5）；**自动滚动是可选的**（设置里的开关，或者这次长截图
+//! 里点提示条上的按钮），见 `auto` 模块和下面的 `auto_step`。
 //!
 //! 框好区域后，遮罩变成鼠标穿透、底图隐藏，露出真实桌面；用户自己滚动滚轮。全局低级
 //! 钩子听到滚轮就开始**连续拍**（一轮滚动），每一帧都交给拼接器跟踪位移，所以可以一口气
@@ -11,7 +12,13 @@
 //! 连续拍下来的帧绝大多数只用来跟踪，拼接器说要留的（长图用得上的）才存：原图存在临时
 //! 目录（每帧几 MB，全放内存会超过 200MB 的增长上限），只在最终合成时读回；预览用的是
 //! 这些帧的缩略图。
+//!
+//! 自动滚动也跑在采集线程里：发一步合成滚轮（不握锁），然后走和手动一样的 `round` 连续拍、
+//! 跟踪、拼接，停稳后看这一步滚了多少、长图长没长，交给 `auto::Planner` 决定下一步。用户自己
+//! 滚了滚轮、按了任意键（空格就是暂停键）、在界面以外点了一下，都立刻停下回到手动；钩子能认出
+//! 我们自己发的合成滚轮，不会把自己打断。
 
+pub mod auto;
 pub mod stitch;
 
 use std::path::PathBuf;
@@ -48,6 +55,21 @@ impl LongshotState {
     pub fn is_active(&self) -> bool {
         self.active.lock().is_some()
     }
+
+    /// 长截图在进行、采集线程却超过 `max` 没动（系统抓屏卡住不返回之类）
+    pub fn stalled(&self, max: Duration) -> bool {
+        self.active
+            .lock()
+            .as_ref()
+            .is_some_and(|a| a.beat.elapsed() >= max)
+    }
+
+    /// 采集线程报个平安
+    fn beat(&self) {
+        if let Some(a) = self.active.lock().as_mut() {
+            a.beat = Instant::now();
+        }
+    }
 }
 
 struct Active {
@@ -80,8 +102,37 @@ struct Active {
     target: Option<crate::platform::WindowHandle>,
     /// 截图时前台程序名（只采到一帧、按普通截图出图时记进截图库）
     source_app: Option<String>,
+    /// 采集线程最近一次跑过一圈的时刻（见 `LongshotState::stalled`）
+    beat: Instant,
+    /// 自动滚动开着（含等着开始的那一会儿）。按钮、用户打断、到底都改这个，采集线程据此开停
+    auto_on: bool,
+    /// 新的开始请求，采集线程取走后开始一轮自动滚动
+    auto_request: Option<AutoRequest>,
     _hook: InputHookGuard,
 }
+
+struct AutoRequest {
+    /// 等多久再滚第一步
+    delay: Duration,
+    /// 没有权限时弹系统的授权引导（用户点按钮开的才弹，设置里自动开的不每次都弹）
+    prompt: bool,
+}
+
+/// 自动滚动开了 / 停了，报给界面。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoEvent {
+    pub running: bool,
+    /// 开了但还要等这么久才滚第一步（毫秒）
+    pub delay_ms: u64,
+    /// 停下的原因：user | bottom | noeffect | lost | full | permission | error
+    pub reason: Option<&'static str>,
+}
+
+/// 设置里开了自动滚动：进入长截图后先等这么久再滚，让用户看清选区、来得及按空格取消
+const AUTO_START_DELAY: Duration = Duration::from_millis(1200);
+/// 点按钮开的：稍等一下（鼠标还停在按钮上的话一直等到它移开，见 `worker`）
+const AUTO_BUTTON_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +229,12 @@ pub fn start(
         interactive: false,
         target: None,
         source_app: session.source_app.clone(),
+        beat: Instant::now(),
+        auto_on: settings.auto_scroll,
+        auto_request: settings.auto_scroll.then_some(AutoRequest {
+            delay: AUTO_START_DELAY,
+            prompt: false,
+        }),
         _hook: hook,
     });
     tracing::info!(session = session.id, ?local, "长截图开始");
@@ -215,9 +272,10 @@ pub fn start(
 
     let worker_app = app.clone();
     let quiet = Duration::from_millis(settings.scroll_debounce_ms);
+    let speed = auto::Speed::parse(&settings.auto_scroll_speed);
     std::thread::Builder::new()
         .name("longshot".into())
-        .spawn(move || worker(worker_app, rx, quiet))?;
+        .spawn(move || worker(worker_app, rx, quiet, speed))?;
     Ok(())
 }
 
@@ -241,7 +299,7 @@ enum Flow {
     Stop,
 }
 
-fn worker(app: AppHandle, rx: Receiver<HookEvent>, quiet: Duration) {
+fn worker(app: AppHandle, rx: Receiver<HookEvent>, quiet: Duration, speed: auto::Speed) {
     // 等底图隐藏、遮罩换好界面再拍第一帧
     std::thread::sleep(Duration::from_millis(180));
     if let Some(frame) = grab(&app) {
@@ -251,13 +309,35 @@ fn worker(app: AppHandle, rx: Receiver<HookEvent>, quiet: Duration) {
     // 连续抓屏的会话一进来就开好：等第一下滚轮再开的话，开的那一百来毫秒里页面已经滚走了，
     // 用力一拨就直接跟丢
     let recorder = start_recorder(&app);
+    let mut run: Option<AutoRun> = None;
     loop {
         if !state(&app).longshot.is_active() {
             break;
         }
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        state(&app).longshot.beat();
+        sync_auto(&app, &mut run, speed);
+        let mut timeout = Duration::from_millis(250);
+        if let Some(r) = run.as_mut() {
+            let now = Instant::now();
+            if now < r.next_at {
+                timeout = (r.next_at - now).min(Duration::from_millis(100));
+            } else if pointer_on_ui(&app) {
+                // 鼠标在提示条 / 预览条上时遮罩不穿透，滚轮会落在遮罩上：等它移开
+                timeout = Duration::from_millis(50);
+            } else {
+                if auto_step(&app, &rx, recorder.as_ref(), r) == Flow::Stop {
+                    break;
+                }
+                continue;
+            }
+        }
+        match rx.recv_timeout(timeout) {
+            // 自动滚动自己发的，那一步的 `round` 已经收过了；晚到的不用管
+            Ok(HookEvent::Wheel { injected: true, .. }) => {}
             Ok(HookEvent::Wheel { .. }) => {
-                if round(&app, &rx, recorder.as_ref(), quiet) == Flow::Stop {
+                // 用户自己滚了：自动滚动（包括还在等着开始的）让位
+                stop_auto(&app, "user");
+                if round(&app, &rx, recorder.as_ref(), quiet, false).flow == Flow::Stop {
                     break;
                 }
             }
@@ -270,6 +350,205 @@ fn worker(app: AppHandle, rx: Receiver<HookEvent>, quiet: Duration) {
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    // 钩子卸载时也会复位；这里先放掉，免得收尾那一会儿空格还被吞
+    platform::set_longshot_space_capture(false);
+}
+
+/// 采集线程手里的一轮自动滚动。
+struct AutoRun {
+    planner: auto::Planner,
+    speed: auto::Speed,
+    /// 到这个时刻再滚下一步
+    next_at: Instant,
+    /// 选区中心、选区（屏幕物理坐标）：滚轮发到这里
+    at: (i32, i32),
+    region: PhysicalRect,
+    /// 已经滚过几步（第一步时再报一次"在滚"，界面晚挂上也能收到）
+    steps: u32,
+}
+
+/// 界面点了自动滚动的开始 / 暂停。
+pub fn set_auto(app: &AppHandle, on: bool) {
+    if !on {
+        stop_auto(app, "user");
+        return;
+    }
+    let st = state(app);
+    let mut guard = st.longshot.active.lock();
+    let Some(a) = guard.as_mut() else { return };
+    if a.auto_on && a.auto_request.is_none() {
+        // 已经在滚了
+        return;
+    }
+    a.auto_on = true;
+    a.auto_request = Some(AutoRequest {
+        delay: AUTO_BUTTON_DELAY,
+        prompt: true,
+    });
+}
+
+/// 停下自动滚动（用户打断、到底、跟丢……）。没开着就什么都不做。
+fn stop_auto(app: &AppHandle, reason: &'static str) {
+    let was = {
+        let st = state(app);
+        let mut guard = st.longshot.active.lock();
+        let Some(a) = guard.as_mut() else { return };
+        a.auto_request = None;
+        std::mem::replace(&mut a.auto_on, false)
+    };
+    if was {
+        platform::set_longshot_space_capture(false);
+        tracing::info!(reason, "长截图：自动滚动停了");
+        let _ = app.emit(
+            events::LONGSHOT_AUTO,
+            AutoEvent {
+                running: false,
+                delay_ms: 0,
+                reason: Some(reason),
+            },
+        );
+    }
+}
+
+fn auto_running(app: &AppHandle) -> bool {
+    state(app)
+        .longshot
+        .active
+        .lock()
+        .as_ref()
+        .is_some_and(|a| a.auto_on)
+}
+
+fn pointer_on_ui(app: &AppHandle) -> bool {
+    state(app)
+        .longshot
+        .active
+        .lock()
+        .as_ref()
+        .is_some_and(|a| a.interactive)
+}
+
+/// 把 `Active` 上的开关同步到采集线程手里的 `AutoRun`：关了就扔掉，有新请求就开一轮。
+fn sync_auto(app: &AppHandle, run: &mut Option<AutoRun>, speed: auto::Speed) {
+    let (on, request, region, content, scale) = {
+        let st = state(app);
+        let mut guard = st.longshot.active.lock();
+        let Some(a) = guard.as_mut() else {
+            *run = None;
+            return;
+        };
+        let region = PhysicalRect::new(
+            a.monitor.bounds.x + a.local.x,
+            a.monitor.bounds.y + a.local.y,
+            a.local.width,
+            a.local.height,
+        );
+        let (on, request) = (a.auto_on, a.auto_request.take());
+        (on, request, region, a.stitcher.content_height(), a.monitor.scale_factor)
+    };
+    if !on {
+        *run = None;
+        return;
+    }
+    let Some(request) = request else { return };
+    // 权限查询不握锁（macOS 弹授权引导要跨进程）
+    if !platform::can_synthesize_scroll(request.prompt) {
+        tracing::info!("长截图：没有发合成滚轮的权限，保持手动滚动");
+        stop_auto(app, "permission");
+        *run = None;
+        return;
+    }
+    let content = if content == 0 { region.height } else { content };
+    *run = Some(AutoRun {
+        planner: auto::Planner::new(content, speed, platform::SCROLL_UNIT, scale),
+        speed,
+        next_at: Instant::now() + request.delay,
+        at: (
+            region.x + region.width as i32 / 2,
+            region.y + region.height as i32 / 2,
+        ),
+        region,
+        steps: 0,
+    });
+    platform::set_longshot_space_capture(true);
+    tracing::info!(?speed, delay_ms = request.delay.as_millis() as u64, "长截图：自动滚动开始");
+    let _ = app.emit(
+        events::LONGSHOT_AUTO,
+        AutoEvent {
+            running: true,
+            delay_ms: request.delay.as_millis() as u64,
+            reason: None,
+        },
+    );
+}
+
+/// 视口位置、长图高、内容区高
+fn view(app: &AppHandle) -> Option<(i64, u32, u32)> {
+    let st = state(app);
+    let guard = st.longshot.active.lock();
+    let a = guard.as_ref()?;
+    Some((
+        a.stitcher.view_top(),
+        a.stitcher.total_height(),
+        a.stitcher.content_height(),
+    ))
+}
+
+/// 自动滚动的一步：发滚轮 → 和手动一样连续拍到画面停稳 → 看滚了多少，定下一步。
+fn auto_step(
+    app: &AppHandle,
+    rx: &Receiver<HookEvent>,
+    recorder: Option<&ScreenRecorder>,
+    run: &mut AutoRun,
+) -> Flow {
+    let Some((top0, total0, content)) = view(app) else {
+        return Flow::Stop;
+    };
+    if content > 0 {
+        run.planner.set_content(content);
+    }
+    if run.steps == 0 {
+        let _ = app.emit(
+            events::LONGSHOT_AUTO,
+            AutoEvent {
+                running: true,
+                delay_ms: 0,
+                reason: None,
+            },
+        );
+    }
+    run.steps += 1;
+    let delta = run.planner.next_delta();
+    // 发滚轮不能握着 `active` 锁：Windows 上要投递输入、可能挪一下指针
+    if let Err(err) = platform::synthesize_scroll(run.at, run.region, delta) {
+        tracing::warn!("长截图：自动滚动发滚轮失败：{err}");
+        stop_auto(app, "error");
+        return Flow::Continue;
+    }
+    let end = round(app, rx, recorder, run.speed.settle(), true);
+    if end.flow == Flow::Stop {
+        return Flow::Stop;
+    }
+    if !auto_running(app) {
+        // 途中被用户打断了，这一轮已经按手动收尾
+        return Flow::Continue;
+    }
+    let Some((top1, total1, _)) = view(app) else {
+        return Flow::Stop;
+    };
+    let outcome = auto::Outcome {
+        moved: top1 - top0,
+        grew: total1 > total0,
+        lost: end.lost,
+        full: end.full,
+    };
+    let verdict = run.planner.observe(outcome);
+    tracing::debug!(delta, ?outcome, ?verdict, "长截图：自动滚动一步");
+    match verdict {
+        auto::Verdict::Continue(pause) => run.next_at = Instant::now() + pause,
+        auto::Verdict::Stop(reason) => stop_auto(app, reason.as_str()),
+    }
+    Flow::Continue
 }
 
 fn start_recorder(app: &AppHandle) -> Option<ScreenRecorder> {
@@ -299,9 +578,29 @@ fn handle(app: &AppHandle, event: HookEvent) -> Flow {
             abort(app);
             return Flow::Stop;
         }
-        HookEvent::Key(HookKey::Backspace) => undo(app),
+        HookEvent::Key(HookKey::Backspace) => {
+            stop_auto(app, "user");
+            undo(app);
+        }
+        // 空格是自动滚动的暂停键；其他任意键也让自动滚动停下（键本身照常交给页面）
+        HookEvent::Key(HookKey::Space | HookKey::Other) => stop_auto(app, "user"),
+        HookEvent::MouseDown { x, y } => {
+            // 点提示条、预览条上的按钮不算（暂停按钮自己会关）；点到别处就停
+            if !on_ui(app, x, y) {
+                stop_auto(app, "user");
+            }
+        }
     }
     Flow::Continue
+}
+
+fn on_ui(app: &AppHandle, x: i32, y: i32) -> bool {
+    state(app)
+        .longshot
+        .active
+        .lock()
+        .as_ref()
+        .is_some_and(|a| a.regions.iter().any(|r| r.contains_point(x, y)))
 }
 
 /// 一轮滚动里发生过什么。
@@ -329,18 +628,39 @@ impl Round {
     }
 }
 
+/// 一轮滚动收尾时的样子（自动滚动据此定下一步）。
+struct RoundEnd {
+    flow: Flow,
+    /// 停下时最后一帧没对上
+    lost: bool,
+    /// 长图到了高度上限
+    full: bool,
+}
+
+impl RoundEnd {
+    fn stop() -> Self {
+        Self {
+            flow: Flow::Stop,
+            lost: false,
+            full: false,
+        }
+    }
+}
+
 /// 一轮滚动：从第一下滚轮开始连续拍，拍到滚轮停了、画面也停了为止。整轮算一个撤销点。
+/// `auto`：这一轮是自动滚动的一步 —— 画面没动时不在这里报"到底"，由自动滚动自己确认。
 fn round(
     app: &AppHandle,
     rx: &Receiver<HookEvent>,
     recorder: Option<&ScreenRecorder>,
     quiet: Duration,
-) -> Flow {
+    auto: bool,
+) -> RoundEnd {
     {
         let st = state(app);
         let mut guard = st.longshot.active.lock();
         let Some(a) = guard.as_mut() else {
-            return Flow::Stop;
+            return RoundEnd::stop();
         };
         a.stitcher.checkpoint();
     }
@@ -358,17 +678,24 @@ fn round(
         let mut stored_now = false;
         while let Ok(event) = rx.try_recv() {
             match event {
-                HookEvent::Wheel { .. } => last_wheel = Instant::now(),
+                HookEvent::Wheel { injected, .. } => {
+                    if !injected {
+                        // 用户自己滚了：自动滚动停下，这一轮接着按手动拍
+                        stop_auto(app, "user");
+                    }
+                    last_wheel = Instant::now();
+                }
                 other => {
                     if handle(app, other) == Flow::Stop {
-                        return Flow::Stop;
+                        return RoundEnd::stop();
                     }
                 }
             }
         }
         if !state(app).longshot.is_active() {
-            return Flow::Stop;
+            return RoundEnd::stop();
         }
+        state(app).longshot.beat();
         let t0 = Instant::now();
         #[cfg(target_os = "macos")]
         let wait = {
@@ -422,11 +749,13 @@ fn round(
     if let Some(frame) = grab(app) {
         seen.note(feed(app, frame, true));
     }
-    let status = {
+    // 途中被用户打断的话按手动这一轮的规矩收尾（先查好，下面握着锁不能再查）
+    let auto = auto && auto_running(app);
+    let (status, full) = {
         let st = state(app);
         let mut guard = st.longshot.active.lock();
         let Some(a) = guard.as_mut() else {
-            return Flow::Stop;
+            return RoundEnd::stop();
         };
         tracing::info!(
             frames,
@@ -443,48 +772,58 @@ fn round(
             ended_lost = seen.lost,
             "长截图：一轮滚动结束"
         );
-        if a.stitcher.total_height() >= a.max_height {
-            "toolong"
+        let full = a.stitcher.total_height() >= a.max_height;
+        let status = if full {
+            Some("toolong")
         } else if seen.lost {
             a.failures += 1;
-            "failed"
+            Some("failed")
         } else if seen.moved {
             a.failures = 0;
             a.still = 0;
-            if seen.grew {
-                "added"
-            } else {
-                "revisited"
-            }
+            Some(if seen.grew { "added" } else { "revisited" })
+        } else if auto {
+            // 自动滚动这一步没滚动：是不是到底由 `auto::Planner` 多看几步再定
+            None
         } else {
             // 一轮没动可能只是页面在加载下一批内容，连续两轮才提示"到底了"
             a.still += 1;
-            if a.still < 2 {
-                return Flow::Continue;
-            }
-            "bottom"
-        }
+            (a.still >= 2).then_some("bottom")
+        };
+        (status, full)
     };
-    emit_progress(app, status);
-    Flow::Continue
+    if let Some(status) = status {
+        emit_progress(app, status);
+    }
+    RoundEnd {
+        flow: Flow::Continue,
+        lost: seen.lost,
+        full,
+    }
 }
 
 fn update_interactive(app: &AppHandle, x: i32, y: i32) {
-    let st = state(app);
-    let mut guard = st.longshot.active.lock();
-    let Some(active) = guard.as_mut() else { return };
-    let inside = active.regions.iter().any(|r| r.contains_point(x, y));
-    if inside != active.interactive {
-        active.interactive = inside;
-        let label = overlay::label_for(active.monitor.id);
-        if let Some(w) = app.get_webview_window(&label) {
-            let _ = w.set_ignore_cursor_events(!inside);
+    // 要用的先拷出来、放了锁再动窗口：`route_scroll_to` 要跨进程发消息、等前台切换，
+    // 握着锁做的话拼接线程（`feed`）和界面命令都得陪着等
+    let (inside, monitor, target) = {
+        let st = state(app);
+        let mut guard = st.longshot.active.lock();
+        let Some(active) = guard.as_mut() else { return };
+        let inside = active.regions.iter().any(|r| r.contains_point(x, y));
+        if inside == active.interactive {
+            return;
         }
-        // 离开按钮区域时把焦点还给被滚动的窗口（点过按钮后焦点会落在遮罩上）
-        if !inside {
-            if let Some(target) = active.target {
-                let _ = platform::route_scroll_to(target);
-            }
+        active.interactive = inside;
+        (inside, active.monitor.id, active.target)
+    };
+    let label = overlay::label_for(monitor);
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.set_ignore_cursor_events(!inside);
+    }
+    // 离开按钮区域时把焦点还给被滚动的窗口（点过按钮后焦点会落在遮罩上）
+    if !inside {
+        if let Some(target) = target {
+            let _ = platform::route_scroll_to(target);
         }
     }
 }
@@ -531,8 +870,10 @@ fn frame_path(dir: &std::path::Path, index: usize) -> PathBuf {
 fn grab(app: &AppHandle) -> Option<RgbaImage> {
     let (monitor, local) = {
         let st = state(app);
-        let guard = st.longshot.active.lock();
-        let a = guard.as_ref()?;
+        let mut guard = st.longshot.active.lock();
+        let a = guard.as_mut()?;
+        // 收尾补拍（`finish`）时采集线程已经停了，心跳靠这里
+        a.beat = Instant::now();
         (a.monitor.id, a.local)
     };
     platform::capture_monitor(monitor)
@@ -719,7 +1060,7 @@ pub fn undo(app: &AppHandle) {
         let st = state(app);
         let mut guard = st.longshot.active.lock();
         let Some(a) = guard.as_mut() else { return };
-        if a.stitcher.frame_count() <= 1 {
+        if !a.stitcher.can_undo() {
             return;
         }
         a.stitcher.undo();
@@ -810,25 +1151,23 @@ pub fn finish(app: &AppHandle) {
         }
         return;
     }
-    // 先开编辑窗口让用户看到图，再入库（长图编码 PNG 要一会儿）
-    let to_library = state(app)
-        .settings
-        .read()
-        .capture
-        .save_to_library
-        .then(|| image.clone());
+    // 长图可能有几百 MB：合成图、入库、编辑窗口共用一份（`Arc`），只有剪贴板要一份自己的，
+    // 写完马上释放。以前三份同时在内存里
     // 截完就已经在剪贴板里了，不用再到编辑窗口里点一次复制（要标注的话标完再复制会盖掉这一份）
     let copied = platform::clipboard_write(&platform::ClipboardPayload::Image {
         image: image.clone(),
         png: None,
     });
-    match editor::open(app, image, None) {
+    let image = Arc::new(image);
+    let to_library = state(app).settings.read().capture.save_to_library;
+    // 先开编辑窗口让用户看到图，再入库（长图编码 PNG 要一会儿）
+    match editor::open_shared(app, image.clone(), None) {
         Ok(doc_id) => {
             match copied {
                 Ok(()) => wm::toast(app, "success", "长图已复制到剪贴板"),
                 Err(err) => tracing::warn!("长图复制到剪贴板失败：{err}"),
             }
-            if let Some(image) = to_library {
+            if to_library {
                 if let Ok(id) = library::add(app, &image, "longshot", None, false) {
                     editor::attach_screenshot(&doc_id, id);
                 }

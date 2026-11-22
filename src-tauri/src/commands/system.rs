@@ -114,7 +114,110 @@ pub async fn settings_set(app: AppHandle, mut settings: Settings) -> AppResult<S
 
 #[tauri::command]
 pub async fn settings_reset(app: AppHandle) -> AppResult<Settings> {
-    settings_set(app, Settings::default()).await
+    let mut next = Settings::default();
+    // 恢复默认不该让引导再弹一遍
+    next.general.onboarded = state(&app).settings.read().general.onboarded;
+    // "恢复默认设置"写明了不删截图和剪贴板：存储上限照旧，不能因为默认值是 10 GB 就开始删老数据
+    next.storage.max_total_gb = state(&app).settings.read().storage.max_total_gb;
+    settings_set(app, next).await
+}
+
+/// 导出设置：问存在哪，把当前设置写成 JSON（和 settings.json 同样的内容）。
+/// 密钥在数据库 secrets 表、本来就不在设置里，不会被带出去。返回存好的路径，取消了返回 None
+#[tauri::command]
+pub async fn settings_export(app: AppHandle) -> AppResult<Option<String>> {
+    blocking(move || {
+        let tr = crate::i18n::localize;
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(tr("导出设置"))
+            .set_file_name(tr("DATO OCR 设置.json"))
+            .add_filter(tr("设置文件"), &["json"])
+            .blocking_save_file();
+        let Some(path) = picked.and_then(|p| p.into_path().ok()) else {
+            return Ok(None);
+        };
+        let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+            path
+        } else {
+            path.with_extension("json")
+        };
+        let text = serde_json::to_string_pretty(&state(&app).settings())?;
+        std::fs::write(&path, text)
+            .map_err(|e| AppError::msg(format!("写入设置文件失败：{e}")))?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+}
+
+/// 导入的文件最大多少字节：正常的设置文件几十 KB，选错了大文件时别整个读进内存
+const IMPORT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 解析导入的设置文件，并保留本机相关、不该被别的电脑覆盖的项。
+/// 只解析、不落盘：任何一步出错都直接返回错误，现有设置原样不动
+fn parse_imported(text: &str, local: &Settings) -> AppResult<Settings> {
+    let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| AppError::msg(format!("设置文件格式不对：{e}")))?;
+    // 至少得是个对象、带几个认得的分组，免得随便选个 JSON（比如 package.json）也被当成设置导进来、
+    // 结果全被重置成默认值
+    let known = ["general", "appearance", "hotkeys", "capture", "ocr", "translate", "clipboard"];
+    let looks_like = value
+        .as_object()
+        .is_some_and(|o| known.iter().any(|k| o.get(*k).is_some_and(|v| v.is_object())));
+    if !looks_like {
+        return Err(AppError::msg("这不是 DATO OCR 的设置文件"));
+    }
+    let mut next: Settings = serde_json::from_value(value)
+        .map_err(|e| AppError::msg(format!("设置文件格式不对：{e}")))?;
+    // 本机相关的留着本机的：
+    // - 保存目录是本机路径，换台电脑多半不存在
+    // - 开机自启要在系统里登记，跟着本机走
+    // - 同步里的设备名是这台电脑在别的设备上显示的名字，导进来会和导出的那台撞名
+    // - 引导看没看过、跳过了哪个更新版本，都是这台电脑自己的状态
+    // 数据位置不在设置里（单独的位置文件），密钥在数据库，本来就不受影响
+    next.version = local.version;
+    next.general.onboarded = local.general.onboarded;
+    next.general.auto_start = local.general.auto_start;
+    next.capture.save_directory = local.capture.save_directory.clone();
+    next.sync.device_name = local.sync.device_name.clone();
+    next.update.skipped_version = local.update.skipped_version.clone();
+    Ok(next)
+}
+
+/// 导入设置：选文件 → 解析校验 → 保留本机项 → 照"保存设置"的流程应用（热键、托盘、主题等跟着刷新）。
+/// 取消了返回 None
+#[tauri::command]
+pub async fn settings_import(app: AppHandle) -> AppResult<Option<Settings>> {
+    let ui = app.clone();
+    let text = blocking(move || {
+        let tr = crate::i18n::localize;
+        let picked = ui
+            .dialog()
+            .file()
+            .set_title(tr("导入设置"))
+            .add_filter(tr("设置文件"), &["json"])
+            .blocking_pick_file();
+        let Some(path) = picked.and_then(|p| p.into_path().ok()) else {
+            return Ok(None);
+        };
+        let size = std::fs::metadata(&path)
+            .map_err(|e| AppError::msg(format!("读不了这个文件：{e}")))?
+            .len();
+        if size > IMPORT_MAX_BYTES {
+            return Err(AppError::msg("文件太大，不像是设置文件"));
+        }
+        std::fs::read_to_string(&path)
+            .map(Some)
+            .map_err(|e| AppError::msg(format!("读不了这个文件：{e}")))
+    })
+    .await?;
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let next = parse_imported(&text, &state(&app).settings())?;
+    tracing::info!("导入设置");
+    settings_set(app, next).await.map(Some)
 }
 
 #[tauri::command]
@@ -208,6 +311,9 @@ pub struct AppInfo {
 /// 换数据位置：记下来，然后重启，新进程在打开数据库之前把数据搬过去。`dir` 为空 = 搬回默认位置
 #[tauri::command]
 pub async fn data_dir_change(app: AppHandle, dir: Option<String>) -> AppResult<String> {
+    if let Some(d) = dir.as_deref() {
+        check_data_dir(d)?;
+    }
     let target = blocking({
         let app = app.clone();
         move || crate::paths::request_move(&state(&app).paths, dir.as_deref().map(std::path::Path::new))
@@ -221,6 +327,26 @@ pub async fn data_dir_change(app: AppHandle, dir: Option<String>) -> AppResult<S
         ui.restart();
     });
     Ok(target.display().to_string())
+}
+
+/// 拒绝明显不该放数据库的位置。数据库开 WAL，要共享内存和文件锁，网络盘上会锁不住、写坏库；
+/// 网络断开时启动还会卡在搬数据 / 打开库上
+fn check_data_dir(dir: &str) -> AppResult<()> {
+    let path = std::path::Path::new(dir);
+    // `\\server\share`、`//server/share`（以及 `\\?\UNC\…`）都是网络路径
+    if dir.starts_with("\\\\") || dir.starts_with("//") {
+        return Err(AppError::msg("不能把数据放在网络位置，请选本机磁盘上的文件夹"));
+    }
+    if !path.is_absolute() {
+        return Err(AppError::msg("请选一个完整的文件夹路径"));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(AppError::msg("文件夹路径里不能有 .."));
+    }
+    Ok(())
 }
 
 use crate::cleanup::dir_size;
@@ -365,10 +491,26 @@ pub async fn toast_show(app: AppHandle, kind: String, message: String) -> AppRes
     Ok(())
 }
 
+/// 提示条上的按钮被点了。前端只传动作的枚举值，做什么由后端决定（见 `wm::ToastAction`）
+#[tauri::command]
+pub async fn toast_action_run(app: AppHandle, action: wm::ToastAction) -> AppResult<()> {
+    wm::run_toast_action(&app, action)
+}
+
+/// 带按钮的提示条占的那一块（逻辑像素 [x, y, 宽, 高]，相对提示条窗口；null = 没有带按钮的了）。
+/// 鼠标移进这一块时窗口才不穿透，按钮点得到
+#[tauri::command]
+pub async fn toast_hit_area(app: AppHandle, rect: Option<[f64; 4]>) -> AppResult<()> {
+    wm::set_toast_hit_area(&app, rect);
+    Ok(())
+}
+
 /// toast 全部消失后由前端调用：藏窗口（诊断模式下顺带恢复抓屏排除）。
 /// 显示时走的是原生"显示但不激活"，隐藏也要走原生的，只调 Tauri 的 `hide()` 窗口会一直挂着。
 #[tauri::command]
 pub async fn toast_hide(app: AppHandle) -> AppResult<()> {
+    // 带按钮的提示条都没了：停掉盯光标的线程，窗口恢复整个穿透
+    wm::set_toast_hit_area(&app, None);
     if let Some(w) = tauri::Manager::get_webview_window(&app, wm::TOAST) {
         // 先排除再藏：藏起来的窗口在下一帧合成之前还可能被抓到
         wm::conceal_floating(&w);
@@ -566,6 +708,35 @@ pub async fn quit_app(app: AppHandle) -> AppResult<()> {
 /// 盲区，里面的异常在界面上完全不可见，只表现为"按 F1 没反应"。
 #[tauri::command]
 pub fn report_error(window: tauri::Window, scope: String, message: String) {
+    // 页面里一个渲染循环出错就可能每帧报一次：每秒最多记这么多条，多出来的只计数，下一秒补一句
+    const PER_SEC: u32 = 5;
+    /// 单条最多记多少字（带整段组件栈的报错能有几十 KB）
+    const MAX_CHARS: usize = 4000;
+    static WINDOW: parking_lot::Mutex<Option<(std::time::Instant, u32, u32)>> =
+        parking_lot::Mutex::new(None);
+    {
+        let mut w = WINDOW.lock();
+        let now = std::time::Instant::now();
+        let (start, count, dropped) = w.get_or_insert((now, 0, 0));
+        if now.duration_since(*start) >= std::time::Duration::from_secs(1) {
+            if *dropped > 0 {
+                tracing::warn!(dropped = *dropped, "前端错误太多，上一秒有一些没记");
+            }
+            *start = now;
+            *count = 0;
+            *dropped = 0;
+        }
+        if *count >= PER_SEC {
+            *dropped += 1;
+            return;
+        }
+        *count += 1;
+    }
+    let scope: String = scope.chars().take(100).collect();
+    let message = match message.char_indices().nth(MAX_CHARS) {
+        Some((cut, _)) => format!("{}…（截断，原长 {} 字节）", &message[..cut], message.len()),
+        None => message,
+    };
     tracing::error!(window = window.label(), %scope, "前端错误：{message}");
 }
 
@@ -586,4 +757,34 @@ pub async fn mcp_status(app: AppHandle) -> AppResult<crate::mcp::McpStatus> {
 pub async fn mcp_regenerate_token(app: AppHandle) -> AppResult<crate::mcp::McpStatus> {
     crate::mcp::regenerate_token(&app);
     Ok(crate::mcp::status(&app))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_keeps_local_items() {
+        let mut local = Settings::default();
+        local.general.onboarded = true;
+        local.sync.device_name = "本机".into();
+        local.capture.save_directory = Some("/local/dir".into());
+        let text = r#"{"general":{"language":"en-US","onboarded":false},"sync":{"deviceName":"别的电脑"},"capture":{"saveDirectory":"/other"}}"#;
+        let next = parse_imported(text, &local).ok();
+        let next = next.as_ref();
+        assert_eq!(next.map(|s| s.general.language.as_str()), Some("en-US"));
+        assert_eq!(next.map(|s| s.general.onboarded), Some(true));
+        assert_eq!(next.map(|s| s.sync.device_name.as_str()), Some("本机"));
+        assert_eq!(next.and_then(|s| s.capture.save_directory.as_deref()), Some("/local/dir"));
+    }
+
+    #[test]
+    fn import_rejects_other_files() {
+        let local = Settings::default();
+        assert!(parse_imported("not json", &local).is_err());
+        assert!(parse_imported(r#"{"name":"pkg","version":"1.0.0"}"#, &local).is_err());
+        assert!(parse_imported(r#"[1,2]"#, &local).is_err());
+        // 认得的分组里类型不对：报错，不悄悄换成默认值
+        assert!(parse_imported(r#"{"general":{"autoStart":"yes"}}"#, &local).is_err());
+    }
 }

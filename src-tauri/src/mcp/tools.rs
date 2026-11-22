@@ -274,6 +274,8 @@ pub fn call(app: &AppHandle, name: &str, args: &Value) -> AppResult<Vec<Value>> 
                 group_id,
                 // 按时间筛选时多取一些再滤
                 limit: if after.is_some() { 200 } else { limit },
+                // 隐藏内容（密码管理器复制的）不给 AI 工具：查询默认就不带，下面再滤一遍
+                include_concealed: false,
                 ..Default::default()
             };
             let page = st.db.with(|c| repo::query(c, &q))?;
@@ -281,7 +283,7 @@ pub fn call(app: &AppHandle, name: &str, args: &Value) -> AppResult<Vec<Value>> 
             let items: Vec<Value> = page
                 .items
                 .iter()
-                .filter(|i| i.kind != "otp")
+                .filter(|i| i.kind != "otp" && !i.concealed)
                 .filter(|i| after.is_none_or(|t| i.last_used_at >= t))
                 .take(limit as usize)
                 .map(|i| summary(i, &names))
@@ -294,7 +296,8 @@ pub fn call(app: &AppHandle, name: &str, args: &Value) -> AppResult<Vec<Value>> 
                 .and_then(Value::as_i64)
                 .ok_or_else(|| AppError::msg("id is required"))?;
             let detail = st.db.with(|c| repo::get_detail(c, id))?;
-            if detail.item.kind == "otp" {
+            // 验证码、隐藏内容（密码）都不给，报的错和"没有这条"分不出来
+            if detail.item.kind == "otp" || detail.item.concealed {
                 return Err(AppError::msg("this clip is not available"));
             }
             let names = group_names(app)?;

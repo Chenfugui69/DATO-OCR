@@ -74,7 +74,7 @@ pub fn prewarm(app: &AppHandle) {
         // 卡片要能拖到分组标签上、拖进别的程序：Tauri 默认接管拖放（Windows 上网页里的拖放就失灵了），面板不需要接外面拖进来的文件
         .disable_drag_drop_handler()
         // 卡片（图片 / 文件）拖回面板里松手时 WebKit 会打开那个文件，页面就被导航走了：不许打开本地文件
-        .on_navigation(|url| url.scheme() != "file")
+        .on_navigation(|url| url.scheme() != "file" && wm::is_app_url(url))
         .inner_size(1200.0, BOTTOM_HEIGHT);
     match platform::build_floating(panel, FloatingKind::Panel) {
         Ok(window) => {
@@ -532,9 +532,13 @@ pub fn native_drag(
             tracing::debug!(accepted, inside, "原生拖拽结束");
             if accepted && !inside {
                 if let Some(id) = touch {
-                    if super::state(&ended_app).db.with(|c| super::repo::touch(c, id)).is_ok() {
-                        let _ = ended_app.emit(events::CLIPBOARD_CHANGED, super::ClipChanged { id, is_new: false });
-                    }
+                    // 这个回调在主线程上：查库挪到后台线程做（入库线程正持着数据库锁时主线程会卡住）
+                    let bg = ended_app.clone();
+                    std::thread::spawn(move || {
+                        if super::state(&bg).db.with(|c| super::repo::touch(c, id)).is_ok() {
+                            let _ = bg.emit(events::CLIPBOARD_CHANGED, super::ClipChanged { id, is_new: false });
+                        }
+                    });
                 }
                 hide(&ended_app);
             }

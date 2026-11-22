@@ -211,12 +211,57 @@ fn read_bytes(format: u32) -> Option<Vec<u8>> {
         let hg = HGLOBAL(handle.0);
         let size = GlobalSize(hg);
         let ptr = GlobalLock(hg) as *const u8;
-        if ptr.is_null() || size == 0 {
+        if ptr.is_null() {
+            return None;
+        }
+        // 锁上了就一定要解锁，大小为 0 提前返回也一样（不然锁计数一直挂着）
+        if size == 0 {
+            let _ = GlobalUnlock(hg);
             return None;
         }
         let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
         let _ = GlobalUnlock(hg);
         Some(bytes)
+    }
+}
+
+/// BMP 文件头的长度。读 DIB 时前面先空出这么多，解码时就地填上文件头，不用再整块拷一份
+const BMP_FILE_HEADER: usize = 14;
+
+/// 读 CF_DIB / CF_DIBV5：先看信息头里的宽高，超过像素上限的不拷（大图整块拷一次就是几百 MB）。
+/// 返回的数据前面空出 `BMP_FILE_HEADER` 字节，交给 `decode_dib`。
+fn read_dib(format: u32) -> Option<Vec<u8>> {
+    // SAFETY: 剪贴板已打开；GlobalLock 返回的指针在 Unlock 前有效，长度由 GlobalSize 给出，
+    // 读信息头前先确认长度够 40 字节。
+    unsafe {
+        let handle = GetClipboardData(format).ok()?;
+        let hg = HGLOBAL(handle.0);
+        let size = GlobalSize(hg);
+        let ptr = GlobalLock(hg) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let dib = std::slice::from_raw_parts(ptr, size);
+        let header = if dib.len() >= 4 {
+            u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]])
+        } else {
+            0
+        };
+        // 只认 40 字节以上的信息头（BITMAPINFOHEADER / V4 / V5）里的 32 位宽高；
+        // 老式的 12 字节 BITMAPCOREHEADER 宽高是 16 位的，撑不到上限，交给解码器
+        let fits = dib.len() >= 40 && (header < 40 || {
+            let w = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
+            let h = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
+            crate::clipboard::image_size_ok(u64::from(w.unsigned_abs()), u64::from(h.unsigned_abs()))
+        });
+        let out = fits.then(|| {
+            let mut file = Vec::with_capacity(BMP_FILE_HEADER + dib.len());
+            file.resize(BMP_FILE_HEADER, 0);
+            file.extend_from_slice(dib);
+            file
+        });
+        let _ = GlobalUnlock(hg);
+        out
     }
 }
 
@@ -277,24 +322,29 @@ fn read_snapshot(owner: Option<HWND>) -> AppResult<ClipboardSnapshot> {
                 String::from_utf8_lossy(&b[..end]).into_owned()
             });
         }
-        if snap.files.is_empty() {
+        // 图片只在会被记下时才读：有文件时是文件；有非空文字时入库那边只认文字、图片反正丢掉
+        // （Excel、网页常常文字和位图一起放）；历史关着、或者应用标了"别记"且设置尊重这个标记时也不读
+        let want_image = snap.files.is_empty()
+            && snap.text.as_deref().is_none_or(|t| t.trim().is_empty())
+            && crate::clipboard::want_images(snap.privacy_flagged);
+        if want_image {
             if has(f.png) {
                 png = read_bytes(f.png);
             }
             if png.is_none() {
                 if has(u32::from(CF_DIBV5.0)) {
-                    dib = read_bytes(u32::from(CF_DIBV5.0));
+                    dib = read_dib(u32::from(CF_DIBV5.0));
                 } else if has(u32::from(CF_DIB.0)) {
-                    dib = read_bytes(u32::from(CF_DIB.0));
+                    dib = read_dib(u32::from(CF_DIB.0));
                 }
             }
         }
     }
-    // 解码放在关闭剪贴板之后，别让其他程序干等
-    if let Some(bytes) = png {
+    // 解码放在关闭剪贴板之后，别让其他程序干等。先看文件头里的宽高，太大的不解码
+    if let Some(bytes) = png.filter(|b| crate::clipboard::encoded_image_ok(b)) {
         match image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
             Ok(img) => {
-                snap.image = Some(img.to_rgba8());
+                snap.image = Some(img.into_rgba8());
                 snap.image_png = Some(bytes);
             }
             Err(err) => tracing::debug!("剪贴板 PNG 解码失败：{err}"),
@@ -302,7 +352,7 @@ fn read_snapshot(owner: Option<HWND>) -> AppResult<ClipboardSnapshot> {
     }
     if snap.image.is_none() {
         if let Some(bytes) = dib {
-            match decode_dib(&bytes) {
+            match decode_dib(bytes) {
                 Ok(img) => snap.image = Some(img),
                 Err(err) => tracing::debug!("剪贴板位图解码失败：{err}"),
             }
@@ -343,10 +393,12 @@ fn html_fragment(bytes: &[u8]) -> Option<String> {
 }
 
 /// CF_DIB / CF_DIBV5 → RGBA。补一个 BITMAPFILEHEADER 交给 image 的 BMP 解码器。
-fn decode_dib(dib: &[u8]) -> AppResult<RgbaImage> {
-    if dib.len() < 40 {
+/// `file` 的前 `BMP_FILE_HEADER` 字节是给文件头空出来的（见 `read_dib`），后面是 DIB 本身。
+fn decode_dib(mut file: Vec<u8>) -> AppResult<RgbaImage> {
+    if file.len() < BMP_FILE_HEADER + 40 {
         return Err(AppError::msg("位图数据过短"));
     }
+    let dib = &file[BMP_FILE_HEADER..];
     let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
     let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
     let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
@@ -366,16 +418,18 @@ fn decode_dib(dib: &[u8]) -> AppResult<RgbaImage> {
     } else {
         0
     };
-    let pixel_offset = 14 + header_size + masks + palette * 4;
+    let pixel_offset = BMP_FILE_HEADER + header_size + masks + palette * 4;
 
-    let mut file = Vec::with_capacity(dib.len() + 14);
-    file.extend_from_slice(b"BM");
-    file.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
-    file.extend_from_slice(&[0, 0, 0, 0]);
-    file.extend_from_slice(&(pixel_offset as u32).to_le_bytes());
-    file.extend_from_slice(dib);
+    // 就地填文件头：BM、文件总长、保留 4 字节、像素数据偏移
+    let total = file.len() as u32;
+    file[0..2].copy_from_slice(b"BM");
+    file[2..6].copy_from_slice(&total.to_le_bytes());
+    file[6..10].copy_from_slice(&[0, 0, 0, 0]);
+    file[10..14].copy_from_slice(&(pixel_offset as u32).to_le_bytes());
 
-    let mut img = image::load_from_memory_with_format(&file, image::ImageFormat::Bmp)?.to_rgba8();
+    let decoded = image::load_from_memory_with_format(&file, image::ImageFormat::Bmp)?;
+    drop(file);
+    let mut img = decoded.into_rgba8();
     // 很多程序给的 32 位位图 alpha 全是 0（本意是不透明），统一按不透明处理
     if img.pixels().all(|p| p[3] == 0) {
         for p in img.pixels_mut() {
@@ -534,8 +588,10 @@ fn build_hdrop(files: &[PathBuf]) -> Vec<u8> {
 pub type Backup = Vec<(u32, Vec<u8>)>;
 
 /// 这些格式是 GDI 句柄而不是 HGLOBAL，不能按字节拷。系统会从 CF_DIB 重新合成位图。
+/// 0x200–0x2FF（CF_PRIVATEFIRST..LAST）是程序私有的句柄、0x300–0x3FF（CF_GDIOBJFIRST..LAST）
+/// 是 GDI 对象句柄，都不是 HGLOBAL，按字节读会读到不该读的东西，也跳过。
 fn is_gdi_format(format: u32) -> bool {
-    matches!(format, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E)
+    matches!(format, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E | 0x200..=0x3FF)
 }
 
 pub fn backup() -> Option<Backup> {
@@ -594,7 +650,9 @@ mod tests {
         let mut img = RgbaImage::new(3, 2);
         img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
         img.put_pixel(2, 1, image::Rgba([0, 0, 255, 255]));
-        let decoded = decode_dib(&encode_dib(&img)).unwrap();
+        let mut file = vec![0u8; BMP_FILE_HEADER];
+        file.extend(encode_dib(&img));
+        let decoded = decode_dib(file).unwrap();
         assert_eq!(decoded.dimensions(), (3, 2));
         assert_eq!(decoded.get_pixel(0, 0), &image::Rgba([255, 0, 0, 255]));
         assert_eq!(decoded.get_pixel(2, 1), &image::Rgba([0, 0, 255, 255]));

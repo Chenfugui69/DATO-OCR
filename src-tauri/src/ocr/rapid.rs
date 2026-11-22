@@ -4,15 +4,20 @@
 //! 任务，每行输出一个 JSON 结果。`code` 100 成功、101 无文字（**不是错误**）、其他失败。
 //!
 //! 读 stdout 放在独立线程转发到 channel，这样单次识别可以加超时（卡死就杀进程重启）。
+//! 写 stdin 也放在独立线程：非 ASCII 路径时请求是整图 base64，远大于管道缓冲，引擎卡住不读时
+//! 写会一直堵着、超时管不到。子进程句柄另外共享一份（`EngineKiller`），持引擎锁的线程卡着时，
+//! 退出 / 删除引擎也能在锁外直接杀进程（杀掉后管道断开，堵着的读写马上返回）。
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::process::{Child, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use image::RgbaImage;
+use parking_lot::Mutex;
 use serde::Deserialize;
 
 use super::reflow::OcrBlock;
@@ -21,11 +26,27 @@ use crate::{imaging, platform};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const RECOGNIZE_TIMEOUT: Duration = Duration::from_secs(20);
+/// 长边超过这个就先缩小再交给引擎：引擎自己还会缩到 2048（--maxSideLen / -limit_side_len），
+/// 先缩到它的两倍对结果几乎没影响，长截图却能少编码 / 少传好几倍的数据
+const PRE_SHRINK_SIDE: u32 = 4096;
 
 pub struct RapidEngine {
-    child: Child,
-    stdin: ChildStdin,
+    child: Arc<Mutex<Child>>,
+    /// 交给写线程的请求（一行，不含换行）；写线程在引擎死掉 / 本结构销毁时退出
+    requests: Sender<Vec<u8>>,
     lines: Receiver<String>,
+}
+
+/// 子进程句柄的共享一份：不用拿引擎锁就能杀进程。锁只在 kill / try_wait 的一瞬间持有
+#[derive(Clone)]
+pub struct EngineKiller(Arc<Mutex<Child>>);
+
+impl EngineKiller {
+    pub fn kill(&self) {
+        let mut child = self.0.lock();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 #[derive(Deserialize)]
@@ -35,9 +56,18 @@ struct RawResult {
 }
 
 impl RapidEngine {
-    pub fn spawn(dir: &Path) -> AppResult<Self> {
+    /// 启动并等到初始化完成（测试用；正式流程用 `launch` + `wait_ready`，中间把 `killer` 登记出去）
+    #[cfg(test)]
+    pub fn spawn_paddle(dir: &Path) -> AppResult<Self> {
+        let mut engine = Self::launch_paddle(dir)?;
+        engine.wait_ready()?;
+        Ok(engine)
+    }
+
+    /// 拉起 RapidOCR-json 进程（还没等初始化完成，要再调 `wait_ready`）
+    pub fn launch(dir: &Path) -> AppResult<Self> {
         // 模型目录用相对路径（工作目录设为引擎目录）：绝对路径里有中文或长路径前缀时引擎读不到
-        Self::spawn_with(
+        Self::launch_with(
             dir,
             "RapidOCR-json.exe",
             &[
@@ -56,8 +86,8 @@ impl RapidEngine {
     }
 
     /// PaddleOCR-json（下载的高精度引擎）：参数风格不同，协议一样。
-    pub fn spawn_paddle(dir: &Path) -> AppResult<Self> {
-        Self::spawn_with(
+    pub fn launch_paddle(dir: &Path) -> AppResult<Self> {
+        Self::launch_with(
             dir,
             super::paddle::EXE,
             &[
@@ -70,7 +100,7 @@ impl RapidEngine {
         )
     }
 
-    fn spawn_with(dir: &Path, exe: &str, args: &[&str]) -> AppResult<Self> {
+    fn launch_with(dir: &Path, exe: &str, args: &[&str]) -> AppResult<Self> {
         let exe = dir.join(exe);
         let mut child = platform::hidden_command(&exe)
             .current_dir(dir)
@@ -81,16 +111,34 @@ impl RapidEngine {
             .spawn()
             .map_err(|e| AppError::msg(format!("启动识字引擎失败：{e}")))?;
         platform::tie_to_current_process(&child);
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AppError::msg("识字引擎没有 stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AppError::msg("识字引擎没有 stdout"))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let (Some(mut stdin), Some(stdout)) = (stdin, stdout) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AppError::msg("识字引擎没有 stdin / stdout"));
+        };
+        let child = Arc::new(Mutex::new(child));
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let spawned = std::thread::Builder::new()
+            .name("rapidocr-stdin".into())
+            .spawn(move || {
+                for req in req_rx {
+                    let ok = stdin
+                        .write_all(&req)
+                        .and_then(|()| stdin.write_all(b"\n"))
+                        .and_then(|()| stdin.flush());
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            EngineKiller(child).kill();
+            return Err(err.into());
+        }
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("rapidocr-stdout".into())
             .spawn(move || {
                 let reader = BufReader::new(stdout);
@@ -100,12 +148,26 @@ impl RapidEngine {
                         break;
                     }
                 }
-            })?;
-        let mut engine = Self {
+            });
+        if let Err(err) = spawned {
+            EngineKiller(child).kill();
+            return Err(err.into());
+        }
+        Ok(Self {
             child,
-            stdin,
+            requests: req_tx,
             lines: rx,
-        };
+        })
+    }
+
+    /// 锁外杀进程用的句柄
+    pub fn killer(&self) -> EngineKiller {
+        EngineKiller(self.child.clone())
+    }
+
+    /// 等引擎打印 `init completed`（最多 INIT_TIMEOUT）
+    pub fn wait_ready(&mut self) -> AppResult<()> {
+        let engine = self;
         let deadline = std::time::Instant::now() + INIT_TIMEOUT;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -124,23 +186,55 @@ impl RapidEngine {
                 }
             }
         }
-        Ok(engine)
+        Ok(())
     }
 
     pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.child.lock().try_wait(), Ok(None))
     }
 
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.killer().kill();
     }
 
     pub fn recognize(&mut self, image: &RgbaImage, temp: &Path) -> AppResult<Vec<OcrBlock>> {
+        // 长图先缩小（见 PRE_SHRINK_SIDE），结果坐标再放回原图尺寸
+        let long = image.width().max(image.height());
+        let shrunk;
+        let (input, factor) = if long > PRE_SHRINK_SIDE {
+            let f = f64::from(PRE_SHRINK_SIDE) / f64::from(long);
+            let w = ((f64::from(image.width()) * f).round() as u32).max(1);
+            let h = ((f64::from(image.height()) * f).round() as u32).max(1);
+            shrunk = image::imageops::resize(image, w, h, image::imageops::FilterType::Triangle);
+            let back = (f64::from(image.width()) / f64::from(w), f64::from(image.height()) / f64::from(h));
+            (&shrunk, Some(back))
+        } else {
+            (image, None)
+        };
+        let result = self.exchange(input, temp);
+        if result.is_err() {
+            // 超时 / 出错：调用方也会杀掉重启。先杀再删临时图（Windows 上引擎开着文件时删不掉）
+            self.kill();
+        }
+        let _ = std::fs::remove_file(temp);
+        let mut blocks = result?;
+        if let Some((fx, fy)) = factor {
+            for b in &mut blocks {
+                for p in &mut b.quad {
+                    p[0] *= fx;
+                    p[1] *= fy;
+                }
+            }
+        }
+        Ok(blocks)
+    }
+
+    fn exchange(&mut self, image: &RgbaImage, temp: &Path) -> AppResult<Vec<OcrBlock>> {
         let request = request_json(image, temp)?;
-        self.stdin.write_all(request.as_bytes())?;
-        self.stdin.write_all(b"\n")?;
-        self.stdin.flush()?;
+        // 交给写线程：写堵住（引擎不读）也不会卡在这里，下面的超时照样生效
+        self.requests
+            .send(request.into_bytes())
+            .map_err(|_| AppError::msg("识字引擎已退出"))?;
         // 结果是一行 JSON；引擎偶尔夹着打几行日志，跳过
         let deadline = std::time::Instant::now() + RECOGNIZE_TIMEOUT;
         let line = loop {
@@ -152,7 +246,6 @@ impl RapidEngine {
                 Err(RecvTimeoutError::Disconnected) => return Err(AppError::msg("识字引擎已退出")),
             }
         };
-        let _ = std::fs::remove_file(temp);
         let raw: RawResult = serde_json::from_str(&line)?;
         match raw.code {
             100 => Ok(serde_json::from_value(raw.data)?),

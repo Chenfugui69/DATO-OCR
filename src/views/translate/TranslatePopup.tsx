@@ -32,9 +32,10 @@ import { stopSpeaking } from '@/lib/speech';
 import type { ChatTurn } from '@/lib/types';
 import { IconButton } from '@/ui/controls';
 import { SpeakButton } from '@/ui/SpeakButton';
-import { AiChat } from '@/views/ai/AiChat';
+import { AiChat, chatIdOf, handOffChatImages } from '@/views/ai/AiChat';
 
 import { TranslateBox } from './TranslateBox';
+import { useTranslateHistory } from './useTranslateHistory';
 
 /** 窗口四周留给阴影的透明边，要装得下下面 .pop-shell 的整个阴影（下方 4 + 12 = 16），
  *  装不下的话阴影在窗口边上被齐齐切断，看着像一圈方框。毛玻璃模式不画阴影，不留 */
@@ -282,6 +283,10 @@ export default function TranslatePopup() {
   }, []);
   // 设置页里的预览：点外面、失焦都不收起（用户正在主窗口里调设置），由设置页来收
   const previewRef = useRef(false);
+  // 翻译记录：划词的结果出来就存，输入翻译 / 改原文时只存停下来的那次（设置页的预览不存）
+  const history = useTranslateHistory(inputMode ? 'input' : 'selection', inputMode || editingSource);
+  const flushHistory = useRef(history.flush);
+  flushHistory.current = history.flush;
   // 出场 / 收起（Windows）：面板是同一个窗口藏了又显示，CSS 的入场动画只在页面第一次挂上时播一遍，
   // 之后每次都是"啪"地一下出现。所以每次弹出手动播：面板从略小、透明放大淡入，毛玻璃背板（窗口底下
   // 原生的一层，页面带不动）同一时刻、同一条曲线一起走。收起时先淡出再藏窗口：藏起来时最后一帧是空的，
@@ -333,6 +338,8 @@ export default function TranslatePopup() {
   const hide = useCallback(() => {
     // 收起面板时正在读的也停下（窗口只是藏起来，按钮还在，不会自己停）
     stopSpeaking();
+    // 输入翻译停在半路的结果，收起时存掉
+    flushHistory.current();
     if (previewRef.current) {
       shownRef.current = false;
       void translate.popupPreview(false).catch(() => undefined);
@@ -685,8 +692,10 @@ export default function TranslatePopup() {
   };
 
   const popOut = () => {
-    // 连同已经聊过的内容一起挪过去，接着聊
-    void ai.open({ text, images: [], source: 'selection', history: turnsRef.current });
+    // 连同已经聊过的内容一起挪过去，接着聊；里面用户加的图归 AI 窗口管，这边清空对话时不放
+    handOffChatImages(turnsRef.current);
+    // 带上它在历史里是哪一段：那边接着存进同一段，不另起一段
+    void ai.open({ text, images: [], source: 'selection', history: turnsRef.current, chatId: chatIdOf(turnsRef.current) ?? null });
     hide();
   };
 
@@ -804,6 +813,7 @@ export default function TranslatePopup() {
                 text={text}
                 compact
                 fontSize={popup?.fontSize}
+                onResult={(source, result, event) => !previewRef.current && history.onResult(source, result, event)}
                 actions={
                   <span className="pop-actions">
                     <IconButton

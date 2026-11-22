@@ -1,6 +1,7 @@
 // 标注绘制（规格 02 §5.2）。
 
 import { readableOn } from '@/lib/format';
+import { context2d, createCanvas, type AnyCanvas, type AnyContext2D } from '@/lib/canvas';
 import type { Point, Rect } from '@/views/capture/geometry';
 
 import {
@@ -21,11 +22,14 @@ export function mosaicCell(brushSize: number): number {
   return Math.max(4, Math.round(brushSize / 2.4));
 }
 
-/** 画笔经过的格子（按格子坐标去重）。快速移动时在相邻采样点之间插值，避免断档。 */
-export function mosaicCells(points: Point[], brushSize: number): Set<string> {
+/**
+ * 画笔经过的格子（按格子坐标去重）。快速移动时在相邻采样点之间插值，避免断档。
+ * `from`：只算从第几个采样点开始的那一截（和前一个点之间的插值也算上），格子加进 `cells`——
+ * 绘制过程中点只增不减，每次只补新增的一截，不用每个 pointermove 都把整条笔画从头再过一遍。
+ */
+export function mosaicCells(points: Point[], brushSize: number, from = 0, cells = new Set<string>()): Set<string> {
   const cell = mosaicCell(brushSize);
   const radius = brushSize / 2;
-  const cells = new Set<string>();
   const stamp = (p: Point) => {
     const x0 = Math.floor((p.x - radius) / cell);
     const x1 = Math.floor((p.x + radius) / cell);
@@ -39,7 +43,7 @@ export function mosaicCells(points: Point[], brushSize: number): Set<string> {
       }
     }
   };
-  for (let i = 0; i < points.length; i += 1) {
+  for (let i = Math.max(0, from); i < points.length; i += 1) {
     const p = points[i]!;
     const prev = points[i - 1];
     if (prev) {
@@ -54,7 +58,32 @@ export function mosaicCells(points: Point[], brushSize: number): Set<string> {
   return cells;
 }
 
-type MosaicCache = { key: string; cells: Map<string, [number, number, number]> };
+/**
+ * 一串点的外接范围。不用 Math.min(...xs)：展开传参有上限，长笔画（几万个采样点）会抛 RangeError。
+ * 空数组给 Infinity / -Infinity，和 Math.min() / Math.max() 无参时一样。
+ */
+export function pointExtent(points: readonly Point[]): { minX: number; minY: number; maxX: number; maxY: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+type MosaicCache = {
+  mode: string;
+  brushSize: number;
+  src: PixelSource | null;
+  /** 已经处理过的采样点个数 */
+  done: number;
+  cells: Map<string, [number, number, number]>;
+};
 const mosaicCache = new WeakMap<Annotation, MosaicCache>();
 
 /** 渲染时可用的原图：像素读取（取平均色）+ 可直接 drawImage 的位图（模糊用）。 */
@@ -64,19 +93,19 @@ export interface Backdrop {
 }
 
 function cellsOf(a: Extract<Annotation, { kind: 'mosaic' }>, src: PixelSource | null): MosaicCache {
-  const key = `${a.points.length}:${a.mode}`;
   let cache = mosaicCache.get(a);
-  if (cache && cache.key === key) return cache;
-  // 绘制过程中 points 只增不减：已算过的格子直接复用，只算新增的（规格 02 §5.2 性能要求）
-  const prev = cache?.cells;
+  // 绘制过程中 points 只增不减：已算过的格子和平均色直接留着，只补新增那一截经过的格子（规格 02 §5.2 性能要求）。
+  // 模式、笔刷、原图变了，或者点变少了（不是同一笔在长），从头算
+  const reusable = cache && cache.mode === a.mode && cache.brushSize === a.brushSize && cache.src === src && a.points.length >= cache.done;
+  if (cache && reusable && cache.done === a.points.length) return cache;
+  if (!cache || !reusable) {
+    cache = { mode: a.mode, brushSize: a.brushSize, src, done: 0, cells: new Map() };
+    mosaicCache.set(a, cache);
+  }
   const cell = mosaicCell(a.brushSize);
-  const cells = new Map<string, [number, number, number]>();
-  for (const c of mosaicCells(a.points, a.brushSize)) {
-    const known = prev?.get(c);
-    if (known) {
-      cells.set(c, known);
-      continue;
-    }
+  const { cells } = cache;
+  for (const c of mosaicCells(a.points, a.brushSize, cache.done)) {
+    if (cells.has(c)) continue;
     if (a.mode === 'blur' || !src) {
       cells.set(c, [0, 0, 0]);
       continue;
@@ -84,8 +113,7 @@ function cellsOf(a: Extract<Annotation, { kind: 'mosaic' }>, src: PixelSource | 
     const [cx, cy] = c.split(',').map(Number) as [number, number];
     cells.set(c, src.average(cx * cell, cy * cell, cell, cell));
   }
-  cache = { key, cells };
-  mosaicCache.set(a, cache);
+  cache.done = a.points.length;
   return cache;
 }
 
@@ -131,7 +159,7 @@ function drawMosaic(ctx: Ctx, a: Extract<Annotation, { kind: 'mosaic' }>, bg: Ba
  * 模糊马赛克等于没打。那里改成先缩小再平滑放大回去，效果接近高斯模糊，缩放走 GPU。
  */
 const canvasFilter = typeof CanvasRenderingContext2D !== 'undefined' && 'filter' in CanvasRenderingContext2D.prototype;
-let blurScratch: HTMLCanvasElement | OffscreenCanvas | null = null;
+let blurScratch: AnyCanvas | null = null;
 
 /** 把原图 (sx, sy, sw, sh) 这块模糊后画回同一位置（调用方先裁好剪切区域）。 */
 function drawBlurred(ctx: Ctx, src: CanvasImageSource, sx: number, sy: number, sw: number, sh: number, radius: number) {
@@ -145,12 +173,12 @@ function drawBlurred(ctx: Ctx, src: CanvasImageSource, sx: number, sy: number, s
   const target = Math.max(1, radius);
   let w = Math.max(1, Math.round(sw));
   let h = Math.max(1, Math.round(sh));
-  if (!blurScratch) blurScratch = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : document.createElement('canvas');
+  if (!blurScratch) blurScratch = createCanvas(w, h);
   if (blurScratch.width < w || blurScratch.height < h) {
     blurScratch.width = Math.max(blurScratch.width, w);
     blurScratch.height = Math.max(blurScratch.height, h);
   }
-  const tmp = blurScratch.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+  const tmp = context2d(blurScratch);
   if (!tmp) return;
   tmp.imageSmoothingEnabled = true;
   tmp.imageSmoothingQuality = 'high';
@@ -228,7 +256,7 @@ function drawMosaicRect(ctx: Ctx, a: Extract<Annotation, { kind: 'mosaicRect' }>
 
 /** 文字块排版：按框宽自动换行。英文按词断，中日韩按字断。 */
 export function wrapLabel(text: string, fontSize: number, maxWidth: number, bold = false): string[] {
-  measureCtx ??= new OffscreenCanvas(1, 1).getContext('2d');
+  measureCtx ??= context2d(createCanvas(1, 1));
   const ctx = measureCtx;
   if (!ctx) return [text];
   ctx.font = textFont({ fontSize, bold });
@@ -249,8 +277,16 @@ export function wrapLabel(text: string, fontSize: number, maxWidth: number, bold
         while (line && ctx.measureText(line).width > maxWidth) {
           const chars = Array.from(line);
           if (chars.length <= 1) break;
-          let n = chars.length - 1;
-          while (n > 1 && ctx.measureText(chars.slice(0, n).join('')).width > maxWidth) n -= 1;
+          // 二分找放得下的最多字数（以前从 L-1 一个个往下减着量，超长的词是 O(L²) 次量字）。
+          // 至少 1 个字，最多 L-1 个（整段已知放不下）
+          let lo = 1;
+          let hi = chars.length - 1;
+          while (lo < hi) {
+            const mid = (lo + hi + 1) >> 1;
+            if (ctx.measureText(chars.slice(0, mid).join('')).width > maxWidth) hi = mid - 1;
+            else lo = mid;
+          }
+          const n = lo;
           out.push(chars.slice(0, n).join(''));
           line = chars.slice(n).join('');
         }
@@ -277,7 +313,7 @@ export function labelLayout(a: Extract<Annotation, { kind: 'label' }>): { lines:
   const lh = a.fontSize * LABEL_LINE_HEIGHT;
   const total = lines.length * lh;
   const top = total < r.height && !a.top ? r.y + (r.height - total) / 2 : r.y;
-  measureCtx ??= new OffscreenCanvas(1, 1).getContext('2d');
+  measureCtx ??= context2d(createCanvas(1, 1));
   if (measureCtx) measureCtx.font = textFont({ fontSize: a.fontSize, bold: !!a.bold });
   return {
     lh,
@@ -825,10 +861,10 @@ export function drawAnnotation(ctx: Ctx, a: Annotation, bg: Backdrop, progress =
   ctx.restore();
 }
 
-let measureCtx: OffscreenCanvasRenderingContext2D | null = null;
+let measureCtx: AnyContext2D | null = null;
 
 export function measureText(a: { content: string; fontSize: number; bold: boolean }): { width: number; height: number } {
-  measureCtx ??= new OffscreenCanvas(1, 1).getContext('2d');
+  measureCtx ??= context2d(createCanvas(1, 1));
   const lines = a.content.split('\n');
   let width = 0;
   if (measureCtx) {
@@ -858,11 +894,10 @@ export function annotationBounds(a: Annotation): Rect {
       const pts = a.kind === 'distance' ? [a.from, a.to] : [a.vertex, a.a, a.b];
       // 标签在线外面一点，留足余量
       const pad = Math.max(10, a.lineWidth * 6) * 4 + a.lineWidth * 4;
-      const xs = pts.map((p) => p.x);
-      const ys = pts.map((p) => p.y);
-      const x = Math.min(...xs) - pad;
-      const y = Math.min(...ys) - pad;
-      return { x, y, width: Math.max(...xs) - x + pad, height: Math.max(...ys) - y + pad };
+      const b = pointExtent(pts);
+      const x = b.minX - pad;
+      const y = b.minY - pad;
+      return { x, y, width: b.maxX - x + pad, height: b.maxY - y + pad };
     }
     case 'magnifier': {
       const r = a.radius * 1.2 + 4;
@@ -885,11 +920,10 @@ export function annotationBounds(a: Annotation): Rect {
     case 'highlight':
     case 'mosaic': {
       const r = a.kind === 'mosaic' ? a.brushSize + mosaicCell(a.brushSize) : a.lineWidth;
-      const xs = a.points.map((p) => p.x);
-      const ys = a.points.map((p) => p.y);
-      const x = Math.min(...xs) - pad(r);
-      const y = Math.min(...ys) - pad(r);
-      return { x, y, width: Math.max(...xs) - x + pad(r), height: Math.max(...ys) - y + pad(r) };
+      const b = pointExtent(a.points);
+      const x = b.minX - pad(r);
+      const y = b.minY - pad(r);
+      return { x, y, width: b.maxX - x + pad(r), height: b.maxY - y + pad(r) };
     }
     case 'text': {
       const m = measureText(a);

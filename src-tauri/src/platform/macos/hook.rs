@@ -9,6 +9,8 @@
 //!   不用把焦点让给被滚动的窗口），按键由本地监听收下并吞掉。用户中途点了别的窗口、焦点
 //!   跑掉之后，本地监听就收不到了 —— 有「辅助功能」权限时另开一个事件拦截（CGEventTap）
 //!   在全局兜住，没有权限就只有本地这一路。
+//! - **自动滚动的打断**：别的键、点别的程序（全局监听鼠标按下，不要权限）都报上去；我们自己发的
+//!   合成滚轮靠"刚发过"的时间窗认出来（`input::recently_scrolled`），不算用户滚的。
 
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,6 +33,12 @@ use crate::platform::{HookEvent, HookKey};
 static TX: Mutex<Option<Sender<HookEvent>>> = Mutex::new(None);
 /// 事件拦截的端口，回调里被系统停用后要靠它重新启用
 static TAP_PORT: AtomicUsize = AtomicUsize::new(0);
+/// 自动滚动进行中：空格归我们（用来暂停），不交给页面（页面收到空格会翻一整屏，拼接就跟丢了）
+static SWALLOW_SPACE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_swallow_space(on: bool) {
+    SWALLOW_SPACE.store(on, Ordering::SeqCst);
+}
 
 /// `NSEvent` 监听句柄。只在主线程上创建和移除，这里只是带着它跨线程。
 pub(super) struct Monitors(pub Vec<Retained<AnyObject>>);
@@ -67,6 +75,7 @@ impl Drop for Guard {
             let _ = handle.join();
         }
         *TX.lock() = None;
+        SWALLOW_SPACE.store(false, Ordering::SeqCst);
     }
 }
 
@@ -85,13 +94,29 @@ fn key_of(code: i64) -> Option<HookKey> {
     }
 }
 
+/// Enter / Esc / Backspace 以外的键：报上去（打断自动滚动用）。返回要不要吞掉 ——
+/// 只有自动滚动进行中的空格要吞，其余照常放行
+fn other_key(code: i64, down: bool) -> bool {
+    let space = code == ffi::kVK_Space;
+    if down {
+        emit(HookEvent::Key(if space { HookKey::Space } else { HookKey::Other }));
+    }
+    space && SWALLOW_SPACE.load(Ordering::SeqCst)
+}
+
 fn emit_wheel(event: &NSEvent) {
     let (x, y) = geometry::point_to_physical(geometry::flip_point(NSEvent::mouseLocation()));
     emit(HookEvent::Wheel {
         delta: (event.scrollingDeltaY() * 10.0) as i32,
         x,
         y,
+        injected: input::recently_scrolled(),
     });
+}
+
+fn emit_mouse_down() {
+    let (x, y) = geometry::point_to_physical(geometry::flip_point(NSEvent::mouseLocation()));
+    emit(HookEvent::MouseDown { x, y });
 }
 
 pub fn install(tx: Sender<HookEvent>) -> AppResult<Guard> {
@@ -100,10 +125,19 @@ pub fn install(tx: Sender<HookEvent>) -> AppResult<Guard> {
         let mut list = Vec::new();
         let global = RcBlock::new(|event: NonNull<NSEvent>| {
             // SAFETY: 回调期间事件对象有效。
-            emit_wheel(unsafe { event.as_ref() });
+            let e = unsafe { event.as_ref() };
+            if e.r#type() == NSEventType::ScrollWheel {
+                emit_wheel(e);
+            } else {
+                // 点了别的程序（遮罩穿透时点到的都是别人）：自动滚动要停
+                emit_mouse_down();
+            }
         });
         if let Some(m) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
-            NSEventMask::ScrollWheel,
+            NSEventMask::ScrollWheel
+                | NSEventMask::LeftMouseDown
+                | NSEventMask::RightMouseDown
+                | NSEventMask::OtherMouseDown,
             &global,
         ) {
             list.push(m);
@@ -119,6 +153,11 @@ pub fn install(tx: Sender<HookEvent>) -> AppResult<Guard> {
                     emit(HookEvent::Key(key));
                 }
                 // 按下、松开都吞掉，别让页面再处理一遍
+                return std::ptr::null_mut();
+            } else if other_key(
+                i64::from(e.keyCode()),
+                kind == NSEventType::KeyDown && !e.isARepeat(),
+            ) {
                 return std::ptr::null_mut();
             }
             event.as_ptr()
@@ -236,6 +275,7 @@ unsafe extern "C" fn key_tap_callback(
             }
             std::ptr::null_mut()
         }
+        None if other_key(code, kind == ffi::kCGEventKeyDown) => std::ptr::null_mut(),
         None => event,
     }
 }

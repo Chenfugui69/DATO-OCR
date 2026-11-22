@@ -3,7 +3,9 @@
 //! 鼠标键不在这里：录制每一拍直接问系统按着没有（`mouse_buttons`），不用监听。
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -73,18 +75,36 @@ pub fn install(tx: Sender<RecordInput>) -> AppResult<Guard> {
         down: HashSet::new(),
     });
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
+    // 钩子线程自己的线程号：等就绪超时的时候靠它投 WM_QUIT 让线程退出
+    let tid = Arc::new(AtomicU32::new(0));
+    let thread_tid = Arc::clone(&tid);
     let handle = std::thread::Builder::new()
         .name("record-input".into())
         .spawn(move || {
+            let tid = thread_tid;
             // SAFETY: 钩子在本线程安装和卸载，消息循环保证回调能被调度。
             unsafe {
                 let module = GetModuleHandleW(None).ok().map(|m| m.into());
+                tid.store(GetCurrentThreadId(), Ordering::SeqCst);
                 let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
                 let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
-                let _ = ready_tx.send(match (&mouse, &keyboard) {
-                    (Ok(_), Ok(_)) => Ok(GetCurrentThreadId()),
-                    _ => Err("安装录屏的键盘监听失败".into()),
+                let ok = mouse.is_ok() && keyboard.is_ok();
+                let sent = ready_tx.send(if ok {
+                    Ok(GetCurrentThreadId())
+                } else {
+                    Err("安装录屏的键盘监听失败".into())
                 });
+                // 只装上一个，或者等的那头已经超时走了（发不出去）：把装上的那个卸掉再退出，
+                // 不然半装的全局钩子没人管，一直拖着整个系统的输入
+                if !ok || sent.is_err() {
+                    if let Ok(h) = mouse {
+                        let _ = UnhookWindowsHookEx(h);
+                    }
+                    if let Ok(h) = keyboard {
+                        let _ = UnhookWindowsHookEx(h);
+                    }
+                    return;
+                }
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
@@ -98,10 +118,26 @@ pub fn install(tx: Sender<RecordInput>) -> AppResult<Guard> {
                 }
             }
         })?;
-    let thread_id = ready_rx
-        .recv_timeout(Duration::from_secs(3))
-        .map_err(|_| AppError::msg("钩子线程没有响应"))?
-        .map_err(AppError::Msg)?;
+    let thread_id = match ready_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(id)) => id,
+        Ok(Err(err)) => {
+            *STATE.lock() = None;
+            return Err(AppError::Msg(err));
+        }
+        Err(_) => {
+            // 线程卡住了：已经进了消息循环的话投 WM_QUIT 让它卸钩子退出；还没走到那一步的，
+            // 它之后发就绪时发现这头已经不等了（接收端随本函数返回丢掉），自己卸掉退出
+            let id = tid.load(Ordering::SeqCst);
+            if id != 0 {
+                // SAFETY: 只是往那个线程的消息队列投一条消息，线程不在了就返回失败
+                unsafe {
+                    let _ = PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+            *STATE.lock() = None;
+            return Err(AppError::msg("钩子线程没有响应"));
+        }
+    };
     Ok(Guard {
         thread_id,
         handle: Some(handle),

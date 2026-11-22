@@ -1,5 +1,7 @@
 // 原始像素源：放大镜、取色、马赛克都直接读原始像素，不经过任何已叠加标注的画布。
 
+import { context2d, createCanvas } from '@/lib/canvas';
+
 export interface PixelSource {
   width: number;
   height: number;
@@ -46,8 +48,7 @@ export function rgbaSource(width: number, height: number, data: Uint8ClampedArra
 export function bitmapSource(bitmap: ImageBitmap): PixelSource {
   const TILE = 256;
   const tiles = new Map<string, ImageData>();
-  const canvas = new OffscreenCanvas(TILE, TILE);
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const ctx = context2d(createCanvas(TILE, TILE), { willReadFrequently: true });
   const tileOf = (tx: number, ty: number): ImageData | null => {
     const key = `${tx},${ty}`;
     let tile = tiles.get(key);

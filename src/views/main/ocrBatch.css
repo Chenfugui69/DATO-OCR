@@ -1,0 +1,115 @@
+/* ── 批量识字（识字记录页） ── */
+.ocr-batch {
+  margin-bottom: var(--cn-space-3);
+  padding: var(--cn-space-3);
+  border-radius: var(--cn-radius-lg);
+  background: var(--cn-bg-elevated);
+  box-shadow: var(--cn-shadow-sm), 0 0 0 0.5px var(--cn-separator);
+}
+.ocr-batch__head {
+  display: flex;
+  align-items: center;
+  gap: var(--cn-space-2);
+}
+.ocr-batch__icon {
+  flex: none;
+  color: var(--cn-accent);
+}
+.ocr-batch__text {
+  flex: 1;
+  min-width: 0;
+}
+.ocr-batch__title {
+  font: var(--cn-text-body);
+  font-weight: 600;
+}
+.ocr-batch__sub {
+  margin-top: 2px;
+  font: var(--cn-text-footnote);
+  color: var(--cn-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ocr-batch__bar {
+  height: 6px;
+  margin-top: var(--cn-space-3);
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-fill-tertiary);
+  overflow: hidden;
+}
+.ocr-batch__bar div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--cn-accent);
+  transition: width 200ms var(--cn-ease-out);
+}
+.ocr-batch__notices {
+  margin: var(--cn-space-2) 0 0;
+  padding-left: 1.2em;
+  font: var(--cn-text-footnote);
+  color: var(--cn-warning);
+}
+.ocr-batch__errors {
+  margin-top: var(--cn-space-2);
+  font: var(--cn-text-footnote);
+}
+.ocr-batch__errors summary {
+  cursor: pointer;
+  color: var(--cn-red);
+}
+.ocr-batch__errors ul {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 160px;
+  overflow: auto;
+}
+.ocr-batch__errors li {
+  display: flex;
+  gap: var(--cn-space-2);
+  padding: 2px 0;
+}
+.ocr-batch__err-file {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ocr-batch__err-msg {
+  min-width: 0;
+  color: var(--cn-label-secondary);
+}
+
+/* 拖着文件进窗口：盖在列表上，不挡松手（事件是窗口层面收的） */
+.ocr-batch-drop {
+  position: absolute;
+  inset: var(--cn-space-2) var(--cn-space-6) var(--cn-space-6);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--cn-space-2);
+  border: 2px dashed var(--cn-accent);
+  border-radius: var(--cn-radius-xl);
+  background: color-mix(in srgb, var(--cn-bg-window) 85%, transparent);
+  color: var(--cn-accent);
+  pointer-events: none;
+  animation: cn-fade-in 120ms var(--cn-ease-out);
+}
+.ocr-batch-drop[data-empty='true'] {
+  border-color: var(--cn-label-tertiary);
+  color: var(--cn-label-secondary);
+}
+.ocr-batch-drop__title {
+  font: var(--cn-text-title-3);
+}
+.ocr-batch-drop__sub {
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.ocr-history-page {
+  position: relative;
+}

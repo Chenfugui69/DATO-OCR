@@ -35,6 +35,8 @@ pub struct NewClip {
     pub origin_text: Option<String>,
     /// 来自哪种设备（iphone / mac / pc …，见迁移 004）
     pub device_kind: Option<String>,
+    /// 密码管理器标了"别记录"、设置是"隐藏保护"：记下但打码、不同步、不进全文索引（见迁移 007）
+    pub concealed: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -67,6 +69,12 @@ pub struct ClipItem {
     pub origin_text: Option<String>,
     /// 来自哪种设备：iphone | ipad | android | mac | macbook | pc | laptop | apple
     pub device_kind: Option<String>,
+    /// 隐藏内容（密码管理器复制的）：界面上打码显示
+    pub concealed: bool,
+    /// 常用片段（不在历史里，见迁移 007）
+    pub snippet: bool,
+    /// 片段的标题
+    pub snippet_title: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -96,6 +104,11 @@ pub struct ClipQuery {
     /// 上一页最后一条的游标，`pinned:last_used_at:id`
     pub cursor: Option<String>,
     pub limit: u32,
+    /// 只要常用片段（按用户排的顺序，一次给全，不分页）。不给 = 只要历史，片段不混进来
+    pub snippets: bool,
+    /// 隐藏内容（密码管理器复制的）也要。默认不要：MCP、智能推荐、手机网页这些后台调用方
+    /// 都走这个查询，不给的话它们天然拿不到；只有面板、主窗口的列表（前端 ipc 里）显式要
+    pub include_concealed: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -111,6 +124,8 @@ pub struct ClipStats {
     pub total: i64,
     pub pinned: i64,
     pub favorite: i64,
+    /// 常用片段有几条（不算在 total 里）
+    pub snippets: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -133,7 +148,8 @@ pub struct ClipGroup {
 const ITEM_COLUMNS: &str =
     "id, type, preview, content_html IS NOT NULL, file_path, thumb_path, file_list,
     char_count, size_bytes, width, height, source_app, source_icon, truncated, pinned, favorite,
-    note, group_id, created_at, last_used_at, device_id IS NOT NULL, origin_text, device_kind";
+    note, group_id, created_at, last_used_at, device_id IS NOT NULL, origin_text, device_kind,
+    concealed, snippet, snippet_title";
 
 fn map_item(row: &Row<'_>) -> rusqlite::Result<ClipItem> {
     let files: Option<String> = row.get(6)?;
@@ -163,6 +179,9 @@ fn map_item(row: &Row<'_>) -> rusqlite::Result<ClipItem> {
         last_used_at: row.get(19)?,
         origin_text: row.get(21)?,
         device_kind: row.get(22)?,
+        concealed: row.get(23)?,
+        snippet: row.get(24)?,
+        snippet_title: row.get(25)?,
     })
 }
 
@@ -187,15 +206,32 @@ fn search_text(item: &NewClip) -> String {
 }
 
 /// 最近 200 条里找相同哈希。
+///
+/// 旧写法先按 last_used_at 取最近 200 条再筛 hash，SQLite 只能全表扫描再临时排序，
+/// 每次复制都要扫一遍整张表。现在分两步、都走索引：
+/// 1. 按 idx_clip_hash 取这个哈希最近用过的一条（同一哈希通常只有一两行）；
+/// 2. 用 idx_clip_order（pinned IN (0,1) + last_used_at 范围）数比它更新的有几条，
+///    不到 200 条就说明它在最近 200 条里。子查询带 LIMIT，最多数 200 行。
 pub fn find_duplicate(conn: &Connection, hash: &str) -> AppResult<Option<i64>> {
-    Ok(conn
+    let newest: Option<(i64, i64)> = conn
         .query_row(
-            "SELECT id FROM (SELECT id, hash FROM clipboard_items ORDER BY last_used_at DESC LIMIT ?1)
-             WHERE hash = ?2 LIMIT 1",
-            params![DEDUP_WINDOW, hash],
-            |r| r.get(0),
+            // 片段不参与去重：复制了和片段一样的字照样记一条历史，片段本身不冒泡、不被历史"认领"
+            "SELECT id, last_used_at FROM clipboard_items WHERE hash = ?1 AND snippet = 0
+             ORDER BY last_used_at DESC, id DESC LIMIT 1",
+            [hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?)
+        .optional()?;
+    let Some((id, used_at)) = newest else {
+        return Ok(None);
+    };
+    let newer: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM clipboard_items
+           WHERE pinned IN (0, 1) AND last_used_at > ?1 LIMIT ?2)",
+        params![used_at, DEDUP_WINDOW],
+        |r| r.get(0),
+    )?;
+    Ok((newer < DEDUP_WINDOW).then_some(id))
 }
 
 /// 已有记录"冒泡"到最前：只改 last_used_at，不动 created_at。
@@ -208,14 +244,22 @@ pub fn touch(conn: &Connection, id: i64) -> AppResult<()> {
 }
 
 pub fn insert(conn: &mut Connection, item: &NewClip) -> AppResult<i64> {
-    let now = now_ms();
     let tx = conn.transaction()?;
+    let id = insert_row(&tx, item)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// 插一行并写全文索引（隐藏内容不写索引：搜不到，也不在索引文件里留下密码的分词）
+fn insert_row(tx: &Connection, item: &NewClip) -> AppResult<i64> {
+    let now = now_ms();
     tx.execute(
         "INSERT INTO clipboard_items (type, content_text, content_html, content_rtf, file_path, thumb_path,
             file_list, preview, hash, char_count, size_bytes, width, height, source_app, source_app_path,
-            source_icon, truncated, created_at, last_used_at, sync_id, device_id, sync_state, origin_text, device_kind)
+            source_icon, truncated, created_at, last_used_at, sync_id, device_id, sync_state, origin_text, device_kind,
+            concealed)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18,
-            ?19, ?20, ?21, ?22, ?23)",
+            ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             item.kind,
             item.content_text,
@@ -241,12 +285,173 @@ pub fn insert(conn: &mut Connection, item: &NewClip) -> AppResult<i64> {
             if item.device_id.is_some() { 2 } else { 0 },
             item.origin_text,
             item.device_kind,
+            item.concealed,
         ],
     )?;
     let id = tx.last_insert_rowid();
-    fts_upsert(&tx, "clipboard_fts", id, &search_text(item))?;
+    if !item.concealed {
+        fts_upsert(tx, "clipboard_fts", id, &search_text(item))?;
+    }
+    Ok(id)
+}
+
+/// 一条已有记录改成隐藏内容（去重命中了：密码管理器又复制了一遍之前普通复制过的同一段字）。
+/// 全文索引里那份也删掉
+pub fn mark_concealed(conn: &Connection, id: i64) -> AppResult<()> {
+    conn.execute(
+        "UPDATE clipboard_items SET concealed = 1 WHERE id = ?1 AND snippet = 0",
+        [id],
+    )?;
+    fts_delete(conn, "clipboard_fts", id)?;
+    Ok(())
+}
+
+/// 是不是隐藏内容（同步、MCP 读取前问一下；找不到的当不是）
+pub fn is_concealed(conn: &Connection, id: i64) -> AppResult<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT concealed FROM clipboard_items WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// 最近用过的时间早于 `before`（毫秒）的隐藏内容。置顶、收藏的不算：用户特意留下的。
+/// 按最近用过算而不是首次复制：同一个密码过一会儿又复制了一次，从那次重新计时
+pub fn expired_concealed_ids(conn: &Connection, before: i64) -> AppResult<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM clipboard_items
+         WHERE concealed = 1 AND pinned = 0 AND favorite = 0 AND last_used_at < ?1",
+    )?;
+    let ids = stmt
+        .query_map([before], |r| r.get::<_, i64>(0))?
+        .flatten()
+        .collect();
+    Ok(ids)
+}
+
+/// 按库里现在的内容重建一条的全文索引（备注、片段标题改了之后）。隐藏内容不建
+fn reindex(conn: &Connection, id: i64) -> AppResult<()> {
+    // 正文、文件列表、来源应用、短信原文、备注、片段标题（都可能是空的），是不是隐藏内容
+    type IndexRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+    );
+    let row: Option<IndexRow> = conn
+        .query_row(
+            "SELECT content_text, file_list, source_app, origin_text, note, snippet_title, concealed
+             FROM clipboard_items WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((text, files, app, origin, note, title, concealed)) = row else {
+        return Ok(());
+    };
+    if concealed {
+        return fts_delete(conn, "clipboard_fts", id);
+    }
+    // 正文部分和入库时一样用 search_text 拼，免得重建后丢掉验证码的短信原文（origin_text），
+    // 或文件名的切法和入库时不一致
+    let mut all = search_text(&NewClip {
+        content_text: text,
+        files: files
+            .and_then(|f| serde_json::from_str(&f).ok())
+            .unwrap_or_default(),
+        source_app: app,
+        origin_text: origin,
+        ..Default::default()
+    });
+    for extra in [note, title].into_iter().flatten() {
+        all.push(' ');
+        all.push_str(&extra);
+    }
+    fts_upsert(conn, "clipboard_fts", id, &all)
+}
+
+// ───────────────────────── 常用片段 ─────────────────────────
+
+/// 新建一条片段（`item` 是按文字分好类的内容），排在最后。返回 ID
+pub fn insert_snippet(conn: &mut Connection, item: &NewClip, title: &str) -> AppResult<i64> {
+    let tx = conn.transaction()?;
+    let plain = NewClip {
+        concealed: false,
+        ..item.clone()
+    };
+    let id = insert_row(&tx, &plain)?;
+    tx.execute(
+        "UPDATE clipboard_items SET snippet = 1, snippet_title = ?1,
+            snippet_order = (SELECT COALESCE(MAX(snippet_order), 0) + 1 FROM clipboard_items WHERE snippet = 1)
+         WHERE id = ?2",
+        params![title, id],
+    )?;
+    reindex(&tx, id)?;
     tx.commit()?;
     Ok(id)
+}
+
+/// 改一条片段的标题和内容（`item` 是按新内容分好类的）
+pub fn update_snippet(conn: &mut Connection, id: i64, item: &NewClip, title: &str) -> AppResult<()> {
+    let tx = conn.transaction()?;
+    let n = tx.execute(
+        "UPDATE clipboard_items SET type = ?1, content_text = ?2, preview = ?3, hash = ?4,
+            char_count = ?5, size_bytes = ?6, truncated = ?7, snippet_title = ?8
+         WHERE id = ?9 AND snippet = 1",
+        params![
+            item.kind,
+            item.content_text,
+            item.preview,
+            item.hash,
+            item.char_count,
+            item.size_bytes,
+            item.truncated,
+            title,
+            id
+        ],
+    )?;
+    if n == 0 {
+        return Err(AppError::NotFound(format!("片段 {id}")));
+    }
+    reindex(&tx, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 片段按 `ids` 的顺序重新排（没列进来的排在后面，相对顺序不变）
+pub fn reorder_snippets(conn: &mut Connection, ids: &[i64]) -> AppResult<()> {
+    let tx = conn.transaction()?;
+    let rest: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM clipboard_items WHERE snippet = 1 ORDER BY snippet_order, id",
+        )?;
+        let all: Vec<i64> = stmt.query_map([], |r| r.get(0))?.flatten().collect();
+        all.into_iter().filter(|id| !ids.contains(id)).collect()
+    };
+    for (n, id) in ids.iter().chain(rest.iter()).enumerate() {
+        tx.execute(
+            "UPDATE clipboard_items SET snippet_order = ?1 WHERE id = ?2 AND snippet = 1",
+            params![n as i64 + 1, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// 最近用过的一条（不管是不是置顶）：(id, 类型)
@@ -294,6 +499,13 @@ pub fn query(conn: &Connection, q: &ClipQuery) -> AppResult<ClipPage> {
     if let Some(m) = q.keyword.as_deref().and_then(tokenize::match_query) {
         wheres.push("id IN (SELECT rowid FROM clipboard_fts WHERE clipboard_fts MATCH ?)".into());
         args.push(Box::new(m));
+    }
+    if q.snippets {
+        return query_snippets(conn, wheres, args);
+    }
+    wheres.push("snippet = 0".into());
+    if !q.include_concealed {
+        wheres.push("concealed = 0".into());
     }
     if !q.kinds.is_empty() {
         let marks = vec!["?"; q.kinds.len()].join(",");
@@ -363,20 +575,50 @@ pub fn query(conn: &Connection, q: &ClipQuery) -> AppResult<ClipPage> {
     Ok(ClipPage { items, next_cursor })
 }
 
+/// 片段一次全给（几十条的量），按用户排的顺序；只认关键词，类型 / 置顶 / 分组这些历史的筛选不管
+fn query_snippets(
+    conn: &Connection,
+    mut wheres: Vec<String>,
+    args: Vec<Box<dyn ToSql>>,
+) -> AppResult<ClipPage> {
+    wheres.push("snippet = 1".into());
+    let sql = format!(
+        "SELECT {ITEM_COLUMNS} FROM clipboard_items WHERE {}
+         ORDER BY snippet_order, id LIMIT 1000",
+        wheres.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let items: Vec<ClipItem> = stmt
+        .query_map(params_from_iter(args.iter().map(|a| a.as_ref())), map_item)?
+        .collect::<Result<_, _>>()?;
+    Ok(ClipPage {
+        items,
+        next_cursor: None,
+    })
+}
+
 fn parse_cursor(s: &str) -> Option<(i64, i64, i64)> {
     let mut parts = s.split(':').map(|p| p.parse::<i64>().ok());
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
 pub fn stats(conn: &Connection) -> AppResult<ClipStats> {
+    // 拆成三个子查询：总数走最小的覆盖索引，置顶走 idx_clip_order，收藏走 idx_clip_fav 部分索引，
+    // 不必把整张表（含正文、HTML）读一遍
+    // 片段数走 idx_clip_snippet 部分索引；总数照旧数整张表再减掉片段（加 WHERE snippet = 0 就用不上覆盖索引了）
     Ok(conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(pinned), 0), COALESCE(SUM(favorite), 0) FROM clipboard_items",
+        "SELECT (SELECT COUNT(*) FROM clipboard_items),
+                (SELECT COUNT(*) FROM clipboard_items WHERE pinned = 1),
+                (SELECT COUNT(*) FROM clipboard_items WHERE favorite = 1),
+                (SELECT COUNT(*) FROM clipboard_items WHERE snippet = 1)",
         [],
         |r| {
+            let snippets: i64 = r.get(3)?;
             Ok(ClipStats {
-                total: r.get(0)?,
+                total: r.get::<_, i64>(0)? - snippets,
                 pinned: r.get(1)?,
                 favorite: r.get(2)?,
+                snippets,
             })
         },
     )?)
@@ -424,24 +666,8 @@ pub fn set_note(conn: &Connection, id: i64, note: Option<&str>) -> AppResult<()>
         "UPDATE clipboard_items SET note = ?1 WHERE id = ?2",
         params![note, id],
     )?;
-    // 备注也要能搜到：重建这一条的索引
-    let (text, files, app): (Option<String>, Option<String>, Option<String>) = conn.query_row(
-        "SELECT content_text, file_list, source_app FROM clipboard_items WHERE id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    let mut all = format!(
-        "{} {} {}",
-        text.unwrap_or_default(),
-        files.unwrap_or_default(),
-        app.unwrap_or_default()
-    );
-    if let Some(n) = note {
-        all.push(' ');
-        all.push_str(n);
-    }
-    fts_upsert(conn, "clipboard_fts", id, &all)?;
-    Ok(())
+    // 备注也要能搜到：重建这一条的索引（隐藏内容照旧不建）
+    reindex(conn, id)
 }
 
 pub fn set_group(conn: &Connection, ids: &[i64], group: Option<i64>) -> AppResult<()> {
@@ -537,11 +763,12 @@ pub fn delete_group(conn: &Connection, id: i64) -> AppResult<()> {
 /// 清理候选：`scope` 为 all / unpinned。永不删除置顶、收藏、有备注、已分组的条目
 /// （"all" 也一样遵守，除非显式 force）。
 pub fn ids_for_clear(conn: &Connection, scope: &str) -> AppResult<Vec<i64>> {
+    // 片段不算历史：清空历史（哪怕"全部清空"）也不动它们，要删在片段里删
     let sql = match scope {
-        "everything" => "SELECT id FROM clipboard_items",
+        "everything" => "SELECT id FROM clipboard_items WHERE snippet = 0",
         _ => {
             "SELECT id FROM clipboard_items
-              WHERE pinned = 0 AND favorite = 0 AND note IS NULL AND group_id IS NULL"
+              WHERE pinned = 0 AND favorite = 0 AND note IS NULL AND group_id IS NULL AND snippet = 0"
         }
     };
     let mut stmt = conn.prepare(sql)?;
@@ -553,7 +780,8 @@ pub fn ids_for_clear(conn: &Connection, scope: &str) -> AppResult<Vec<i64>> {
 
 /// 保留策略（默认关闭）：超出天数或条数的普通条目。
 pub fn ids_for_retention(conn: &Connection, days: u32, max_items: u32) -> AppResult<Vec<i64>> {
-    let protected = "pinned = 0 AND favorite = 0 AND note IS NULL AND group_id IS NULL";
+    // 片段长期保留，不受天数 / 条数影响
+    let protected = "pinned = 0 AND favorite = 0 AND note IS NULL AND group_id IS NULL AND snippet = 0";
     let mut ids: Vec<i64> = Vec::new();
     if days > 0 {
         let cutoff = now_ms() - i64::from(days) * 86_400_000;
@@ -866,6 +1094,110 @@ mod tests {
         assert_eq!(page.items[0].id, a);
         assert_eq!(db.with(|c| find_duplicate(c, "h-b")).unwrap(), Some(b));
         assert_eq!(db.with(|c| find_duplicate(c, "h-zzz")).unwrap(), None);
+    }
+
+    /// 隐藏内容：不进全文索引、后台调用方默认查不到、到期能挑出来；去重命中时普通记录能改成隐藏
+    #[test]
+    fn concealed_items_are_hidden_from_search_and_default_queries() {
+        let db = Db::open_in_memory().unwrap();
+        let (secret, plain) = db
+            .with(|c| {
+                let secret = insert(
+                    c,
+                    &NewClip {
+                        concealed: true,
+                        ..text_clip("hunter2密码")
+                    },
+                )?;
+                let plain = insert(c, &text_clip("普通密码提示"))?;
+                Ok((secret, plain))
+            })
+            .unwrap();
+        let q = |keyword: Option<&str>, include: bool| {
+            db.with(|c| {
+                query(
+                    c,
+                    &ClipQuery {
+                        keyword: keyword.map(String::from),
+                        include_concealed: include,
+                        limit: 10,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(q(None, false), vec![plain]);
+        assert_eq!(q(None, true).len(), 2);
+        // 搜不到：索引里根本没有它
+        assert_eq!(q(Some("hunter2"), true), Vec::<i64>::new());
+        assert!(db.with(|c| get_item(c, secret)).unwrap().concealed);
+        assert!(db.with(|c| is_concealed(c, secret)).unwrap());
+        let later = now_ms() + 1000;
+        assert_eq!(db.with(|c| expired_concealed_ids(c, later)).unwrap(), vec![secret]);
+        assert!(db.with(|c| expired_concealed_ids(c, 0)).unwrap().is_empty());
+        // 普通的那条被密码管理器又复制了一遍：改成隐藏，从索引里拿掉，备注重建索引时也不再加回去
+        db.with(|c| mark_concealed(c, plain)).unwrap();
+        db.with(|c| set_note(c, plain, Some("备注"))).unwrap();
+        assert!(q(Some("密码"), true).is_empty());
+        assert!(q(None, false).is_empty());
+    }
+
+    /// 片段：不在历史里、不参与去重、清理不动它；按排的顺序给、能搜标题
+    #[test]
+    fn snippets_live_outside_history() {
+        let db = Db::open_in_memory().unwrap();
+        let (h, a, b) = db
+            .with(|c| {
+                let h = insert(c, &text_clip("公司地址"))?;
+                let a = insert_snippet(c, &text_clip("北京市海淀区"), "公司地址")?;
+                let b = insert_snippet(c, &text_clip("谢谢，收到"), "回复")?;
+                Ok((h, a, b))
+            })
+            .unwrap();
+        let history = db
+            .with(|c| query(c, &ClipQuery { limit: 10, ..Default::default() }))
+            .unwrap();
+        assert_eq!(history.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![h]);
+        let snippets = |keyword: Option<&str>| {
+            db.with(|c| {
+                query(
+                    c,
+                    &ClipQuery {
+                        snippets: true,
+                        keyword: keyword.map(String::from),
+                        limit: 10,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(snippets(None), vec![a, b]);
+        assert_eq!(snippets(Some("回复")), vec![b]);
+        db.with(|c| reorder_snippets(c, &[b])).unwrap();
+        assert_eq!(snippets(None), vec![b, a]);
+        db.with(|c| update_snippet(c, a, &text_clip("上海市浦东新区"), "新地址"))
+            .unwrap();
+        assert_eq!(snippets(Some("浦东")), vec![a]);
+        let item = db.with(|c| get_item(c, a)).unwrap();
+        assert!(item.snippet);
+        assert_eq!(item.snippet_title.as_deref(), Some("新地址"));
+        // 去重不认片段（同样的哈希只找到历史那条）
+        assert_eq!(db.with(|c| find_duplicate(c, "h-谢谢，收到")).unwrap(), None);
+        // 清空历史、保留策略都不动片段
+        assert_eq!(db.with(|c| ids_for_clear(c, "everything")).unwrap(), vec![h]);
+        assert_eq!(db.with(|c| ids_for_retention(c, 0, 1)).unwrap(), Vec::<i64>::new());
+        let stats = db.with(|c| stats(c)).unwrap();
+        assert_eq!((stats.total, stats.snippets), (1, 2));
     }
 
     #[test]

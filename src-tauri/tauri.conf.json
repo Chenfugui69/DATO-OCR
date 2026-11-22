@@ -31,10 +31,17 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost shot: http://shot.localhost data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost shot: http://shot.localhost asset: http://asset.localhost",
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost shot: http://shot.localhost data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost shot: http://shot.localhost asset: http://asset.localhost; media-src 'self' asset: http://asset.localhost; base-uri 'none'; form-action 'none'; object-src 'none'",
       "assetProtocol": {
         "enable": true,
-        "scope": ["$DATA/DATO OCR/**", "$DATA/DATO COR/**", "$DATA/CHENOCR/**", "$TEMP/**"]
+        "scope": [
+          "$DATA/DATO OCR/clipboard/**",
+          "$DATA/DATO OCR/screenshots/**",
+          "$DATA/DATO OCR/ocr/**",
+          "$DATA/DATO OCR/app-icons/**",
+          "$DATA/DATO OCR/ai/**",
+          "$DATA/DATO OCR/temp/**"
+        ]
       }
     }
   },

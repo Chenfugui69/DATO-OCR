@@ -1,7 +1,8 @@
 // AI 对话组件：划词面板、识字窗口、独立 AI 窗口共用。
 //
 // 上下文（选中的文字 / 识字结果 / 截图）附在第一条提问上一起发出去；快捷提问里的 {text}
-// 直接换成上下文文字。回答是流式的，随时可以停。对话只留在这个窗口的内存里。
+// 直接换成上下文文字。回答是流式的，随时可以停。
+// 每答完一轮（出错 / 停下但已经有内容的也算）整段存进对话历史（设置里能关），独立 AI 窗口的历史侧栏里翻看、接着聊。
 
 import './ai.css';
 
@@ -15,9 +16,10 @@ import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 
 import { ai, capture, system } from '@/lib/ipc';
+import { isSafeLink } from '@/lib/markdown';
 import { assetUrl, shotUrl } from '@/lib/platform';
 import { useSettings, useSettingsStore } from '@/lib/settings';
-import { THINKING_LEVELS, type ChatImage, type ChatMessage, type ChatTurn, type ThinkingLevel } from '@/lib/types';
+import { THINKING_LEVELS, type AiChatDetail, type AiChatMessage, type AiChatSource, type ChatImage, type ChatMessage, type ChatTurn, type ThinkingLevel } from '@/lib/types';
 import { Button, EmptyState, IconButton, Select, Slider } from '@/ui/controls';
 import { notify } from '@/ui/overlays';
 import { type OrbColor, ORB_COLORS, WaterOrb } from '@/views/clipboard-panel/WaterOrb';
@@ -35,6 +37,76 @@ export interface ChatContext {
 type Turn = ChatTurn;
 
 const newId = () => Math.random().toString(36).slice(2, 10);
+
+/** 流式回答攒这么久（毫秒）才往界面上刷一次：每个 delta 都刷的话，长回答每来几个字就要整段重做 Markdown + 净化 + 切段 + 量高度 */
+const FLUSH_MS = 60;
+
+/** 已经连同对话挪到独立 AI 窗口的图：归那边管，这个窗口清空对话时不能放掉 */
+const handedOff = new Set<string>();
+
+/** 每段对话（交给外面的那份 turns 数组）在历史里的 id：挪去独立窗口时带过去，那边接着存进同一段 */
+const chatOf = new WeakMap<ChatTurn[], string>();
+/** 已经挪去独立窗口的对话：这边不再往历史里存它（不然两边各存各的，互相覆盖） */
+const handedOffChats = new Set<string>();
+
+/** 对话要挪去别的窗口接着聊时调用：里面用户加的图从此归新窗口释放，这边也不再存这段对话 */
+export function handOffChatImages(turns: ChatTurn[]) {
+  for (const m of turns) for (const img of m.images ?? []) if (img.kind === 'store') handedOff.add(img.id);
+  const id = chatOf.get(turns);
+  if (id) handedOffChats.add(id);
+}
+
+/** 这段对话（`onTurnsChange` 给出去的那份）在历史里的 id；还没问过就是 undefined */
+export function chatIdOf(turns: ChatTurn[]): string | undefined {
+  return chatOf.get(turns);
+}
+
+/** 历史里存的一条 → 对话组件里的一条 */
+export function turnsFromHistory(detail: AiChatDetail): ChatTurn[] {
+  return detail.messages.map((m) => ({
+    id: newId(),
+    role: m.role,
+    content: m.content,
+    sent: m.sent ?? undefined,
+    images: m.images,
+    template: m.template ?? undefined,
+    model: m.model ?? undefined,
+    reasoning: m.reasoning ?? undefined,
+    error: m.error ?? undefined,
+    at: m.at ?? undefined,
+    streaming: false,
+  }));
+}
+
+/** 对话组件里的一条 → 存进历史的一条 */
+function toHistory(m: ChatTurn): AiChatMessage {
+  return {
+    role: m.role,
+    content: m.content,
+    sent: m.sent ?? null,
+    reasoning: m.reasoning || null,
+    images: m.images ?? [],
+    model: m.model ?? null,
+    error: m.error ?? null,
+    template: m.template ?? null,
+    at: m.at ?? null,
+  };
+}
+
+/**
+ * 把对话和待发附件里用户加的图从后端内存图库放掉。发出去的图后面每一轮还要随历史重发，
+ * 所以只在对话清空 / 换上下文 / 组件卸载时放；`keep` 里的是接下来还要用的（换进来的历史里也有）。
+ * 后端只认 ai-attach- 开头的 id，截图之类的上下文图混进来也不会被误删。
+ */
+function releaseChatImages(turns: ChatTurn[], pending: ChatImage[], keep?: ChatTurn[]) {
+  const keepIds = new Set<string>();
+  for (const m of keep ?? []) for (const img of m.images ?? []) if (img.kind === 'store') keepIds.add(img.id);
+  const ids = new Set<string>();
+  for (const img of [...turns.flatMap((m) => m.images ?? []), ...pending]) {
+    if (img.kind === 'store' && !handedOff.has(img.id) && !keepIds.has(img.id)) ids.add(img.id);
+  }
+  if (ids.size > 0) void ai.releaseImages([...ids]).catch(() => undefined);
+}
 
 export function imageUrl(img: ChatImage): string | undefined {
   return img.kind === 'store' ? shotUrl(img.id) : assetUrl(img.path);
@@ -186,6 +258,10 @@ export function AiChat({
   initialTurns,
   onTurnsChange,
   ask: pendingAsk,
+  origin,
+  chatId: initialChatId,
+  initialModel,
+  onChatId,
 }: {
   context: ChatContext | null;
   /** 变了就开新对话（换了上下文） */
@@ -198,6 +274,14 @@ export function AiChat({
   onTurnsChange?: (turns: ChatTurn[]) => void;
   /** 打开就直接问这句（划词面板底部输入框里打的字）；id 变了才算新的一问 */
   ask?: { id: number; text: string } | null;
+  /** 存进历史时记的来源；不给就按用法猜（识字窗口的上下文是 ocr，划词面板是紧凑的） */
+  origin?: AiChatSource;
+  /** 接着的是历史里哪一段（从历史打开、从划词面板挪过来）；跟着 resetKey 一起换 */
+  chatId?: string | null;
+  /** 接着旧对话时用它当时的模型（`服务商id/模型名`），跟着 resetKey 一起换 */
+  initialModel?: string | null;
+  /** 正在聊的这段在历史里的 id 变了（开了新对话 / 第一次提问） */
+  onChatId?: (id: string | null) => void;
 }) {
   const { t } = useTranslation();
   const settings = useSettings();
@@ -214,19 +298,52 @@ export function AiChat({
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const stick = useRef(true);
+  /** 最新的对话和待发附件：换上下文、卸载时要知道放掉哪些图（副作用的闭包里拿到的是旧值） */
+  const turnsRef = useRef(turns);
+  turnsRef.current = turns;
+  const attachRef = useRef(attach);
+  attachRef.current = attach;
+  /** 最近一次攒着还没刷到界面上的流式内容的定时器（卸载时取消） */
+  const flushTimer = useRef(0);
+  /** 这段对话在历史里的 id：第一次提问时才定（空对话不存），开新对话清掉 */
+  const chatIdRef = useRef<string | null>(initialChatId ?? null);
+  const onChatIdRef = useRef(onChatId);
+  onChatIdRef.current = onChatId;
+  const setChatId = (id: string | null) => {
+    chatIdRef.current = id;
+    onChatIdRef.current?.(id);
+  };
+  /** 加一 = 该存一次历史了（在渲染完之后存，拿到的是刷完最后一段的对话） */
+  const [saveTick, setSaveTick] = useState(0);
+  const source: AiChatSource = origin ?? (initial?.source === 'ocr' ? 'ocr' : compact ? 'selection' : 'window');
 
   useEffect(() => {
+    // 换上下文 = 开新对话：上一段对话里用户加的图放掉（换进来的历史里还在用的留着）
+    releaseChatImages(turnsRef.current, attachRef.current, initialTurns);
     setContext(initial);
     setTurns((initialTurns ?? []).map((m) => ({ ...m, streaming: false })));
     setInput('');
     setAttach([]);
     if (running.current) void ai.cancel(running.current);
     running.current = null;
+    setChatId(initialChatId ?? null);
+    if (initialModel) setModel(initialModel);
     // 不让浏览器为了露出输入框去滚动外层（划词面板的抽屉还在滑进来的路上，一滚整块内容就跳）
     window.setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
     // initial 跟着 resetKey 一起变，只认 resetKey
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetKey]);
+
+  // 卸载（关面板、切布局）：还在回答的停掉，免得后端一直往没人听的通道里推；用户加的图放掉
+  useEffect(
+    () => () => {
+      window.clearTimeout(flushTimer.current);
+      if (running.current) void ai.cancel(running.current);
+      running.current = null;
+      releaseChatImages(turnsRef.current, attachRef.current);
+    },
+    [],
+  );
 
   const models = useMemo(
     () =>
@@ -237,7 +354,26 @@ export function AiChat({
   );
   const activeModel = models.some((m) => m.value === model) ? model : models.some((m) => m.value === cfg?.defaultModel) ? cfg!.defaultModel : (models[0]?.value ?? '');
 
-  useEffect(() => onTurnsChange?.(turns), [turns, onTurnsChange]);
+  useEffect(() => {
+    // 先记下这份对话是历史里的哪一段，外面拿到它去挪窗口时才查得到
+    if (chatIdRef.current) chatOf.set(turns, chatIdRef.current);
+    onTurnsChange?.(turns);
+  }, [turns, onTurnsChange]);
+
+  // 答完一轮：整段存进历史。正在回答的、出错又一个字没有的回答不存（出错没内容的那一问也就不触发保存）
+  useEffect(() => {
+    if (saveTick === 0) return;
+    const id = chatIdRef.current;
+    if (!id || handedOffChats.has(id) || cfg?.saveHistory === false) return;
+    const list = turnsRef.current.filter((m) => !m.streaming && !(m.role === 'assistant' && !m.content && !m.reasoning));
+    if (!list.some((m) => m.role === 'assistant')) return;
+    const ctx = context && (context.text?.trim() || context.images.length > 0) ? { text: context.text ?? null, images: context.images, source: context.source } : null;
+    void ai
+      .historySave({ id, model: activeModel || null, source, context: ctx, messages: list.map(toHistory) })
+      .catch((err) => console.warn('保存 AI 对话历史失败', err));
+    // 只认 saveTick：其余的都是这一刻的值
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saveTick]);
 
   const thinking: ThinkingLevel = cfg?.thinking ?? 'auto';
 
@@ -277,15 +413,18 @@ export function AiChat({
       if (!question.trim() && !template) return;
       if (running.current) return;
       const first = history.length === 0;
+      // 第一次提问才给这段对话定 id（空对话不进历史）；挪走了的对话这边再问就算新的一段
+      if (!chatIdRef.current || handedOffChats.has(chatIdRef.current)) setChatId(crypto.randomUUID());
       const user: Turn = {
         id: newId(),
+        at: Date.now(),
         role: 'user',
         content: template ? question : question.trim(),
         sent: first ? compose(question.trim(), context, template) : template ? compose('', context, template) : question.trim(),
         images: [...(first ? (context?.images ?? []) : []), ...mine],
         template,
       };
-      const reply: Turn = { id: newId(), role: 'assistant', content: '', streaming: true };
+      const reply: Turn = { id: newId(), at: Date.now(), role: 'assistant', content: '', streaming: true };
       const next = [...history, user];
       setTurns([...next, reply]);
       setInput('');
@@ -297,21 +436,50 @@ export function AiChat({
         .filter((m) => !m.error)
         .map((m) => ({ role: m.role, content: m.sent ?? m.content, images: m.images ?? [] }));
       const patch = (fn: (r: Turn) => Turn) => setTurns((all) => all.map((m) => (m.id === reply.id ? fn(m) : m)));
+      // 正文和思考过程的 delta 先攒着，每 FLUSH_MS 一起刷一次；结束 / 出错前先把攒着的刷完
+      let pendingText = '';
+      let pendingReasoning = '';
+      let timer = 0;
+      /** 收到过正文 / 思考：出错时有内容才存 */
+      let got = false;
+      const flush = () => {
+        window.clearTimeout(timer);
+        timer = 0;
+        if (!pendingText && !pendingReasoning) return;
+        const text = pendingText;
+        const reasoning = pendingReasoning;
+        pendingText = '';
+        pendingReasoning = '';
+        patch((r) => ({ ...r, content: r.content + text, reasoning: reasoning ? (r.reasoning ?? '') + reasoning : r.reasoning }));
+      };
+      const queue = () => {
+        if (!timer) flushTimer.current = timer = window.setTimeout(flush, FLUSH_MS);
+      };
       try {
         await ai.chat({ id: requestId, model: activeModel || null, messages, thinking }, (e) => {
           if (e.type === 'start') patch((r) => ({ ...r, model: e.model }));
-          else if (e.type === 'delta') patch((r) => ({ ...r, content: r.content + e.text }));
-          else if (e.type === 'reasoning') patch((r) => ({ ...r, reasoning: (r.reasoning ?? '') + e.text }));
-          else if (e.type === 'notice') patch((r) => ({ ...r, notice: e.message }));
+          else if (e.type === 'delta') {
+            pendingText += e.text;
+            got = true;
+            queue();
+          } else if (e.type === 'reasoning') {
+            pendingReasoning += e.text;
+            got = true;
+            queue();
+          } else if (e.type === 'notice') patch((r) => ({ ...r, notice: e.message }));
           else {
+            flush();
             if (e.type === 'error') patch((r) => ({ ...r, error: e.message, streaming: false }));
             else patch((r) => ({ ...r, streaming: false }));
             if (running.current === requestId) running.current = null;
+            if (e.type === 'done' || got) setSaveTick((n) => n + 1);
           }
         });
       } catch (err) {
+        flush();
         patch((r) => ({ ...r, error: err instanceof Error ? err.message : String(err), streaming: false }));
         running.current = null;
+        if (got) setSaveTick((n) => n + 1);
       }
     },
     [turns, context, activeModel, thinking, attach, t],
@@ -345,7 +513,10 @@ export function AiChat({
     if (!running.current) return;
     void ai.cancel(running.current);
     running.current = null;
+    const cut = turnsRef.current.find((m) => m.streaming);
     setTurns((all) => all.map((m) => (m.streaming ? { ...m, streaming: false } : m)));
+    // 停下的回答已经有内容才存；后端停下前攒着的最后一段还会再送来一次，稍等一下再存
+    if (cut && (cut.content || cut.reasoning)) window.setTimeout(() => setSaveTick((n) => n + 1), 400);
   };
 
   const regenerate = () => {
@@ -355,6 +526,12 @@ export function AiChat({
   };
 
   const busy = turns.some((m) => m.streaming);
+  /** 开新对话：旧对话里用户加的图不再随历史重发了，放掉 */
+  const newChat = () => {
+    releaseChatImages(turns, []);
+    setTurns([]);
+    setChatId(null);
+  };
   const style = { '--ai-font': `${cfg?.panel.fontSize ?? 14}px` } as React.CSSProperties;
 
   if (cfg && models.length === 0) {
@@ -451,14 +628,14 @@ export function AiChat({
       {roomy ? (
         <div className="ai__top">
           <span style={{ flex: 1 }} />
-          <IconButton icon={SquarePen} size="sm" label={t('ai.newChat')} disabled={busy || turns.length === 0} onClick={() => setTurns([])} />
+          <IconButton icon={SquarePen} size="sm" label={t('ai.newChat')} disabled={busy || turns.length === 0} onClick={newChat} />
           {toolbar}
         </div>
       ) : (
         <div className="ai__bar">
           {modelPickers}
           <span style={{ flex: 1 }} />
-          <IconButton icon={SquarePen} size="sm" label={t('ai.newChat')} disabled={busy || turns.length === 0} onClick={() => setTurns([])} />
+          <IconButton icon={SquarePen} size="sm" label={t('ai.newChat')} disabled={busy || turns.length === 0} onClick={newChat} />
           {toolbar}
         </div>
       )}
@@ -484,12 +661,11 @@ export function AiChat({
           else if (performance.now() - userScrollAt.current < 800) stick.current = false;
         }}
         onClick={(e) => {
-          // 回答里的链接用系统浏览器打开，不在窗口里跳走
-          const a = (e.target as HTMLElement).closest('a');
-          if (a?.href) {
-            e.preventDefault();
-            void system.openUrl(a.href);
-          }
+          // 回答里的链接用系统浏览器打开，不在窗口里跳走；不是 http(s) / mailto 的一律拦下不开
+          const a = (e.target as Element).closest('a, area') as HTMLAnchorElement | HTMLAreaElement | null;
+          if (!a) return;
+          e.preventDefault();
+          if (a.href && isSafeLink(a.href)) void system.openUrl(a.href);
         }}
       >
         {turns.length === 0 ? (

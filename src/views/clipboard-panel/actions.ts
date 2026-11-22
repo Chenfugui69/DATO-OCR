@@ -4,7 +4,7 @@ import type { TFunction } from 'i18next';
 
 import { clipboard, ocr } from '@/lib/ipc';
 import type { ClipGroup, ClipItem } from '@/lib/types';
-import { notify, promptDialog } from '@/ui/overlays';
+import { confirmDialog, notify, promptDialog } from '@/ui/overlays';
 import type { NativeItem } from '@/ui/nativeMenu';
 
 export function clipMenu(
@@ -76,7 +76,16 @@ export function clipMenu(
     });
   }
   items.push({ separator: true });
-  if ((item.type === 'text' || item.type === 'link') && opts.onTranslate) {
+  // 存为片段：复制一份长期留着（隐藏内容不行：密码不该绕过自动删除一直留着）
+  if (['text', 'link', 'color'].includes(item.type) && !item.concealed) {
+    items.push({
+      label: t('clip.snippet.saveAs'),
+      popIcon: 'snippet',
+      onSelect: () => run(clipboard.snippetSave(item.id).then(() => notify.success(t('clip.snippet.saved')))),
+    });
+  }
+  // 隐藏内容不给翻译：会把密码发给翻译服务
+  if ((item.type === 'text' || item.type === 'link') && opts.onTranslate && !item.concealed) {
     items.push({ label: t('clip.translate'), popIcon: 'translate', onSelect: () => opts.onTranslate?.(item) });
   }
   if (item.type === 'image') {
@@ -88,4 +97,55 @@ export function clipMenu(
   if (item.type === 'link') items.push({ label: t('clip.openLink'), popIcon: 'link', onSelect: () => run(clipboard.open(item.id)) });
   items.push({ separator: true }, { label: t('common.delete'), popIcon: 'trash', danger: true, onSelect: () => run(clipboard.remove([item.id])) });
   return items;
+}
+
+/** 常用片段的右键菜单：粘贴、复制、编辑、挪位置、删除 */
+export function snippetMenu(
+  item: ClipItem,
+  t: TFunction,
+  opts: {
+    onEdit: (item: ClipItem) => void;
+    /** 往前 / 往后挪一格（第一条没有往前，最后一条没有往后） */
+    onMove: (item: ClipItem, dir: -1 | 1) => void;
+    first: boolean;
+    last: boolean;
+    /** 删之前问一句（主窗口）。面板里不问：面板窗口顶上那截被裁掉了，居中弹的确认框会被切掉一半 */
+    confirmDelete?: boolean;
+  },
+): NativeItem[] {
+  const run = (p: Promise<unknown>) => void p.catch(notify.error);
+  const name = item.snippetTitle || (item.preview ?? '').slice(0, 20);
+  const items: NativeItem[] = [
+    { label: t('clip.paste'), popIcon: 'paste', onSelect: () => run(clipboard.paste(item.id)) },
+    { label: t('clip.copy'), popIcon: 'copy', onSelect: () => run(clipboard.copy(item.id).then(() => notify.success(t('clip.copied')))) },
+    { separator: true },
+    { label: t('clip.snippet.edit'), popIcon: 'edit', onSelect: () => opts.onEdit(item) },
+  ];
+  if (!opts.first) items.push({ label: t('clip.snippet.moveUp'), popIcon: 'moveUp', onSelect: () => opts.onMove(item, -1) });
+  if (!opts.last) items.push({ label: t('clip.snippet.moveDown'), popIcon: 'moveDown', onSelect: () => opts.onMove(item, 1) });
+  items.push(
+    { separator: true },
+    {
+      label: t('clip.snippet.delete'),
+      popIcon: 'trash',
+      danger: true,
+      onSelect: () =>
+        run(
+          (opts.confirmDelete ? confirmDialog({ title: t('clip.snippet.deleteAsk', { name }), danger: true, confirmLabel: t('common.delete') }) : Promise.resolve(true)).then(
+            (ok) => (ok ? clipboard.remove([item.id]) : undefined),
+          ),
+        ),
+    },
+  );
+  return items;
+}
+
+/** 片段挪一格：按现在的顺序交换后整体重排 */
+export function moveSnippet(list: ClipItem[], item: ClipItem, dir: -1 | 1): Promise<void> {
+  const ids = list.map((i) => i.id);
+  const from = ids.indexOf(item.id);
+  const to = from + dir;
+  if (from < 0 || to < 0 || to >= ids.length) return Promise.resolve();
+  [ids[from], ids[to]] = [ids[to]!, ids[from]!];
+  return clipboard.snippetReorder(ids);
 }

@@ -23,6 +23,9 @@ const PAD: f64 = 40.0;
 
 /// 第几次拖：结束时加一，跟随线程看到变了就停
 static GEN: AtomicU64 = AtomicU64::new(0);
+/// 松手后最多再等这么久：页面一直没调 `end`（页面卡住、事件丢了）就自己收起，
+/// 不然两条轮询线程一直转、影子窗口一直挂在屏幕上
+const RELEASE_GRACE: Duration = Duration::from_secs(2);
 /// 最近一次拖动松手时鼠标在哪（物理像素）、什么时候。拖放粘贴要点在这里，而不是点的那一刻
 /// 鼠标在的地方：松手后到点下去有零点几秒，这期间用户顺手一挪鼠标就点偏了，粘贴落了空
 static RELEASED_AT: parking_lot::Mutex<Option<((i32, i32), std::time::Instant)>> = parking_lot::Mutex::new(None);
@@ -95,8 +98,25 @@ pub fn start(app: &AppHandle, items: Value, grab: (f64, f64), origin: String) ->
     std::thread::spawn(move || {
         let mut last = None;
         let mut released = false;
+        let mut released_at: Option<std::time::Instant> = None;
         let mut left = false;
         while GEN.load(Ordering::SeqCst) == gen {
+            // 兜底：松手好一会儿了页面还没收尾，自己收（两条线程都看 GEN，一起停）
+            if released_at.is_some_and(|t| t.elapsed() >= RELEASE_GRACE) {
+                tracing::debug!("拖动影子：松手后页面没收尾，自己收起");
+                let ui = follow_app.clone();
+                let queued = follow_app.run_on_main_thread(move || {
+                    // 在主线程上再看一次：这期间开始了新的一次拖动（start 也在主线程上）就别动它
+                    if GEN.load(Ordering::SeqCst) == gen {
+                        end(&ui);
+                    }
+                });
+                if queued.is_err() {
+                    // 排不上主线程（程序在退出）：至少让另一条轮询线程停下
+                    let _ = GEN.compare_exchange(gen, gen + 1, Ordering::SeqCst, Ordering::SeqCst);
+                }
+                break;
+            }
             let cursor = platform::cursor_position();
             let outside = match (cursor, origin_rect) {
                 (Some((x, y)), Some(r)) => !r.contains_point(x, y),
@@ -111,6 +131,7 @@ pub fn start(app: &AppHandle, items: Value, grab: (f64, f64), origin: String) ->
             // 松手了：同样告诉页面，带上是不是松在窗口外面（穿透的窗口连松开都收不到）
             if !released && platform::mouse_buttons() & 1 == 0 {
                 released = true;
+                released_at = Some(std::time::Instant::now());
                 if let Some(c) = cursor {
                     *RELEASED_AT.lock() = Some((c, std::time::Instant::now()));
                 }

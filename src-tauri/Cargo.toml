@@ -138,6 +138,8 @@ windows = { version = "0.62", features = [
   "Media_Playback",
   "Media_SpeechSynthesis",
   "Storage_Streams",
+  # 批量识字：PDF 一页页渲染成图（Windows.Data.Pdf）
+  "Data_Pdf",
 ] }
 
 # 二维码 / 条码识别（ZXing 的 Rust 移植，Apache-2.0）：一维码、二维码、Data Matrix、PDF417、Aztec 都认。

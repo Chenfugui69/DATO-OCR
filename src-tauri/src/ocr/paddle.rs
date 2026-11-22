@@ -176,9 +176,7 @@ fn extract(archive: &Path, staging: &Path, target: &Path) -> AppResult<()> {
 /// 删掉已安装的引擎（先停掉正在跑的进程）。
 pub fn remove(app: &AppHandle) -> AppResult<()> {
     let st = state(app);
-    if let Some(mut engine) = st.ocr.paddle.lock().take() {
-        engine.kill();
-    }
+    st.ocr.stop_paddle();
     let dir = engines_root(&st.paths).join("paddle");
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;

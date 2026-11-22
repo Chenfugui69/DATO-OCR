@@ -21,6 +21,8 @@ pub enum Purpose {
     Update,
     /// 下载安装包：几十 MB，不设总超时，只要一直有数据进来就行
     Download,
+    /// 截图上传到用户配置的图床：传一张图（长截图、GIF 可能几十 MB），给足总时间；不跟跨主机的重定向
+    Upload,
 }
 
 pub fn client(app: &AppHandle, purpose: Purpose) -> reqwest::Client {
@@ -44,7 +46,24 @@ pub fn client(app: &AppHandle, purpose: Purpose) -> reqwest::Client {
         Purpose::Sync => builder.timeout(Duration::from_secs(90)),
         Purpose::Update => builder.timeout(Duration::from_secs(20)),
         Purpose::Download => builder.read_timeout(Duration::from_secs(60)),
+        Purpose::Upload => builder.timeout(Duration::from_secs(180)),
     };
+    // 上传的请求头里也带着用户填的令牌（`Authorization`、`X-API-Key`……），同样只跟同主机的跳转
+    if purpose == Purpose::Ai || purpose == Purpose::Upload {
+        // 自定义接口地址跳到别的主机时，reqwest 只会去掉 Authorization，`x-api-key` 这类自定义头会跟着带过去：
+        // 只跟同一主机内的跳转，跨主机的停下（把 3xx 原样交回去，当作出错）
+        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let same_host = attempt
+                .previous()
+                .last()
+                .is_some_and(|prev| prev.host_str() == attempt.url().host_str());
+            if same_host && attempt.previous().len() < 5 {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }));
+    }
     builder = match net.proxy_mode.as_str() {
         "none" => builder.no_proxy(),
         "custom" if !net.proxy_url.is_empty() => {
@@ -64,8 +83,40 @@ pub fn client(app: &AppHandle, purpose: Purpose) -> reqwest::Client {
         // system：reqwest 默认读 HTTP(S)_PROXY 环境变量和系统的代理设置（Windows / macOS）
         _ => builder,
     };
-    let client = builder.build().unwrap_or_default();
+    // 构建失败（多半是系统的 TLS / 代理配置有问题）时不能退回 `Client::default()`：那个没有任何超时，
+    // 翻译换源、AI 流式读都靠超时兜底，请求挂住就一直挂着。退回一个只带同样超时、不配代理的最简客户端
+    let client = match builder.build() {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!("按网络设置构建 HTTP 客户端失败，改用最简配置：{err}");
+            fallback_client(purpose)
+        }
+    };
     cache.retain(|(p, _, _)| *p != purpose);
     cache.push((purpose, key, client.clone()));
     client
+}
+
+/// 和上面同样的超时，别的都不配。还失败就只能用默认客户端了（再记一笔）
+fn fallback_client(purpose: Purpose) -> reqwest::Client {
+    let connect = Duration::from_secs(if purpose == Purpose::Translate { 5 } else { 15 });
+    let builder = reqwest::Client::builder().connect_timeout(connect);
+    let builder = match purpose {
+        Purpose::Translate => builder.timeout(Duration::from_secs(5)),
+        Purpose::Ai => builder.read_timeout(Duration::from_secs(120)),
+        Purpose::Sync => builder.timeout(Duration::from_secs(90)),
+        Purpose::Update => builder.timeout(Duration::from_secs(20)),
+        Purpose::Download => builder.read_timeout(Duration::from_secs(60)),
+        Purpose::Upload => builder.timeout(Duration::from_secs(180)),
+    };
+    // 退回的最简客户端也不能跟着跨主机跳转把令牌带过去：上传干脆不跟任何跳转
+    let builder = if purpose == Purpose::Upload {
+        builder.redirect(reqwest::redirect::Policy::none())
+    } else {
+        builder
+    };
+    builder.build().unwrap_or_else(|err| {
+        tracing::error!("最简 HTTP 客户端也建不出来，用默认的（没有超时）：{err}");
+        reqwest::Client::default()
+    })
 }

@@ -31,9 +31,13 @@ pub struct Lines {
     pub cols: Vec<u32>,
 }
 
-fn luminance(img: &RgbaImage) -> Vec<i32> {
+/// 每像素一个字节（0..=255 放得下）：长截图进来时比 i32 省 3/4 内存，用的时候再转 i32 比差值
+fn luminance(img: &RgbaImage) -> Vec<u8> {
     img.pixels()
-        .map(|p| (i32::from(p[0]) * 299 + i32::from(p[1]) * 587 + i32::from(p[2]) * 114) / 1000)
+        .map(|p| {
+            let v = (u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114) / 1000;
+            u8::try_from(v).unwrap_or(u8::MAX)
+        })
         .collect()
 }
 
@@ -80,7 +84,7 @@ pub fn ruling_lines(img: &RgbaImage) -> Lines {
         return Lines::default();
     }
     let lum = luminance(img);
-    let at = |x: u32, y: u32| lum[(y * w + x) as usize];
+    let at = |x: u32, y: u32| i32::from(lum[y as usize * w as usize + x as usize]);
     let is_h = |x: u32, y: u32| {
         let v = at(x, y);
         (v - at(x, y - SIDE)).abs() > CONTRAST && (v - at(x, y + SIDE)).abs() > CONTRAST
@@ -205,14 +209,15 @@ fn row_cuts(boxes: &[Box2]) -> Vec<f64> {
 /// 一段竖线在 [y0, y1) 这段里在不在（合并单元格时这段线是没有的）
 fn has_v_segment(img: &RgbaImage, x: u32, y0: u32, y1: u32) -> bool {
     let (w, h) = img.dimensions();
-    if x < SIDE || x + SIDE >= w || y1 <= y0 + 4 {
+    // 下面要读 x-1-SIDE 到 x+1+SIDE（看线两边各差 SIDE 的底色），所以两头各要多留一个像素
+    if x < SIDE + 1 || x + SIDE + 1 >= w || y1 <= y0 + 4 {
         return true;
     }
     let lum = |x: u32, y: u32| {
         let p = img.get_pixel(x, y);
         (i32::from(p[0]) * 299 + i32::from(p[1]) * 587 + i32::from(p[2]) * 114) / 1000
     };
-    let (a, b) = (y0 + 2, y1.min(h) - 2);
+    let (a, b) = (y0 + 2, y1.min(h).saturating_sub(2));
     let hits = (a..b)
         .filter(|&y| {
             (x.saturating_sub(1)..=x + 1).any(|xx| {
@@ -226,14 +231,15 @@ fn has_v_segment(img: &RgbaImage, x: u32, y0: u32, y1: u32) -> bool {
 
 fn has_h_segment(img: &RgbaImage, y: u32, x0: u32, x1: u32) -> bool {
     let (w, h) = img.dimensions();
-    if y < SIDE || y + SIDE >= h || x1 <= x0 + 4 {
+    // 同 has_v_segment：要读 y-1-SIDE 到 y+1+SIDE
+    if y < SIDE + 1 || y + SIDE + 1 >= h || x1 <= x0 + 4 {
         return true;
     }
     let lum = |x: u32, y: u32| {
         let p = img.get_pixel(x, y);
         (i32::from(p[0]) * 299 + i32::from(p[1]) * 587 + i32::from(p[2]) * 114) / 1000
     };
-    let (a, b) = (x0 + 2, x1.min(w) - 2);
+    let (a, b) = (x0 + 2, x1.min(w).saturating_sub(2));
     let hits = (a..b)
         .filter(|&x| {
             (y.saturating_sub(1)..=y + 1).any(|yy| {

@@ -25,14 +25,15 @@
 //! 文件大小：GIF 默认装进 720p、10 帧，只编码变了的块；视频默认 1080p，码率按画质给（屏幕内容
 //! 大块不动，码率可以给得很低），只在画面变了的时候出帧。
 //!
-//! 两个编码线程都顺手存一串小缩略图（每 250ms 一张），录完要剪辑时剪辑窗口拿来当时间轴。
+//! 开了"录完先剪辑"时，两个编码线程都顺手存一串小缩略图（每 250ms 一张，录得久了间隔加倍、总数有上限），
+//! 剪辑窗口拿来当时间轴。
 //! 录完：设置里开了"录完先剪辑"就交给 `record_edit`（打开剪辑窗口），否则直接保存；
 //! 视频有两条音轨（系统声音 + 麦克风）时先混成一条再保存。
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,11 +55,16 @@ pub const MAX_SECONDS: u64 = 60;
 const MAX_SIDE: u32 = 1600;
 /// 编码队列长度。编码跟不上时多出来的帧直接丢掉
 const QUEUE: usize = 6;
+/// 录制中拖动录制区域时，最快多久换一次抓屏位置
+const MOVE_EVERY: Duration = Duration::from_millis(150);
 /// 视频的最长边（"原始"分辨率时再大的选区也等比缩到这么大）
 const VIDEO_MAX_SIDE: u32 = 3840;
 /// 缩略图（剪辑窗口的时间轴和预览）：多久存一张、最长边
 const THUMB_EVERY_MS: u64 = 250;
 const THUMB_SIDE: u32 = 360;
+/// 缩略图最多存几张（每张几十 KB）：录满一小时的视频按 250ms 一张要一万多张。
+/// 超了就隔一张丢一张、间隔加倍
+const MAX_THUMBS: usize = 480;
 
 /// 录成什么
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -121,12 +127,40 @@ struct Active {
     stop: Arc<AtomicU8>,
     /// 用户拖了把手、录制区域挪到哪（本屏局部物理坐标）；录制线程下一拍取走
     moved: Option<PhysicalRect>,
+    /// 录制所属的截图会话。这个会话被别人收掉（遮罩卡死、命令行取消）时录制要跟着停，
+    /// 不然录制线程在后台一直录到时长上限
+    session_id: u64,
+    /// 录制线程最近一次跑过一拍的时刻。抓屏卡住不返回时它就不动了（见 `abandon_if_stalled`）
+    beat: Instant,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 
 pub fn is_active() -> bool {
     ACTIVE.lock().is_some()
+}
+
+/// 正在录制时，录制所属的截图会话
+pub fn session_id() -> Option<u64> {
+    ACTIVE.lock().as_ref().map(|a| a.session_id)
+}
+
+/// 录制线程超过 `max` 没跑一拍（系统抓屏卡住不返回之类）：录制当作丢掉，状态当场清掉，
+/// 返回录制所属的会话（调用方收掉）。卡住的线程哪天醒了看到"不要了"自己退出，
+/// 也不会再动已经换成别人的状态（见 `record`）
+pub fn abandon_if_stalled(max: Duration) -> Option<u64> {
+    let mut guard = ACTIVE.lock();
+    let a = guard.as_ref()?;
+    if a.beat.elapsed() < max {
+        return None;
+    }
+    a.stop.store(CANCEL, Ordering::SeqCst);
+    tracing::error!(
+        session = a.session_id,
+        stalled_ms = a.beat.elapsed().as_millis() as u64,
+        "录制线程很久没动了（抓屏可能卡住），录制丢掉、状态收回"
+    );
+    guard.take().map(|a| a.session_id)
 }
 
 #[derive(Clone, Serialize)]
@@ -157,6 +191,28 @@ enum Msg {
     End,
 }
 
+/// 编码线程和录制线程之间除了队列之外的约定
+#[derive(Clone, Default)]
+struct EncodeSide {
+    /// 队列里排着几帧（录制线程放进去加一、编码线程取出来减一）：录制线程据此在整帧复制、
+    /// 画效果之前就知道要不要丢这一帧。`SyncSender` 自己问不出还有没有空位
+    queued: Option<Arc<AtomicUsize>>,
+    /// 存剪辑窗口时间轴用的缩略图
+    thumbs: bool,
+}
+
+impl EncodeSide {
+    fn took_frame(&self) {
+        if let Some(q) = &self.queued {
+            // 新版 Rust 把它改名成 try_update；项目最低支持 1.82，那时还没有新名字
+            #[allow(deprecated)]
+            let _ = q.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(1))
+            });
+        }
+    }
+}
+
 /// 剪辑窗口的一张缩略图：JPEG
 #[derive(Clone)]
 pub struct Thumb {
@@ -177,19 +233,41 @@ pub struct Stats {
     pub thumbs: Vec<Thumb>,
 }
 
-/// 每 THUMB_EVERY_MS 存一张小缩略图
+/// 每 THUMB_EVERY_MS 存一张小缩略图（`on` = false 时什么都不存：没开"录完先剪辑"用不上）
 #[derive(Default)]
 struct Thumbs {
+    on: bool,
     list: Vec<Thumb>,
     next_ms: u64,
+    /// 现在多久存一张（0 = THUMB_EVERY_MS；张数超了就加倍）
+    every_ms: u64,
 }
 
 impl Thumbs {
+    fn new(on: bool) -> Self {
+        Self {
+            on,
+            ..Self::default()
+        }
+    }
+
     fn offer(&mut self, img: &RgbaImage, ms: u64) {
-        if ms < self.next_ms && !self.list.is_empty() {
+        if !self.on || (ms < self.next_ms && !self.list.is_empty()) {
             return;
         }
-        self.next_ms = ms + THUMB_EVERY_MS;
+        if self.every_ms == 0 {
+            self.every_ms = THUMB_EVERY_MS;
+        }
+        if self.list.len() >= MAX_THUMBS {
+            // 隔一张丢一张，之后间隔加倍：总数封顶，时间轴照样从头铺到尾
+            let mut i = 0;
+            self.list.retain(|_| {
+                i += 1;
+                i % 2 == 1
+            });
+            self.every_ms *= 2;
+        }
+        self.next_ms = ms + self.every_ms;
         let (w, h) = img.dimensions();
         let k = (f64::from(THUMB_SIDE) / f64::from(w.max(h))).min(1.0);
         let (tw, th) = (
@@ -240,6 +318,8 @@ pub fn start(
         suspended: false,
         stop: stop.clone(),
         moved: None,
+        session_id: session.id,
+        beat: Instant::now(),
     });
     tracing::info!(session = session.id, ?local, ?format, "开始录制");
 
@@ -303,11 +383,16 @@ pub fn start(
         encoding: video_encoding(&rec),
     };
     let looping = rec.gif_loop;
+    let queued = Arc::new(AtomicUsize::new(0));
+    let side = EncodeSide {
+        queued: Some(queued.clone()),
+        thumbs: rec.edit_before_save,
+    };
     let encoder = std::thread::Builder::new()
         .name("rec-encode".into())
         .spawn(move || match format {
-            RecordFormat::Mp4 => encode_video(rx, &enc_path, out, video_fps, options),
-            _ => encode(rx, &enc_path, out, format, looping),
+            RecordFormat::Mp4 => encode_video(rx, &enc_path, out, video_fps, options, side),
+            _ => encode(rx, &enc_path, out, format, looping, side),
         })?;
     // 摄像头画面：大小、形状、位置按设置（录制栏里拖过的位置）
     let camera = rec
@@ -338,6 +423,8 @@ pub fn start(
         cursor: settings.gif_cursor,
         stop,
         tx,
+        queued,
+        out,
         tmp,
         session_id: session.id,
     };
@@ -413,6 +500,10 @@ struct RecordCtx {
     cursor: bool,
     stop: Arc<AtomicU8>,
     tx: SyncSender<Msg>,
+    /// 队列里排着几帧（见 `EncodeSide::queued`）
+    queued: Arc<AtomicUsize>,
+    /// 输出尺寸：录制线程先缩到这么大再入队（队列里的帧小，编码线程也少做一步）
+    out: (u32, u32),
     tmp: PathBuf,
     session_id: u64,
     format: RecordFormat,
@@ -469,8 +560,24 @@ fn record(mut ctx: RecordCtx, encoder: std::thread::JoinHandle<AppResult<Stats>>
 
     // 录完（不是丢掉、没出错、不用先剪辑）：录制框留着，回到录制准备 —— 接着录下一段、打开文件夹看刚录的
     // 都方便，Esc / 关闭才收掉。丢掉、出错、要先剪辑（剪辑窗口别被遮罩压着）时整个收掉。
-    // 界面先换，编码的收尾（GIF 可能还要一会儿）在后面等：这时已经能开始录下一段
-    *ACTIVE.lock() = None;
+    // 界面先换，编码的收尾（GIF 可能还要一会儿）在后面等：这时已经能开始录下一段。
+    // 只收自己的：卡太久被 `abandon_if_stalled` 收掉以后可能已经开始了下一段录制，别把它的状态清了、界面换了
+    let owned = {
+        let mut guard = ACTIVE.lock();
+        let mine = guard
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(&a.stop, &ctx.stop));
+        if mine {
+            *guard = None;
+        }
+        mine
+    };
+    if !owned {
+        // 已经被当作丢掉了（发送端上面已经断开，编码线程会当作取消退出）
+        let _ = encoder.join();
+        let _ = std::fs::remove_file(&ctx.tmp);
+        return;
+    }
     let back = !cancelled
         && !ctx.edit
         && state(&app)
@@ -534,6 +641,22 @@ fn record(mut ctx: RecordCtx, encoder: std::thread::JoinHandle<AppResult<Stats>>
     }
 }
 
+/// 录制线程把画好效果的一帧缩到输出尺寸再入队：队列里压的是小图，编码线程也不用再缩。
+/// 规则和编码线程那边一样（那边留着同样的判断兜底，尺寸对上了就是原样）：
+/// 动图尺寸不等就等比缩；视频只差一两个像素（凑偶数）的直接交给编码线程裁
+fn fit_output(frame: RgbaImage, (w, h): (u32, u32), format: RecordFormat) -> RgbaImage {
+    let keep = if format == RecordFormat::Mp4 {
+        frame.width() < w + 2 && frame.height() < h + 2
+    } else {
+        frame.dimensions() == (w, h)
+    };
+    if keep {
+        frame
+    } else {
+        image::imageops::resize(&frame, w, h, image::imageops::FilterType::Triangle)
+    }
+}
+
 /// 录制循环：按帧率取最新画面，有变化才出帧。
 fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
     let interval = Duration::from_micros(1_000_000 / u64::from(ctx.fps));
@@ -562,6 +685,8 @@ fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
     let mut frames = 0u32;
     let mut dropped = 0u32;
     let mut last_progress: Option<Instant> = None;
+    let mut pending_move: Option<PhysicalRect> = None;
+    let mut last_move: Option<Instant> = None;
     loop {
         if ctx.stop.load(Ordering::SeqCst) != RUNNING {
             break;
@@ -573,8 +698,20 @@ fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
             break;
         }
         // 用户拖了把手：录制区域换到新位置（大小不变），下一帧从新位置抓
-        let moved = ACTIVE.lock().as_mut().and_then(|a| a.moved.take());
-        if let Some(local) = moved {
+        // 顺便报个平安（心跳），卡住的话自愈路径据此收回
+        let moved = ACTIVE.lock().as_mut().and_then(|a| {
+            a.beat = Instant::now();
+            a.moved.take()
+        });
+        // 拖把手时页面每 30ms 报一次新位置，每次都重开抓屏会话（Windows 上是重建 WGC 会话）太重：
+        // 最多每 MOVE_EVERY 换一次，拖停了最后那个位置照样换上
+        if moved.is_some() {
+            pending_move = moved;
+        }
+        let move_due = last_move.is_none_or(|t: Instant| t.elapsed() >= MOVE_EVERY);
+        if let Some(local) = pending_move.filter(|_| move_due) {
+            pending_move = None;
+            last_move = Some(Instant::now());
             match ScreenRecorder::start(ctx.monitor.id, local) {
                 Ok(r) => {
                     recorder = r;
@@ -636,11 +773,14 @@ fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
         ctx.fx.tick(now, local_cursor, platform::mouse_buttons());
         let Some(base) = clean.as_ref() else { continue };
         // 有摄像头画面时每一拍都出帧（人一直在动）；涟漪、轨迹没消完也是
-        if changed
+        let due = changed
             || camera.is_some()
             || ctx.fx.animating(now)
-            || (ctx.cursor && cursor != last_cursor)
-        {
+            || (ctx.cursor && cursor != last_cursor);
+        // 编码跟不上、队列已满：先别整帧复制、画效果，直接丢这一拍（`changed` 留着，下一拍再出）
+        if due && ctx.queued.load(Ordering::Acquire) >= QUEUE {
+            dropped += 1;
+        } else if due {
             let mut frame = base.clone();
             ctx.fx.draw_under(&mut frame, now);
             if ctx.cursor {
@@ -653,10 +793,16 @@ fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
                 }
             }
             let t = started.elapsed().as_millis() as u64;
+            let frame = fit_output(frame, ctx.out, ctx.format);
+            // 先记上再放：放进去之后编码线程马上取走、先减的话计数会多出一个
+            ctx.queued.fetch_add(1, Ordering::AcqRel);
             match ctx.tx.try_send(Msg::Frame(frame, t)) {
                 Ok(()) => frames += 1,
                 // 编码跟不上：丢这一帧，下一拍再说
-                Err(TrySendError::Full(_)) => dropped += 1,
+                Err(TrySendError::Full(_)) => {
+                    ctx.queued.fetch_sub(1, Ordering::AcqRel);
+                    dropped += 1;
+                }
                 Err(TrySendError::Disconnected(_)) => break,
             }
             changed = false;
@@ -829,6 +975,7 @@ fn encode(
     (w, h): (u32, u32),
     format: RecordFormat,
     looping: bool,
+    side: EncodeSide,
 ) -> AppResult<Stats> {
     let mut enc = AnimWriter::create(path, (w, h), format, looping)?;
     // 现在显示的画面（下一帧和它比）
@@ -838,8 +985,11 @@ fn encode(
     let mut written = 0u32;
     let mut end_ms = 0u64;
     let mut done = false;
-    let mut thumbs = Thumbs::default();
+    let mut thumbs = Thumbs::new(side.thumbs);
     for msg in rx {
+        if matches!(msg, Msg::Frame(..)) {
+            side.took_frame();
+        }
         match msg {
             Msg::Origin(_) => {}
             Msg::Frame(img, t) if img.width() == 0 => end_ms = t,
@@ -1005,16 +1155,18 @@ fn encode_video(
     (w, h): (u32, u32),
     fps: u32,
     options: platform::VideoOptions,
+    side: EncodeSide,
 ) -> AppResult<Stats> {
     let mut writer = platform::VideoWriter::create(path, w, h, fps, options)?;
     let warnings = writer.warnings().to_vec();
     let mut frames = 0u32;
     let mut end_ms = 0u64;
-    let mut thumbs = Thumbs::default();
+    let mut thumbs = Thumbs::new(side.thumbs);
     loop {
         match rx.recv() {
             Ok(Msg::Origin(at)) => writer.start(at),
             Ok(Msg::Frame(img, t)) => {
+                side.took_frame();
                 if img.width() == 0 {
                     end_ms = t;
                     continue;
@@ -1161,7 +1313,7 @@ pub fn rework_animation(
     let out = dst.to_path_buf();
     let encoder = std::thread::Builder::new()
         .name("anim-edit".into())
-        .spawn(move || encode(rx, &out, (w, h), format, looping))?;
+        .spawn(move || encode(rx, &out, (w, h), format, looping, EncodeSide::default()))?;
     let mut t = 0u64;
     let mut last_sent: Option<u64> = None;
     // 开头之前的最后一帧：剪出来的第一帧要从它开始显示
@@ -1327,7 +1479,16 @@ mod tests {
         let path = dir.join("t.gif");
         let (tx, rx) = sync_channel(8);
         let p = path.clone();
-        let h = std::thread::spawn(move || encode(rx, &p, (40, 30), RecordFormat::Gif, true));
+        let h = std::thread::spawn(move || {
+            encode(
+                rx,
+                &p,
+                (40, 30),
+                RecordFormat::Gif,
+                true,
+                Default::default(),
+            )
+        });
         let a = solid(40, 30, [10, 20, 30, 0]);
         let mut b = a.clone();
         b.put_pixel(3, 3, image::Rgba([255, 255, 255, 0]));
@@ -1354,7 +1515,16 @@ mod tests {
     fn sample_gif(path: &Path, frames: u8) {
         let (tx, rx) = sync_channel(64);
         let p = path.to_path_buf();
-        let h = std::thread::spawn(move || encode(rx, &p, (20, 10), RecordFormat::Gif, true));
+        let h = std::thread::spawn(move || {
+            encode(
+                rx,
+                &p,
+                (20, 10),
+                RecordFormat::Gif,
+                true,
+                Default::default(),
+            )
+        });
         for i in 0..frames {
             let mut img = solid(20, 10, [0, 0, 0, 255]);
             img.put_pixel(0, 0, image::Rgba([i * 10, 0, 0, 255]));
@@ -1424,7 +1594,16 @@ mod tests {
         let (src, dst) = (dir.join("a.png"), dir.join("b.png"));
         let (tx, rx) = sync_channel(8);
         let p = src.clone();
-        let h = std::thread::spawn(move || encode(rx, &p, (40, 30), RecordFormat::Apng, true));
+        let h = std::thread::spawn(move || {
+            encode(
+                rx,
+                &p,
+                (40, 30),
+                RecordFormat::Apng,
+                true,
+                Default::default(),
+            )
+        });
         tx.send(Msg::Frame(solid(40, 30, [255, 255, 255, 255]), 0))
             .unwrap();
         tx.send(Msg::Frame(solid(40, 30, [250, 250, 250, 255]), 500))
@@ -1486,7 +1665,15 @@ mod tests {
         let (tx, rx) = sync_channel(8);
         tx.send(Msg::Frame(solid(8, 8, [1, 2, 3, 255]), 0)).unwrap();
         drop(tx);
-        assert!(encode(rx, &path, (8, 8), RecordFormat::Gif, true).is_err());
+        assert!(encode(
+            rx,
+            &path,
+            (8, 8),
+            RecordFormat::Gif,
+            true,
+            Default::default()
+        )
+        .is_err());
         let _ = std::fs::remove_file(&path);
     }
 }

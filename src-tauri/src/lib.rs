@@ -48,6 +48,7 @@ mod sync;
 mod translate;
 mod tray;
 mod update;
+mod upload;
 mod watchdog;
 mod web_watch;
 mod wm;
@@ -108,6 +109,52 @@ pub fn run() {
                                 }
                             }
                             Err(err) => tracing::warn!("--demo=ocr 读图失败：{err}"),
+                        }
+                        return;
+                    }
+                    // `--demo=editor:图片路径`：拿一张图片文件打开编辑窗口（自动打码、上传按钮的自动化测试用）
+                    #[cfg(debug_assertions)]
+                    if let Some(path) = args.iter().find_map(|a| a.strip_prefix("--demo=editor:")) {
+                        if let Err(err) = imaging::load(std::path::Path::new(path)).and_then(|image| editor::open(app, image, None)) {
+                            tracing::warn!("--demo=editor 失败：{err}");
+                        }
+                        return;
+                    }
+                    // `--demo=toast:openStorageSettings`：弹一条带按钮的提示条（动作名同 `wm::ToastAction` 的 camelCase）
+                    #[cfg(debug_assertions)]
+                    if let Some(name) = args.iter().find_map(|a| a.strip_prefix("--demo=toast:")) {
+                        match serde_json::from_value::<wm::ToastAction>(serde_json::Value::String(name.into())) {
+                            Ok(action) => wm::toast_action(app, "error", "测试：带按钮的提示条", action),
+                            Err(err) => tracing::warn!("--demo=toast 动作名不对：{err}"),
+                        }
+                        return;
+                    }
+                    // `--demo=cleanup`：马上跑一轮定时清理（保留天数、存储上限）
+                    #[cfg(debug_assertions)]
+                    if args.iter().any(|a| a == "--demo=cleanup") {
+                        let app = app.clone();
+                        std::thread::spawn(move || cleanup::run_scheduled_now(&app));
+                        return;
+                    }
+                    // `--demo=ocr-batch:路径1|路径2`：不经文件对话框开一批批量识字（原生对话框、拖放都没法自动化）
+                    #[cfg(debug_assertions)]
+                    if let Some(list) = args.iter().find_map(|a| a.strip_prefix("--demo=ocr-batch:")) {
+                        let paths = list.split('|').filter(|p| !p.is_empty()).map(std::path::PathBuf::from).collect();
+                        if let Err(err) = ocr::batch::start(app, paths) {
+                            tracing::warn!("--demo=ocr-batch 失败：{err}");
+                        }
+                        return;
+                    }
+                    // `--demo=ocr-batch-export:txt|md:输出路径`：不经保存对话框，把这一批的结果按导出格式写到文件
+                    #[cfg(debug_assertions)]
+                    if let Some(spec) = args.iter().find_map(|a| a.strip_prefix("--demo=ocr-batch-export:")) {
+                        if let Some((format, path)) = spec.split_once(':') {
+                            let result = ocr::batch::export_content(format == "md")
+                                .and_then(|text| std::fs::write(path, text).map_err(Into::into));
+                            match result {
+                                Ok(()) => tracing::info!(path, "--demo=ocr-batch-export 已写出"),
+                                Err(err) => tracing::warn!("--demo=ocr-batch-export 失败：{err}"),
+                            }
                         }
                         return;
                     }
@@ -275,6 +322,7 @@ pub fn run() {
             commands::capture::media_access,
             commands::capture::media_request,
             commands::capture::longshot_undo,
+            commands::capture::longshot_auto_scroll,
             commands::capture::pin_info,
             commands::capture::pin_ready,
             commands::capture::pin_close,
@@ -317,6 +365,11 @@ pub fn run() {
             commands::capture::editor_finish,
             commands::capture::editor_close,
             commands::capture::editor_open_shot,
+            commands::capture::capture_text_blocks,
+            commands::capture::editor_text_blocks,
+            commands::capture::upload_token_status,
+            commands::capture::upload_token_set,
+            commands::capture::upload_test,
             commands::clipboard::clipboard_query,
             commands::clipboard::clipboard_get,
             commands::clipboard::clipboard_stats,
@@ -355,6 +408,15 @@ pub fn run() {
             commands::clipboard::clipboard_clear,
             commands::clipboard::clipboard_panel_hide,
             commands::clipboard::clipboard_open,
+            commands::clipboard::clipboard_status,
+            commands::clipboard::clipboard_pause,
+            commands::clipboard::clipboard_resume,
+            commands::clipboard::clipboard_queue_set,
+            commands::clipboard::clipboard_queue_clear,
+            commands::clipboard::clipboard_snippet_create,
+            commands::clipboard::clipboard_snippet_update,
+            commands::clipboard::clipboard_snippet_save,
+            commands::clipboard::clipboard_snippet_reorder,
             commands::sync::sync_status,
             commands::sync::sync_approve,
             commands::sync::sync_remove_peer,
@@ -384,6 +446,7 @@ pub fn run() {
             commands::library::library_save_as,
             commands::library::library_reveal,
             commands::library::library_ocr,
+            commands::library::library_upload,
             commands::library::ocr_current_job,
             commands::library::ocr_rerun,
             commands::library::ocr_save_text,
@@ -396,6 +459,12 @@ pub fn run() {
             commands::library::ocr_open_record,
             commands::library::ocr_delete_record,
             commands::library::ocr_from_clip,
+            commands::library::ocr_batch_pick,
+            commands::library::ocr_batch_start_dropped,
+            commands::library::ocr_batch_status,
+            commands::library::ocr_batch_cancel,
+            commands::library::ocr_batch_dismiss,
+            commands::library::ocr_batch_export,
             commands::tools::translate_text,
             commands::tools::translate_providers,
             commands::tools::translate_detect,
@@ -406,6 +475,16 @@ pub fn run() {
             commands::tools::translate_popup_reserve,
             commands::tools::translate_popup_preview,
             commands::tools::translate_set_field,
+            commands::tools::translate_history_save,
+            commands::tools::translate_history_query,
+            commands::tools::translate_history_get,
+            commands::tools::translate_history_favorite,
+            commands::tools::translate_history_delete,
+            commands::tools::translate_history_clear,
+            commands::tools::glossary_list,
+            commands::tools::glossary_save,
+            commands::tools::glossary_delete,
+            commands::tools::glossary_import,
             commands::ai::ai_models,
             commands::ai::ai_chat,
             commands::ai::ai_cancel,
@@ -415,9 +494,17 @@ pub fn run() {
             commands::ai::ai_context,
             commands::ai::ai_attach_image,
             commands::ai::ai_release_images,
+            commands::ai::ai_history_save,
+            commands::ai::ai_history_list,
+            commands::ai::ai_history_get,
+            commands::ai::ai_history_rename,
+            commands::ai::ai_history_delete,
+            commands::ai::ai_history_clear,
             commands::system::settings_get,
             commands::system::settings_set,
             commands::system::settings_reset,
+            commands::system::settings_export,
+            commands::system::settings_import,
             commands::system::storage_usage,
             commands::system::storage_clean,
             commands::system::data_dir_change,
@@ -437,6 +524,8 @@ pub fn run() {
             commands::system::show_main,
             commands::system::toast_hide,
             commands::system::toast_show,
+            commands::system::toast_action_run,
+            commands::system::toast_hit_area,
             commands::system::speak,
             commands::system::speak_stop,
             commands::system::speak_status,
@@ -518,6 +607,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     settings.ai.follow_language(i18n::english());
     let log_guard = logging::init(&paths.logs(), false);
     tracing::info!(version = %app.package_info().version, data = %paths.root().display(), "DATO OCR 启动");
+    // 读配置在日志初始化之前，那时的警告（解析失败退回默认值等）这里补记进日志
+    for warning in settings::take_load_warnings() {
+        tracing::warn!("{warning}");
+    }
     if let Some(old) = &paths.migrated_from {
         tracing::info!(from = %old.display(), "已把旧数据目录搬到新位置");
     }
@@ -535,16 +628,62 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         Err(err) => {
             // 库坏了不能让应用起不来：挪到一边，建个新的
             tracing::error!("打开数据库失败，改名保留后重建：{err}");
-            let broken = paths.db_file().with_extension(format!(
-                "db.broken.{}",
-                chrono::Local::now().format("%Y%m%d%H%M%S")
-            ));
-            let _ = std::fs::rename(paths.db_file(), broken);
-            Db::open(&paths.db_file())?
+            let stamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
+            let db_file = paths.db_file();
+            let broken = db_file.with_extension(format!("db.broken.{stamp}"));
+            if let Err(e) = std::fs::rename(&db_file, &broken) {
+                tracing::error!("改名保留坏数据库失败：{e}");
+            }
+            // WAL 模式下没合并进主文件的改动在 -wal 里：要和主文件一起挪走才救得回来；
+            // 留在原地的话，新建的空库还会把它当成自己的日志去回放
+            for suffix in ["-wal", "-shm"] {
+                let mut side = db_file.clone().into_os_string();
+                side.push(suffix);
+                let side = std::path::PathBuf::from(side);
+                if side.exists() {
+                    let mut to = broken.clone().into_os_string();
+                    to.push(suffix);
+                    if let Err(e) = std::fs::rename(&side, std::path::PathBuf::from(to)) {
+                        tracing::error!(file = %side.display(), "改名保留数据库日志文件失败：{e}");
+                    }
+                }
+            }
+            // 空库里没有引用：这次启动别让后台维护把文件当孤儿删光
+            maintenance::DB_REBUILT.store(true, Ordering::Relaxed);
+            Db::open(&db_file)?
         }
     };
 
+    // asset 协议（页面里显示剪贴板 / 截图 / 识字的图片、播放录制临时文件）只放开实际数据目录下
+    // 这几个子目录。tauri.conf.json 里只能写默认位置；用户改过数据位置、测试实例、
+    // 旧目录这次没改名成功时，实际目录都不在那份静态作用域里，要在这里按实际 root 补上
+    {
+        let scope = app.asset_protocol_scope();
+        // ai：AI 对话历史里存下来的图（`commands::ai::HISTORY_DIR`）
+        for sub in ["clipboard", "screenshots", "ocr", "app-icons", "temp", "ai"] {
+            if let Err(err) = scope.allow_directory(paths.root().join(sub), true) {
+                tracing::warn!(sub, "放开 asset 协议目录失败：{err}");
+            }
+        }
+    }
+
     app.manage(AppState::new(paths, settings, db, log_guard));
+    // macOS：密钥表的加解密要先从钥匙串取主密钥，可能弹框等用户点。各处取密钥时都拿着数据库锁，
+    // 在那里第一次弹框会把整个数据库卡住。存过密钥的话，启动时先在后台线程（不持数据库锁）取一次，
+    // 弹框在这里弹、结果缓存下来（失败也会短时间缓存，不连着弹）
+    #[cfg(target_os = "macos")]
+    {
+        let ui = handle.clone();
+        std::thread::spawn(move || {
+            let has_secrets = state(&ui).db.with(|c| {
+                Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM secrets)", [], |r| r.get::<_, bool>(0))?)
+            });
+            if has_secrets.unwrap_or(false) {
+                // 空密文必然"格式不对"，只为让它先走一遍取主密钥；结果不要
+                let _ = platform::unprotect(&[]);
+            }
+        });
+    }
     tray::build(&handle)?;
     Ok(())
 }
@@ -582,6 +721,7 @@ fn on_ready(app: &AppHandle) {
     std::thread::spawn(platform::warm_up_capture);
     maintenance::spawn(app);
     cleanup::spawn_schedule(app);
+    wm::report_relocation(app);
     let ui = app.clone();
     std::thread::spawn(move || after_rename(&ui));
 
@@ -635,6 +775,8 @@ fn on_system_event(event: SystemEvent) {
                 tracing::info!("系统从睡眠中唤醒");
                 // 睡了一觉，邮箱那条连接多半已经断了：关掉让它马上重连，别等到超时
                 otp::mail::kick();
+                // 局域网同步找主机的间隔可能已经退避到很长：醒来马上再找一次
+                sync::resume(app);
             }
             if event == SystemEvent::DisplayChanged {
                 schedule_overlay_prewarm(app);
@@ -698,6 +840,12 @@ fn schedule_overlay_prewarm(app: &AppHandle) {
 
 fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     let label = window.label();
+    // 往主窗口拖文件：交给批量识字（识字记录页接）
+    if let WindowEvent::DragDrop(drag) = event {
+        if label == wm::MAIN {
+            ocr::batch::on_main_drag(window.app_handle(), drag);
+        }
+    }
     if let WindowEvent::CloseRequested { api, .. } = event {
         match label {
             wm::MAIN => {

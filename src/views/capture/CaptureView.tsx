@@ -14,9 +14,10 @@ import { useTranslation } from 'react-i18next';
 
 import i18n from '@/i18n';
 import { broadcast, on } from '@/lib/events';
+import { canvasToBlob, context2d, createCanvas } from '@/lib/canvas';
 import { formatColor, readableOn } from '@/lib/format';
 import { CONTENT_INTERVAL, useElementSize, useThrottled } from '@/lib/hooks';
-import { capture, gif, reportError, system } from '@/lib/ipc';
+import { capture, gif, redact as redactIpc, reportError, system } from '@/lib/ipc';
 import { useSettingsStore } from '@/lib/settings';
 import { isMac, shotUrl, windowLabel } from '@/lib/platform';
 import { DEFAULT_GROUPS, MID_ACTIONS, TAIL_ACTIONS, type CaptureIntent, type CaptureTable, type CaptureTables, type FinishAction, type HandleStyle, type RegionRect, type FrameStyle, type SessionInfo, type TailAction } from '@/lib/types';
@@ -28,6 +29,7 @@ import { canPick, handleCursor, SelectionOverlay, toolCursor } from '@/views/ann
 import { TextEditor, useEngineVersion } from '@/views/annotate/TextEditor';
 import { ACTION_ICONS, GroupBar, SubToolbar, TOOL_KEYS, Toolbar, useGroupAnchor, useToolAnchor, type ActionIcon, type ActionId, type ToolbarGroup } from '@/views/annotate/Toolbar';
 import { buildLabels, lineColors, TRANSLATION_GROUP } from '@/views/annotate/translateLayer';
+import { cancelRedact, runRedact, useRedactBusy } from '@/views/annotate/autoRedact';
 
 import {
   HANDLES,
@@ -335,6 +337,7 @@ async function startSession() {
   const oldGlass = get().glass;
   if (oldGlass) URL.revokeObjectURL(oldGlass);
 
+  cancelRedact(true);
   engine.reset();
   // 水印每次截图都从关着开始（工具的其他选项照旧记着）
   const opts = get().options;
@@ -445,17 +448,19 @@ async function loadPixels(sessionId: number, imageId: string) {
 async function glassOf(bmp: ImageBitmap): Promise<string> {
   const w = Math.max(1, Math.round(bmp.width / 8));
   const h = Math.max(1, Math.round(bmp.height / 8));
-  const canvas = new OffscreenCanvas(w, h);
-  const ctx = canvas.getContext('2d');
+  const canvas = createCanvas(w, h);
+  const ctx = context2d(canvas);
   if (!ctx) throw new Error('no 2d context');
   ctx.filter = 'blur(4px) saturate(1.8)';
   // 画得比画布大一圈：模糊到边上取的还是画面，不会从四周渗进透明、发灰
   const m = 8;
   ctx.drawImage(bmp, -m, -m, w + m * 2, h + m * 2);
-  return URL.createObjectURL(await canvas.convertToBlob({ type: 'image/png' }));
+  return URL.createObjectURL(await canvasToBlob(canvas, 'image/png'));
 }
 
 function endSession() {
+  // 还在识字找敏感信息：结果不要了（截图都结束了）
+  cancelRedact(true);
   pendingMove = null;
   if (moveFrame) cancelAnimationFrame(moveFrame);
   moveFrame = 0;
@@ -500,6 +505,7 @@ function enterEditing(sel: Rect, shape: Point[] | null = null) {
 }
 
 function clearSelection() {
+  cancelRedact(true);
   engine.reset();
   set({ selection: null, phase: 'detect', tool: null, hover: get().cursor ? hoverAt(get().cursor!) : null });
   const s = get().session;
@@ -512,11 +518,13 @@ function intentAction(intent: CaptureIntent): FinishAction {
 
 async function finish(action: FinishAction | 'cancel'): Promise<boolean> {
   const { session, selection, busy } = get();
-  if (!session || busy) return false;
+  if (!session) return false;
+  // 取消排在"忙"前面：正在出结果（识字、导出卡住）时点工具条的取消也得能退出
   if (action === 'cancel') {
     cancel();
     return true;
   }
+  if (busy) return false;
   if (!selection) return false;
   if (engine.text) engine.commitText();
   rememberSelection(MONITOR_ID, selection);
@@ -553,7 +561,29 @@ function onAction(id: ActionId) {
   else if (id === 'table' || id === 'formula') void recognizeStructure(id);
   else if (id === 'undo') engine.undo();
   else if (id === 'record') enterRecordPrep();
+  else if (id === 'redact') void autoRedact();
   else void finish(id === 'cancel' ? 'cancel' : id === 'save' ? 'save' : id);
+}
+
+/**
+ * 自动打码：识选区里的字，手机号、邮箱、身份证号这些原地盖上矩形马赛克（和手动画的是同一种标注，
+ * 能单独删、拖、改，整批算一步撤销）。正在识的时候再点一下取消
+ */
+async function autoRedact() {
+  const { session, selection } = get();
+  if (!session || !selection) return;
+  const sel = { ...selection };
+  await runRedact({
+    engine,
+    fetch: () => redactIpc.captureBlocks(session.sessionId, MONITOR_ID, sel),
+    // 设置窗口里刚改的勾选也算上（会话里那份是开始截图时的）
+    kinds: useSettingsStore.getState().settings?.capture.redactKinds ?? session.settings.redactKinds,
+    clip: sel,
+    scale: scale(),
+    mosaic: get().options.mosaic,
+    blurReady: () => get().bitmapReady,
+    stillValid: () => get().session?.sessionId === session.sessionId && !!get().selection,
+  });
 }
 
 /** 点了「录制」：先进录制准备（工具条换成录制的、下面一条录制栏），点开始才录 */
@@ -1935,6 +1965,7 @@ function Toolbars({
   const bitmapReady = useOverlay((x) => x.bitmapReady);
   const intent = useOverlay((x) => x.session?.intent ?? 'normal');
   const hasStructured = useOverlay((x) => !!x.structured);
+  const redacting = useRedactBusy();
   const barRef = useRef<HTMLDivElement>(null);
   const subRef = useRef<HTMLDivElement>(null);
   const bar = useElementSize(barRef, { width: 540, height: 40 });
@@ -2015,6 +2046,9 @@ function Toolbars({
   const groupDirect = recognize.direct
     ? { recognize: { action: recognize.direct, label: t('capture.structured.directTip', { name: t(`actions.${recognize.direct}`) }) } }
     : undefined;
+  // 自动打码在识字：按钮转圈，再点一下取消；马赛克要等画面像素到位才画得出来
+  const busyActions = redacting ? { redact: t('redact.busy') } : undefined;
+  const disabledActions = { translate: translating, qr: scanning, redact: !pixelsReady && !redacting };
   const toolbar = useMemo(
     () => (
       <Toolbar
@@ -2035,13 +2069,14 @@ function Toolbars({
         actions={[mid?.length ? mid : MID_ACTIONS, order?.length ? order : TAIL_ACTIONS]}
         onAction={onAction}
         disabledTools={{ mosaic: !pixelsReady }}
-        disabledActions={{ translate: translating, qr: scanning }}
+        disabledActions={disabledActions}
+        busyActions={busyActions}
         onDragStart={dragBar}
       />
     ),
     // version：撤销栈、选中的标注变了工具条上的状态可能跟着变
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [barClass, tool, canUndo, tools, mid, order, groups, openGroup, recognize.icon, recognize.hints.length, recognize.direct, pixelsReady, translating, version],
+    [barClass, tool, canUndo, tools, mid, order, groups, openGroup, recognize.icon, recognize.hints.length, recognize.direct, pixelsReady, translating, scanning, redacting, version],
   );
   // 位置：重画之后、上屏之前写上去（重画不会动这个内联样式，但第一次出现时要有）
   useLayoutEffect(() => {
@@ -2063,7 +2098,8 @@ function Toolbars({
           tool={tool}
           hidden={hidden}
           hints={recognize.hints}
-          disabledActions={{ translate: translating, qr: scanning }}
+          disabledActions={disabledActions}
+          busyActions={busyActions}
           disabledTools={{ mosaic: !pixelsReady }}
           onTool={pickTool}
           onAction={onAction}
@@ -2315,7 +2351,12 @@ export default function CaptureView() {
               s={s}
               viewport={viewport}
               tools={cfg?.toolbarTools}
-              hidden={session?.recording ? [...(cfg?.toolbarHidden ?? []), 'record', 'longshot'] : cfg?.toolbarHidden}
+              hidden={[
+                ...(cfg?.toolbarHidden ?? []),
+                ...(session?.recording ? ['record', 'longshot'] : []),
+                // 没设置上传接口：上传按钮不放出来（点了也只能提示去设置）
+                ...(cfg?.upload?.endpoint?.trim() ? [] : ['upload']),
+              ]}
               mid={cfg?.toolbarActions}
               order={cfg?.toolbarOrder}
               groups={cfg?.toolbarGroups ?? DEFAULT_GROUPS}

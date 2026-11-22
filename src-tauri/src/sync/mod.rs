@@ -125,17 +125,23 @@ pub fn device_id(app: &AppHandle) -> String {
 }
 
 pub fn default_device_name() -> String {
-    #[cfg(windows)]
-    let name = std::env::var("COMPUTERNAME").ok();
-    #[cfg(not(windows))]
-    let name = std::process::Command::new("scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string());
-    name.filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "DATO OCR".into())
+    // 主机每个 HTTP 请求（`/api/info` 等）都要用到名字；macOS 上取一次要起一个 scutil 进程，
+    // 被扫网段 / 频繁轮询时开销不小，取一次记住（改了电脑名要重启才跟上，可以接受）
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(windows)]
+        let name = std::env::var("COMPUTERNAME").ok();
+        #[cfg(not(windows))]
+        let name = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string());
+        name.filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "DATO OCR".into())
+    })
+    .clone()
 }
 
 pub fn device_name(app: &AppHandle) -> String {
@@ -358,6 +364,16 @@ pub fn on_local(app: &AppHandle, id: i64) {
     }
     let app = app.clone();
     std::thread::spawn(move || {
+        // 隐藏内容（密码管理器复制的，设置是"隐藏保护"）只留在本机，不发给别的设备。
+        // 查不到（刚被删了）的照旧交给 send_local，它自己会报找不到
+        if state(&app)
+            .db
+            .with(|c| repo::is_concealed(c, id))
+            .unwrap_or(false)
+        {
+            tracing::debug!(id, "隐藏内容，不同步");
+            return;
+        }
         if let Err(err) = send_local(&app, id) {
             tracing::debug!(id, "这条不同步：{err}");
         }
@@ -490,10 +506,12 @@ pub fn receive(app: &AppHandle, record: SyncRecord, via: Via, live: bool) {
     if !st.settings.read().clipboard.enabled {
         return;
     }
-    st.sync
-        .inbound
-        .lock()
-        .insert(record.id.clone(), Instant::now());
+    {
+        // 只在 `ECHO_GUARD` 内有用，顺手清掉过期的，表不会越长越大
+        let mut inbound = st.sync.inbound.lock();
+        inbound.retain(|_, at| at.elapsed() < ECHO_GUARD);
+        inbound.insert(record.id.clone(), Instant::now());
+    }
     let (id, payload) = match crate::clipboard::store_remote(app, &record) {
         Ok(v) => v,
         Err(err) => {
@@ -534,6 +552,26 @@ struct AppBackend {
     app: AppHandle,
 }
 
+/// 同一来源的配对申请多久才再弹一次主窗口
+const POP_PER_SOURCE: Duration = Duration::from_secs(60);
+/// 不管来源，两次弹窗至少隔多久
+const POP_ANY: Duration = Duration::from_secs(15);
+
+/// 这次配对申请要不要把主窗口弹出来（并记下这次弹了）
+fn should_pop(from: std::net::IpAddr) -> bool {
+    static POPPED: Mutex<Vec<(std::net::IpAddr, Instant)>> = Mutex::new(Vec::new());
+    let mut popped = POPPED.lock();
+    popped.retain(|(_, at)| at.elapsed() < POP_PER_SOURCE);
+    let too_soon = popped
+        .iter()
+        .any(|(ip, at)| *ip == from || at.elapsed() < POP_ANY);
+    if too_soon {
+        return false;
+    }
+    popped.push((from, Instant::now()));
+    true
+}
+
 impl Backend for AppBackend {
     fn info(&self) -> HostInfo {
         let s = state(&self.app).settings.read().sync.clone();
@@ -547,7 +585,7 @@ impl Backend for AppBackend {
         }
     }
 
-    fn pair_requested(&self) {
+    fn pair_requested(&self, from: std::net::IpAddr) {
         changed(&self.app);
         if test_loopback() {
             let app = self.app.clone();
@@ -565,6 +603,12 @@ impl Backend for AppBackend {
                     let _ = approve(&app, &id, true);
                 }
             });
+            return;
+        }
+        // 设备码在 mDNS 里是公开的，局域网里谁都能发申请：每次都把主窗口拉到前面抢焦点，
+        // 就成了别人随手打断你的开关。同一来源一段时间内只弹一次、全局也限频；
+        // 不弹的时候申请照样在同步页里（上面 `changed` 已经通知界面刷新）
+        if !should_pop(from) {
             return;
         }
         let app = self.app.clone();
@@ -858,6 +902,15 @@ pub fn webdav_disconnect(app: &AppHandle) -> AppResult<()> {
     crate::commands::system::update_settings_with(app, |s| s.sync.webdav_enabled = false)?;
     reconfigure(app);
     Ok(())
+}
+
+/// 睡眠唤醒、用户手动重连：本机作为成员时马上重新找主机，不等退避
+pub fn resume(app: &AppHandle) {
+    let st = state(app);
+    let member = st.sync.member.lock();
+    if let Some((_, member)) = member.as_ref() {
+        member.kick();
+    }
 }
 
 pub fn webdav_now(app: &AppHandle) {

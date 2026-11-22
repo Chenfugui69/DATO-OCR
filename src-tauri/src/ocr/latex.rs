@@ -273,7 +273,7 @@ async fn install_inner(app: &AppHandle, rt: &Runtime) -> AppResult<()> {
                 sha256,
             } => {
                 let out = staging.join(LIB);
-                fetch_zip_member(&client, url, member, &out, &progress).await?;
+                fetch_zip_member(&client, url, member, *size, &out, &progress).await?;
                 verify(&out, *size, sha256)?;
             }
         }
@@ -416,6 +416,7 @@ async fn fetch_zip_member(
     client: &reqwest::Client,
     url: &str,
     member: &str,
+    expected_size: u64,
     out: &Path,
     progress: &Progress,
 ) -> AppResult<()> {
@@ -461,10 +462,17 @@ async fn fetch_zip_member(
     let tail_start = total.saturating_sub(65_536);
     let tail = fetch_part(client, url, tail_start, total).await?;
     let entry = zip_entry(&tail, tail_start, member)?;
+    // 目录里的大小字段还没经过任何校验（压缩包整体没有哈希，最后才核对解出来的 dll），
+    // 先和写死的大小比对，免得按一个被篡改的大数字去分配内存 / 预留文件。
+    // deflate 最坏比原文多一点点，存储（method 0）时和原文一样大
+    let max_packed = expected_size + expected_size / 16 + 65_536;
+    if entry.size != expected_size || entry.compressed > max_packed || entry.compressed > total {
+        return Err(AppError::msg("下载的文件不完整或被改动过，请重试"));
+    }
     // 本地文件头（30 字节 + 文件名 + 扩展字段）之后才是数据
     let header = fetch_part(client, url, entry.local_offset, entry.local_offset + 30).await?;
     let le16 = |b: &[u8], i: usize| u64::from(u16::from_le_bytes([b[i], b[i + 1]]));
-    if header[..4] != [0x50, 0x4b, 0x03, 0x04] {
+    if header.len() < 30 || header[..4] != [0x50, 0x4b, 0x03, 0x04] {
         return Err(AppError::msg("运行库压缩包格式不对"));
     }
     let start = entry.local_offset + 30 + le16(&header, 26) + le16(&header, 28);
@@ -476,7 +484,10 @@ async fn fetch_zip_member(
         0 => data,
         8 => {
             let mut v = Vec::with_capacity(entry.size as usize);
-            flate2::read::DeflateDecoder::new(&data[..]).read_to_end(&mut v)?;
+            // 最多解出比预期多一个字节：够判断"大小不对"，又不会被解压炸弹撑爆内存
+            flate2::read::DeflateDecoder::new(&data[..])
+                .take(entry.size + 1)
+                .read_to_end(&mut v)?;
             v
         }
         m => {
@@ -710,6 +721,16 @@ fn load(dir: &Path) -> AppResult<Model> {
     {
         let mut ready = RUNTIME_READY.lock();
         if !*ready {
+            // 加载前重算一遍动态库的 SHA-256（每个进程只算一次）：安装时核对过，但数据目录普通权限就能改，
+            // 被换掉的库一加载就是任意代码。Windows 的 dll 有写死的哈希；Mac 只有整个 tgz 的哈希、
+            // 没有 dylib 单独的哈希，这里核对不了
+            if let Some(Runtime::ZipMember { size, sha256, .. }) = runtime() {
+                verify(&dir.join(LIB), *size, sha256).map_err(|_| {
+                    AppError::msg(
+                        "ONNX Runtime 动态库和安装时的不一致（可能被改动过），请在设置里删除后重新下载本地公式识别模型",
+                    )
+                })?;
+            }
             let _ = ort::init_from(dir.join(LIB))
                 .map_err(|e| AppError::msg(format!("ONNX Runtime 加载失败：{e}")))?
                 .with_name("dato-latex")
@@ -869,7 +890,9 @@ fn luma(image: &RgbaImage) -> GrayImage {
     })
 }
 
-/// 第 1 步：拉伸到 0~255，深底浅字的反过来（字总是深色），裁到有字的范围，宽高补到 32 的倍数（补白）
+/// 第 1 步：拉伸到 0~255，深底浅字的反过来（字总是深色），裁到有字的范围，宽高补到 32 的倍数（补白）。
+/// 灰度只有 256 种，拉伸 / 反色 / 判墨迹都按值查表，不再每个像素存一份 f64 和 bool
+/// （长截图进来时那两份是每像素 9 个字节，几千万像素就是几百 MB）。结果和逐像素算的完全一样
 fn pad(gray: &GrayImage) -> AppResult<GrayImage> {
     let (w, h) = gray.dimensions();
     let (min, max) = gray
@@ -879,29 +902,32 @@ fn pad(gray: &GrayImage) -> AppResult<GrayImage> {
         return Err(AppError::msg("图里没有认出公式"));
     }
     let scale = 255.0 / f64::from(max - min);
-    let mut data: Vec<f64> = gray
-        .pixels()
-        .map(|p| f64::from(p[0] - min) * scale)
+    // 每个灰度值拉伸后的值（只有 min..=max 会用到）
+    let stretched: Vec<f64> = (0..=255u8)
+        .map(|g| f64::from(g.saturating_sub(min)) * scale)
         .collect();
-    let mean = data.iter().sum::<f64>() / data.len() as f64;
-    let ink: Vec<bool> = if mean > 128.0 {
-        data.iter().map(|&v| v < 128.0).collect()
-    } else {
-        let ink = data.iter().map(|&v| v > 128.0).collect();
-        for v in &mut data {
-            *v = 255.0 - *v;
-        }
-        ink
-    };
+    let at = |p: &Luma<u8>| stretched[usize::from(p[0])];
+    // 逐像素按同样的顺序累加，和原来先存一份再求和的结果一样
+    let mean = gray.pixels().map(at).sum::<f64>() / (f64::from(w) * f64::from(h));
+    let light = mean > 128.0;
+    let ink_of: Vec<bool> = stretched
+        .iter()
+        .map(|&v| if light { v < 128.0 } else { v > 128.0 })
+        .collect();
+    let value_of: Vec<u8> = stretched
+        .iter()
+        .map(|&v| {
+            let v = if light { v } else { 255.0 - v };
+            v.clamp(0.0, 255.0) as u8
+        })
+        .collect();
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
-    for y in 0..h {
-        for x in 0..w {
-            if ink[(y * w + x) as usize] {
-                x0 = x0.min(x);
-                y0 = y0.min(y);
-                x1 = x1.max(x + 1);
-                y1 = y1.max(y + 1);
-            }
+    for (x, y, p) in gray.enumerate_pixels() {
+        if ink_of[usize::from(p[0])] {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
         }
     }
     if x1 <= x0 || y1 <= y0 {
@@ -911,8 +937,8 @@ fn pad(gray: &GrayImage) -> AppResult<GrayImage> {
     let mut out = GrayImage::from_pixel(cw.div_ceil(32) * 32, ch.div_ceil(32) * 32, Luma([255]));
     for y in 0..ch {
         for x in 0..cw {
-            let v = data[((y0 + y) * w + x0 + x) as usize];
-            out.put_pixel(x, y, Luma([v.clamp(0.0, 255.0) as u8]));
+            let g = gray.get_pixel(x0 + x, y0 + y)[0];
+            out.put_pixel(x, y, Luma([value_of[usize::from(g)]]));
         }
     }
     Ok(out)
@@ -1151,7 +1177,7 @@ mod smoke {
     #[ignore]
     fn smoke_zip_member() {
         let out = std::path::PathBuf::from(std::env::var("CHENOCR_LATEX_OUT").unwrap());
-        let super::Runtime::ZipMember { url, member, .. } = super::WINDOWS_RUNTIME else {
+        let super::Runtime::ZipMember { url, member, size, .. } = super::WINDOWS_RUNTIME else {
             unreachable!()
         };
         let progress = super::Progress {
@@ -1170,7 +1196,7 @@ mod smoke {
             .build()
             .unwrap()
             .block_on(super::fetch_zip_member(
-                &client, url, member, &out, &progress,
+                &client, url, member, size, &out, &progress,
             ))
             .unwrap();
         println!(

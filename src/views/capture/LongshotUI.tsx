@@ -11,9 +11,13 @@
 //
 // 遮罩此时是鼠标穿透的（用户要滚动下面的页面）。提示条和预览条的屏幕区域报给 Rust，
 // 鼠标移进去时临时关掉穿透，按钮才点得到。
+//
+// 自动滚动（可选）：提示条上的按钮开始 / 暂停；设置里开了的话一进来就（稍等一下）自动开始。
+// 滚动和到底判断都在 Rust 的采集线程里，这里只显示状态：在滚时提示"按空格暂停"，停下时显示
+// 停下的原因（到底了、滚不动、跟丢、没权限），直到用户手动滚出新进度为止。
 
 import clsx from 'clsx';
-import { AlertTriangle, ArrowUpDown, Check, CheckCircle2, Undo2, X } from 'lucide-react';
+import { AlertTriangle, ArrowUpDown, Check, CheckCircle2, ChevronsDown, Pause, Undo2, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -21,6 +25,7 @@ import { useElementSize } from '@/lib/hooks';
 import { useEvent } from '@/lib/events';
 import { longshot } from '@/lib/ipc';
 import { shotUrl } from '@/lib/platform';
+import type { LongshotAutoReason, LongshotProgress } from '@/lib/types';
 
 import { bottom, type Rect } from './geometry';
 import { useOverlay } from './store';
@@ -35,6 +40,27 @@ export function LongshotUI({ rect, s, viewport }: { rect: Rect; s: number; viewp
   const barRef = useRef<HTMLDivElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const barSize = useElementSize(barRef, { width: 460, height: 44 });
+
+  // 自动滚动的状态。`until`：还要等到这个时刻才滚第一步；`at`：停下时界面上的那份进度 ——
+  // 之后来了新进度（用户手动滚了）就不再显示停下的原因
+  const [auto, setAuto] = useState<{ running: boolean; until: number; reason: LongshotAutoReason | null; at: LongshotProgress | null }>({
+    running: false,
+    until: 0,
+    reason: null,
+    at: null,
+  });
+  // 进度直接从仓库取：两个事件挨着到的时候组件可能还没重新渲染
+  useEvent('longshot-auto', (p) =>
+    setAuto({ running: p.running, until: p.delayMs > 0 ? Date.now() + p.delayMs : 0, reason: p.running ? null : p.reason, at: useOverlay.getState().longshot }),
+  );
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!auto.until) return;
+    const timer = window.setTimeout(() => setTick((n) => n + 1), Math.max(0, auto.until - Date.now()) + 20);
+    return () => window.clearTimeout(timer);
+  }, [auto.until]);
+  const autoStarting = auto.running && auto.until > Date.now();
+  const autoReason = !auto.running && auto.reason && auto.reason !== 'user' && progress === auto.at ? auto.reason : null;
 
   const css = { x: rect.x / s, y: rect.y / s, width: rect.width / s, height: rect.height / s };
   const below = (bottom(rect) / s) + 8;
@@ -153,7 +179,23 @@ export function LongshotUI({ rect, s, viewport }: { rect: Rect; s: number; viewp
   const frames = progress?.frames ?? 0;
   let tone: 'normal' | 'warn' | 'ok' = 'normal';
   let message: string;
-  if (status === 'failed') {
+  if (auto.running && status !== 'toolong') {
+    message = autoStarting ? t('longshot.auto.starting') : t('longshot.auto.running', { height: progress?.height ?? 0 });
+  } else if (autoReason === 'bottom') {
+    tone = 'ok';
+    message = t('longshot.auto.bottom');
+  } else if (autoReason && autoReason !== 'full') {
+    tone = 'warn';
+    message = t(
+      autoReason === 'noeffect'
+        ? 'longshot.auto.noEffect'
+        : autoReason === 'lost'
+          ? 'longshot.auto.lost'
+          : autoReason === 'permission'
+            ? 'longshot.auto.permission'
+            : 'longshot.auto.error',
+    );
+  } else if (status === 'failed') {
     tone = 'warn';
     message = progress && progress.failures > 2 ? t('longshot.failedDynamic') : t('longshot.failed');
   } else if (status === 'bottom' && frames > 1) {
@@ -167,7 +209,7 @@ export function LongshotUI({ rect, s, viewport }: { rect: Rect; s: number; viewp
   } else {
     message = t('longshot.collecting', { frames, height: progress?.height ?? 0 });
   }
-  const Icon = tone === 'warn' ? AlertTriangle : tone === 'ok' ? CheckCircle2 : ArrowUpDown;
+  const Icon = tone === 'warn' ? AlertTriangle : tone === 'ok' ? CheckCircle2 : auto.running ? ChevronsDown : ArrowUpDown;
 
   return (
     <>
@@ -180,6 +222,15 @@ export function LongshotUI({ rect, s, viewport }: { rect: Rect; s: number; viewp
         <Icon size={16} strokeWidth={1.5} />
         <span className="ls-bar__msg">{message}</span>
         <span className="ls-bar__actions">
+          <button
+            type="button"
+            className={clsx('ls-btn', auto.running && 'ls-btn--on')}
+            onClick={() => void longshot.autoScroll(!auto.running)}
+            title={auto.running ? t('longshot.auto.pauseTitle') : t('longshot.auto.startTitle')}
+          >
+            {auto.running ? <Pause size={14} strokeWidth={1.5} /> : <ChevronsDown size={14} strokeWidth={1.5} />}
+            {auto.running ? t('longshot.auto.pause') : t('longshot.auto.start')}
+          </button>
           <button type="button" className="ls-btn" disabled={frames <= 1} onClick={() => void longshot.undo()} title={t('longshot.undo')}>
             <Undo2 size={14} strokeWidth={1.5} />
             <kbd>⌫</kbd>

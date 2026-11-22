@@ -514,8 +514,11 @@ export default function PinView() {
     await popmenu.open(LABEL, items);
   }, [t, applyZoom, onTop, opacity, close, copySelectedText, texts, scanCodes, transform, openTable, openFormula]);
   useEvent('popmenu-select', (id) => {
+    // 一次菜单只认一次选择：先取出来再清空，迟到 / 重复的选择事件不会再把上次菜单里的动作执行一遍
+    const actions = menuActions.current;
+    menuActions.current = {};
     if (id.startsWith('sheet:')) sheetRun.current?.(id);
-    else (menuActions.current[id] ?? codeActions.current[id])?.();
+    else (actions[id] ?? codeActions.current[id])?.();
   });
 
   useEffect(() => {

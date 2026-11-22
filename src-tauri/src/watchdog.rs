@@ -7,7 +7,8 @@
 //! 警告；macOS 上再用系统自带的 `sample` 抓一份全部线程的调用栈存进日志目录（每次进程最多几份），
 //! 下次用户说"又卡死了"时能直接看到主线程停在哪里。主线程缓过来了也记一笔卡了多久。
 //!
-//! 时间用 `Instant`：macOS 上它不算睡眠的时间，合盖睡一晚不会被当成卡住。
+//! 时间用 `Instant`：macOS 上它不算睡眠的时间，合盖睡一晚不会被当成卡住。Windows 上它算（睡眠期间照走），
+//! 所以看门狗自己睡一觉醒来要是发现过去的时间远超睡的那几秒，就当系统刚睡醒，这一轮不算（`SLEPT_AFTER`）。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +21,9 @@ use tauri::AppHandle;
 const BEAT_EVERY: Duration = Duration::from_secs(5);
 /// 投出去的任务这么久还没被执行，就算主线程卡住了
 const STALL_AFTER: Duration = Duration::from_secs(15);
+/// 看门狗自己 `sleep(BEAT_EVERY)` 醒来，实际过去的时间比这还多：是系统睡眠 / 休眠过（进程整个停着，
+/// 不是主线程卡住），这一轮不判
+const SLEPT_AFTER: Duration = Duration::from_secs(60);
 /// 卡住这么久就抓一次调用栈（再久也只抓一次，等它缓过来再算下一次）
 #[cfg(target_os = "macos")]
 const SAMPLE_AFTER: Duration = Duration::from_secs(20);
@@ -66,7 +70,16 @@ fn run(app: &AppHandle, logs: &std::path::Path) {
         {
             return;
         }
+        let slept_from = Instant::now();
         std::thread::sleep(BEAT_EVERY);
+        if slept_from.elapsed() > SLEPT_AFTER {
+            // 系统刚睡醒：睡之前投的心跳可能还没轮到执行，落后的时间全是睡眠，不是卡住。下一轮重新投、重新算
+            tracing::debug!(
+                slept_ms = slept_from.elapsed().as_millis() as u64,
+                "看门狗醒来时过去的时间远超预期，当作系统睡眠，这一轮不判"
+            );
+            continue;
+        }
         let last = LAST_BEAT.load(Ordering::SeqCst);
         let now = now_ms();
         // 心跳之间本身隔着 BEAT_EVERY，没卡的话 last 最多落后这么多

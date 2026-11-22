@@ -3,13 +3,14 @@
 import './main.css';
 
 import { useQuery } from '@tanstack/react-query';
-import { ClipboardList, Crop, Images, Keyboard, MonitorSmartphone, ScanText, ScrollText, Settings as SettingsIcon, type LucideIcon } from 'lucide-react';
+import { ClipboardList, Crop, Images, Keyboard, Languages, MonitorSmartphone, ScanText, ScrollText, Settings as SettingsIcon, type LucideIcon } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useEvent } from '@/lib/events';
 import { capture, clipboard } from '@/lib/ipc';
 import { useLiveInvalidation } from '@/lib/queries';
+import { useSettings } from '@/lib/settings';
 import { BrandMark } from '@/ui/BrandMark';
 import { notify } from '@/ui/overlays';
 import { TitleBar } from '@/ui/TitleBar';
@@ -17,16 +18,19 @@ import { TitleBar } from '@/ui/TitleBar';
 import { ClipboardPage } from './ClipboardPage';
 import { LibraryPage } from './LibraryPage';
 import { OcrHistoryPage } from './OcrHistoryPage';
+import { Onboarding } from './Onboarding';
 import { SettingsPage } from './SettingsPage';
 import { SyncPage } from './SyncPage';
+import { TranslateHistoryPage } from './TranslateHistoryPage';
 import { useUpdate } from './UpdateDialog';
 
-export type Page = 'library' | 'clipboard' | 'ocr' | 'sync' | 'settings';
+export type Page = 'library' | 'clipboard' | 'ocr' | 'translateHistory' | 'sync' | 'settings';
 
 const NAV: { id: Page; icon: LucideIcon }[] = [
   { id: 'library', icon: Images },
   { id: 'clipboard', icon: ClipboardList },
   { id: 'ocr', icon: ScanText },
+  { id: 'translateHistory', icon: Languages },
   { id: 'sync', icon: MonitorSmartphone },
   { id: 'settings', icon: SettingsIcon },
 ];
@@ -39,11 +43,13 @@ export default function MainView() {
   const stats = useQuery({ queryKey: ['clip-stats'], queryFn: clipboard.stats });
   // 有新版本（且没选"不显示更新提示"）：设置旁边亮个小红点
   const { prompt: updatePrompt } = useUpdate();
+  // 首次启动引导（全新安装才是 false；设置 → 关于里可以重新打开）
+  const settings = useSettings();
 
   // Rust 侧（托盘、剪贴板面板的齿轮按钮）可以指定打开哪一页：`settings` / `settings:translate`
   useEvent('navigate', (target) => {
     const [p, s] = target.split(':');
-    if (p === 'library' || p === 'clipboard' || p === 'ocr' || p === 'sync' || p === 'settings') {
+    if (p === 'library' || p === 'clipboard' || p === 'ocr' || p === 'translateHistory' || p === 'sync' || p === 'settings') {
       setPage(p);
       setSection(s ?? null);
     }
@@ -112,9 +118,11 @@ export default function MainView() {
         {page === 'library' && <LibraryPage />}
         {page === 'clipboard' && <ClipboardPage />}
         {page === 'ocr' && <OcrHistoryPage />}
+        {page === 'translateHistory' && <TranslateHistoryPage />}
         {page === 'sync' && <SyncPage />}
         {page === 'settings' && <SettingsPage section={section} />}
       </main>
+      {settings && !settings.general.onboarded && <Onboarding settings={settings} />}
     </div>
   );
 }

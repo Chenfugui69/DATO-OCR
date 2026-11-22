@@ -19,8 +19,13 @@ const NONCE_LEN: usize = 12;
 /// errSecItemNotFound
 const ITEM_NOT_FOUND: i32 = -25300;
 
-/// 只缓存成功的结果：用户第一次拒绝了钥匙串访问，之后还能再试。
+/// 成功的结果一直缓存。
 static MASTER_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+/// 读 / 写钥匙串失败（多半是用户在弹框里点了拒绝）后的这段时间内不再去问钥匙串，直接报错。
+/// 调用方常在数据库锁里取密钥：不负缓存的话，一次界面刷新取好几个密钥就连弹好几次框，
+/// 每次都把数据库锁一起卡住。过了这段时间还能再试（用户可能改主意了）
+static FAILED_AT: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn master_key() -> AppResult<[u8; 32]> {
     // 测试实例（`CHENOCR_TEST_DATA_DIR`，数据放在别处、用完就扔）不碰用户的钥匙串：
@@ -32,19 +37,36 @@ fn master_key() -> AppResult<[u8; 32]> {
     if let Some(key) = *cached {
         return Ok(key);
     }
-    let key = match get_generic_password(SERVICE, ACCOUNT) {
+    if let Some((at, msg)) = &*FAILED_AT.lock() {
+        if at.elapsed() < RETRY_AFTER {
+            return Err(AppError::msg(msg.clone()));
+        }
+    }
+    match read_or_create_key() {
+        Ok(key) => {
+            *cached = Some(key);
+            *FAILED_AT.lock() = None;
+            Ok(key)
+        }
+        Err(msg) => {
+            *FAILED_AT.lock() = Some((std::time::Instant::now(), msg.clone()));
+            Err(AppError::msg(msg))
+        }
+    }
+}
+
+fn read_or_create_key() -> Result<[u8; 32], String> {
+    match get_generic_password(SERVICE, ACCOUNT) {
         Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
-            .map_err(|_| AppError::msg("钥匙串里的主密钥长度不对"))?,
+            .map_err(|_| "钥匙串里的主密钥长度不对".to_string()),
         Err(err) if err.code() == ITEM_NOT_FOUND => {
             let key: [u8; 32] = Aes256Gcm::generate_key(OsRng).into();
             set_generic_password(SERVICE, ACCOUNT, &key)
-                .map_err(|e| AppError::msg(format!("写入钥匙串失败：{e}")))?;
-            key
+                .map_err(|e| format!("写入钥匙串失败：{e}"))?;
+            Ok(key)
         }
-        Err(err) => return Err(AppError::msg(format!("读取钥匙串失败：{err}"))),
-    };
-    *cached = Some(key);
-    Ok(key)
+        Err(err) => Err(format!("读取钥匙串失败：{err}")),
+    }
 }
 
 fn seal(key: &[u8; 32], plain: &[u8]) -> AppResult<Vec<u8>> {

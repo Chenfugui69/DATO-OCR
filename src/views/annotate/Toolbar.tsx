@@ -7,6 +7,7 @@ import {
   Brush,
   Check,
   Circle,
+  CloudUpload,
   Download,
   Eraser,
   Focus,
@@ -14,6 +15,7 @@ import {
   GripVertical,
   Highlighter,
   Languages,
+  LoaderCircle,
   Pencil,
   Pin,
   Plus,
@@ -60,7 +62,22 @@ import {
 import { deleteTemplate, listTemplates, type AnnotationTemplate } from './templates';
 
 /** `undo` 放进哪一组，撤销按钮就排在那一组里；哪组都没有就单独排在绘制工具后面 */
-export type ActionId = 'ocr' | 'translate' | 'qr' | 'table' | 'formula' | 'ai' | 'longshot' | 'record' | 'pin' | 'save' | 'cancel' | 'done' | 'undo';
+export type ActionId =
+  | 'ocr'
+  | 'translate'
+  | 'qr'
+  | 'table'
+  | 'formula'
+  | 'redact'
+  | 'ai'
+  | 'longshot'
+  | 'record'
+  | 'pin'
+  | 'save'
+  | 'upload'
+  | 'cancel'
+  | 'done'
+  | 'undo';
 
 type IconProps = { size?: number | string; strokeWidth?: number | string; absoluteStrokeWidth?: boolean };
 export type ActionIcon = React.ComponentType<IconProps>;
@@ -95,6 +112,17 @@ export const GifIcon: ActionIcon = ({ size = 18, strokeWidth = 1.5 }) => (
   <svg {...svgProps(size, strokeWidth)}>
     <rect x="3" y="3" width="18" height="18" rx="3" />
     <path d="M9.6 10.2a2.1 2.1 0 1 0 .4 3.3V12H8.8M12.6 9.6v4.8M15.4 14.4V9.6h2.4M15.4 12.1h1.9" />
+  </svg>
+);
+
+/** 自动打码：取景框的四个角，中间一块马赛克（和手动马赛克的方格区分开：这个是"找出来再打"） */
+const RedactIcon: ActionIcon = ({ size = 18, strokeWidth = 1.5 }) => (
+  <svg {...svgProps(size, strokeWidth)}>
+    <path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3" />
+    <rect x="7.5" y="9" width="3" height="3" fill="currentColor" stroke="none" />
+    <rect x="13.5" y="9" width="3" height="3" fill="currentColor" stroke="none" />
+    <rect x="10.5" y="12" width="3" height="3" fill="currentColor" stroke="none" />
+    <path d="M7.5 15h3M13.5 15h3" />
   </svg>
 );
 
@@ -152,11 +180,13 @@ export const ACTION_ICONS: Record<ActionId, ActionIcon> = {
   qr: ScanQrCode,
   table: Table2,
   formula: Sigma,
+  redact: RedactIcon,
   ai: Sparkles,
   longshot: LongshotIcon,
   record: RecordIcon,
   pin: Pin,
   save: Download,
+  upload: CloudUpload,
   cancel: X,
   done: Check,
   undo: Undo2,
@@ -169,11 +199,13 @@ const ACTION_KEYS: Record<ActionId, string> = {
   qr: '',
   table: '',
   formula: '',
+  redact: '',
   ai: '',
   longshot: 'F2',
   record: 'Ctrl+G',
   pin: 'Ctrl+P',
   save: 'Ctrl+S',
+  upload: '',
   cancel: 'Esc',
   done: 'Enter',
 };
@@ -190,6 +222,7 @@ function ToolButton({
   groupId,
   members,
   hint,
+  busy,
   onClick,
   onContextMenu,
 }: {
@@ -207,6 +240,8 @@ function ToolButton({
   members?: string[];
   /** 截图里识别到了这个组能处理的东西（二维码、表格）：按钮上亮一个小点提示 */
   hint?: boolean;
+  /** 正在做（自动打码在识字）：图标换成转圈，按钮算按下，再点一下由调用方取消 */
+  busy?: boolean;
   onClick: () => void;
   /** 右键（识别组在直接识别时：右键展开整个组） */
   onContextMenu?: () => void;
@@ -219,10 +254,11 @@ function ToolButton({
         data-group-id={groupId}
         data-members={members?.join(' ')}
         data-hint={hint || undefined}
-        className={clsx('an-btn', active && 'an-btn--active', primary && 'an-btn--primary', danger && 'an-btn--danger', groupId && 'an-btn--group')}
+        className={clsx('an-btn', (active || busy) && 'an-btn--active', primary && 'an-btn--primary', danger && 'an-btn--danger', groupId && 'an-btn--group', busy && 'an-btn--busy')}
         disabled={disabled}
         aria-label={label}
-        aria-pressed={active}
+        aria-pressed={active || busy}
+        aria-busy={busy || undefined}
         onClick={onClick}
         onContextMenu={
           onContextMenu &&
@@ -234,7 +270,7 @@ function ToolButton({
         }
         onPointerDown={(e) => e.stopPropagation()}
       >
-        <I size={18} strokeWidth={1.5} absoluteStrokeWidth />
+        {busy ? <LoaderCircle className="an-spin" size={18} strokeWidth={1.5} absoluteStrokeWidth /> : <I size={18} strokeWidth={1.5} absoluteStrokeWidth />}
       </button>
     </Tooltip>
   );
@@ -254,6 +290,8 @@ export interface ToolbarProps {
   onAction: (a: ActionId) => void;
   disabledTools?: Partial<Record<Tool, boolean>>;
   disabledActions?: Partial<Record<ActionId, boolean>>;
+  /** 正在做的动作：值是这时按钮的提示（比如"正在找敏感信息，点一下取消"），按钮转圈、再点由 onAction 取消 */
+  busyActions?: Partial<Record<ActionId, string>>;
   /** 设置里藏起来的按钮 */
   hidden?: string[];
   /** 按钮组（顺序里写作 `group:组名`） */
@@ -313,6 +351,7 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
     onAction,
     disabledTools,
     disabledActions,
+    busyActions,
     hidden,
     groups,
     openGroup,
@@ -351,6 +390,7 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
         groupId={g.id}
         members={g.items}
         hint={groupHints?.[g.id]}
+        busy={g.items.some((i) => !!busyActions?.[i as ActionId])}
         onClick={
           direct
             ? () => {
@@ -414,11 +454,12 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
               <ToolButton
                 key={id}
                 icon={ACTION_ICONS[id]}
-                label={t(`actions.${id}`)}
+                label={busyActions?.[id] ?? t(`actions.${id}`)}
                 shortcut={ACTION_KEYS[id]}
                 primary={id === 'done'}
                 danger={id === 'cancel'}
                 disabled={disabledActions?.[id]}
+                busy={!!busyActions?.[id]}
                 onClick={() => onAction(id)}
               />
             );
@@ -464,6 +505,8 @@ export const GroupBar = forwardRef<
     hidden?: string[];
     disabledActions?: Partial<Record<ActionId, boolean>>;
     disabledTools?: Partial<Record<Tool, boolean>>;
+    /** 正在做的动作（见 ToolbarProps.busyActions） */
+    busyActions?: Partial<Record<ActionId, string>>;
     /** 截图里识别到了的（二维码、表格）：那个按钮亮起来 */
     hints?: string[];
     onTool: (t: Tool | null) => void;
@@ -471,7 +514,7 @@ export const GroupBar = forwardRef<
     onClose: () => void;
     style?: React.CSSProperties;
   }
->(function GroupBar({ group, tool, hidden, disabledActions, disabledTools, hints, onTool, onAction, onClose, style }, ref) {
+>(function GroupBar({ group, tool, hidden, disabledActions, disabledTools, busyActions, hints, onTool, onAction, onClose, style }, ref) {
   const { t } = useTranslation();
   return (
     <div ref={ref} className="an-groupbar cn-glass" style={style} onPointerDown={(e) => e.stopPropagation()}>
@@ -479,8 +522,9 @@ export const GroupBar = forwardRef<
         .filter((id) => !hidden?.includes(id))
         .map((id) => {
           const isTool = (TOOLS as string[]).includes(id);
+          const busy = !isTool && busyActions?.[id as ActionId];
           const I = itemIcon(id);
-          const label = isTool ? t(`tools.${id}`) : t(`actions.${id}`);
+          const label = busy || (isTool ? t(`tools.${id}`) : t(`actions.${id}`));
           const disabled = isTool ? disabledTools?.[id as Tool] : disabledActions?.[id as ActionId];
           return (
             <button
@@ -495,7 +539,7 @@ export const GroupBar = forwardRef<
                 else onAction(id as ActionId);
               }}
             >
-              <I size={16} strokeWidth={1.5} absoluteStrokeWidth />
+              {busy ? <LoaderCircle className="an-spin" size={16} strokeWidth={1.5} absoluteStrokeWidth /> : <I size={16} strokeWidth={1.5} absoluteStrokeWidth />}
               <span>{label}</span>
             </button>
           );

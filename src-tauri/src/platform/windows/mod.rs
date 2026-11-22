@@ -12,6 +12,7 @@ pub mod hook;
 pub mod input;
 pub mod media;
 pub mod ocr;
+pub mod pdf;
 pub mod process;
 pub mod record_input;
 pub mod secret;

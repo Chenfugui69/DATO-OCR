@@ -165,19 +165,21 @@ impl MouseFx {
 
     /// 每一拍：指针在选区里的位置（物理像素，不在就是 None）、按着哪几个键（新按下的出一圈涟漪）
     pub fn tick(&mut self, now: Instant, cursor: Option<(f64, f64)>, buttons: u8) {
-        if let Some((x, y)) = cursor {
-            if let Some((_, ttl)) = self.trail {
-                if self.last != Some((x, y)) {
-                    self.points.push_back((now, x, y));
-                }
-                while self
-                    .points
-                    .front()
-                    .is_some_and(|(t, _, _)| now.duration_since(*t) > ttl)
-                {
-                    self.points.pop_front();
-                }
+        if let Some((_, ttl)) = self.trail {
+            if let Some((x, y)) = cursor.filter(|&p| self.last != Some(p)) {
+                self.points.push_back((now, x, y));
             }
+            // 过时的轨迹点不管指针在不在选区里都按时间清：指针移出去以后不清的话
+            // 轨迹一直"没消完"，每一拍都要出帧
+            while self
+                .points
+                .front()
+                .is_some_and(|(t, _, _)| now.duration_since(*t) > ttl)
+            {
+                self.points.pop_front();
+            }
+        }
+        if let Some((x, y)) = cursor {
             if self.click.is_some() && buttons & !self.held != 0 {
                 self.ripples.push((now, x, y));
             }
@@ -405,6 +407,8 @@ fn draw_glyph(
     color: [u8; 4],
 ) -> f64 {
     let ah = f64::from(g.atlas.height());
+    // 字形的横向范围不超出图集（`record_glyphs` 已经丢掉越界的字形，这里再兜一层，`get_pixel` 越界会直接崩）
+    let x_end = (i64::from(gx) + i64::from(gw)).min(i64::from(g.atlas.width()));
     let k = height / ah.max(1.0);
     let w = f64::from(gw) * k;
     let (xa, ya) = (x.floor() as i64, y.floor() as i64);
@@ -417,7 +421,7 @@ fn draw_glyph(
             let mut sy = sy0.floor() as i64;
             while (sy as f64) < sy1 && sy < ah as i64 {
                 let mut sx = sx0.floor() as i64;
-                while (sx as f64) < sx1 && sx < i64::from(gx + gw) {
+                while (sx as f64) < sx1 && sx < x_end {
                     if sx >= 0 && sy >= 0 {
                         sum += f64::from(g.atlas.get_pixel(sx as u32, sy as u32)[3]) / 255.0;
                         n += 1.0;

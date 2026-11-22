@@ -64,6 +64,9 @@ impl Drop for Guard {
         st.tx = None;
         st.down = None;
         st.button = None;
+        drop(st);
+        // 划词监听为了问选区给 Chromium 系浏览器打开的 AXEnhancedUserInterface，不用了拨回去
+        super::elements::restore_enhanced();
     }
 }
 
@@ -230,10 +233,17 @@ const AX_VALUE_CGRECT: u32 = 3;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXValueGetValue(value: ffi::CFTypeRef, kind: u32, out: *mut std::ffi::c_void) -> bool;
+    fn AXValueGetTypeID() -> usize;
     fn AXValueCreate(kind: u32, value: *const std::ffi::c_void) -> ffi::CFTypeRef;
     fn AXTextMarkerRangeCopyStartMarker(range: ffi::CFTypeRef) -> ffi::CFTypeRef;
     fn CFNumberGetTypeID() -> usize;
     fn AXTextMarkerRangeCopyEndMarker(range: ffi::CFTypeRef) -> ffi::CFTypeRef;
+}
+
+/// 读 AXValue 里装的值。别的程序回答的属性值不一定真是 AXValue（写错的程序会回字符串、数字），
+/// 不是的话 AXValueGetValue 会把别的对象当 AXValue 读，先比一下类型
+unsafe fn ax_value_get(value: ffi::CFTypeRef, kind: u32, out: *mut std::ffi::c_void) -> bool {
+    !value.is_null() && ffi::CFGetTypeID(value) == AXValueGetTypeID() && AXValueGetValue(value, kind, out)
 }
 
 /// 带参数地问一个属性（拿到的要自己释放）
@@ -252,7 +262,7 @@ unsafe fn param_attr(element: ffi::CFTypeRef, name: &str, parameter: ffi::CFType
 /// 屏幕范围（AXValue 里的 CGRect）读出来并释放；读不出、是空的给 None
 unsafe fn take_rect(value: ffi::CFTypeRef) -> Option<ffi::CGRect> {
     let mut rect = geometry::rect(0.0, 0.0, 0.0, 0.0);
-    let ok = AXValueGetValue(value, AX_VALUE_CGRECT, std::ptr::from_mut(&mut rect).cast());
+    let ok = ax_value_get(value, AX_VALUE_CGRECT, std::ptr::from_mut(&mut rect).cast());
     ffi::CFRelease(value);
     (ok && rect.size.width > 0.0 && rect.size.height > 0.0).then_some(rect)
 }
@@ -380,7 +390,7 @@ unsafe fn range_bounds(
 ) -> Result<(ffi::CGRect, Option<ffi::CGRect>, Option<ffi::CGRect>), String> {
     let value = copy_attr(element, "AXSelectedTextRange").ok_or("范围:无")?;
     let mut range = CfRange { location: 0, length: 0 };
-    let ok = AXValueGetValue(value, AX_VALUE_CFRANGE, std::ptr::from_mut(&mut range).cast());
+    let ok = ax_value_get(value, AX_VALUE_CFRANGE, std::ptr::from_mut(&mut range).cast());
     let whole = param_attr(element, "AXBoundsForRange", value).and_then(|v| take_rect(v));
     ffi::CFRelease(value);
     let whole = whole.ok_or("范围:问不到范围")?;
@@ -418,7 +428,7 @@ unsafe fn index_char_bounds(element: ffi::CFTypeRef, whole: ffi::CGRect) -> (Opt
         return (None, None);
     };
     let mut range = CfRange { location: 0, length: 0 };
-    let ok = AXValueGetValue(value, AX_VALUE_CFRANGE, std::ptr::from_mut(&mut range).cast());
+    let ok = ax_value_get(value, AX_VALUE_CFRANGE, std::ptr::from_mut(&mut range).cast());
     ffi::CFRelease(value);
     if !ok || range.length <= 0 {
         return (None, None);
@@ -567,6 +577,18 @@ fn send(st: &HookState, event: SelectionEvent) {
 /// 返回 true = 吞掉这个事件（只对落在我们自己窗口上的事件有效）。
 fn handle(event: &NSEvent) -> bool {
     let kind = event.r#type();
+    if kind != NSEventType::LeftMouseDown && kind != NSEventType::LeftMouseUp {
+        // 右键、中键、滚轮：收起按钮。滚轮事件一秒几十个，这里不枚举显示器、不算坐标（都在主线程上）
+        let mut st = STATE.lock();
+        st.down = None;
+        if kind != NSEventType::ScrollWheel {
+            send(&st, SelectionEvent::PointerDown);
+        }
+        if st.button.is_some() {
+            send(&st, SelectionEvent::Dismiss);
+        }
+        return false;
+    }
     let screens = geometry::screens();
     let location = geometry::flip_point(NSEvent::mouseLocation());
     let pt = geometry::point_to_physical_in(&screens, location);
@@ -599,7 +621,8 @@ fn handle(event: &NSEvent) -> bool {
             clicks: event.clickCount(),
             drag_min: (DRAG_MIN_POINTS * scale).round() as i32,
         });
-    } else if kind == NSEventType::LeftMouseUp {
+    } else {
+        // 左键松开
         if st.swallow_up {
             st.swallow_up = false;
             return true;
@@ -664,15 +687,6 @@ fn handle(event: &NSEvent) -> bool {
                     let _ = tx.send(selected(text, text_rect));
                 }
             });
-        }
-    } else {
-        // 右键、中键、滚轮：收起按钮
-        st.down = None;
-        if kind != NSEventType::ScrollWheel {
-            send(&st, SelectionEvent::PointerDown);
-        }
-        if st.button.is_some() {
-            send(&st, SelectionEvent::Dismiss);
         }
     }
     false

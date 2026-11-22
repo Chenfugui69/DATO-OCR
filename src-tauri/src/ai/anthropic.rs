@@ -132,7 +132,7 @@ pub async fn stream(
     }
     let mut sse = Sse::default();
     while let Some(chunk) = resp.chunk().await? {
-        for data in sse.feed(&chunk) {
+        for data in sse.feed(&chunk)? {
             let Ok(event) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };

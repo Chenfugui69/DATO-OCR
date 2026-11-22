@@ -13,8 +13,12 @@ import { ContextMenu, confirmDialog, notify } from '@/ui/overlays';
 import { useCardDrag, useKeyHeld, useMultiPick } from '@/views/clipboard-panel/cardGestures';
 import { ghostItem, PickBar, PickCheck, usePickKeys } from '@/views/clipboard-panel/PickBar';
 
+import { OcrBatchButton, OcrBatchDropOverlay, OcrBatchPanel, useOcrBatch } from './OcrBatch';
+
 export function OcrHistoryPage() {
   const { t } = useTranslation();
+  // 批量识字（选文件 / 拖进窗口），见 OcrBatch.tsx
+  const batch = useOcrBatch();
   const [keyword, setKeyword] = useState('');
   const [debounced, setDebounced] = useState('');
   const sentinel = useRef<HTMLDivElement>(null);
@@ -66,7 +70,8 @@ export function OcrHistoryPage() {
   }, [query]);
 
   return (
-    <section className="page">
+    <section className="page ocr-history-page">
+      <OcrBatchDropOverlay batch={batch} />
       <div className="page__head">
         <div>
           <h1 className="page__title">{t('nav.ocr')}</h1>
@@ -74,9 +79,11 @@ export function OcrHistoryPage() {
         </div>
         <PickBar count={picked.size} onCopy={copyPicked} onClear={clearPicks} />
         <span className="page__spacer" />
+        <OcrBatchButton batch={batch} />
         <SearchField value={keyword} onChange={setKeyword} placeholder={t('ocrHistory.search')} style={{ width: 240 }} />
       </div>
       <div ref={bodyRef} className="page__body page__body--pickable">
+        <OcrBatchPanel batch={batch} />
         {query.isLoading ? (
           <div className="load-more">
             <Spinner size={20} />

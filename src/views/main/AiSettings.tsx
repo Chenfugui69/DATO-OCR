@@ -33,6 +33,9 @@ const presetName = (p: (typeof PRESETS)[number]) => (!isChineseUi() && p.en ? p.
 
 const newId = () => crypto.randomUUID().replace(/-/g, '').slice(0, 10);
 
+/** 历史对话保留天数的几档（0 = 永久）。手改配置写出别的天数时下拉框里没有对应项，照样按它清理 */
+const HISTORY_DAYS = ['0', '7', '30', '90', '180', '365'] as const;
+
 export function AiSettingsGroups({ settings, set }: { settings: Settings; set: (mutate: (d: Settings) => void) => void }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -244,6 +247,18 @@ export function AiSettingsGroups({ settings, set }: { settings: Settings; set: (
             onChange={(v) => set((d) => void (d.ai.maxTokens = Number(v)))}
           />
         </Row>
+        <Row title={t('settings.ai.saveHistory')} desc={t('settings.ai.saveHistoryDesc')}>
+          <Switch checked={cfg.saveHistory ?? true} onChange={(v) => set((d) => void (d.ai.saveHistory = v))} />
+        </Row>
+        {(cfg.saveHistory ?? true) && (
+          <Row title={t('settings.ai.historyDays')} desc={t('settings.ai.historyDaysDesc')}>
+            <Select
+              value={String(cfg.historyDays ?? 90)}
+              options={HISTORY_DAYS.map((v) => ({ value: v, label: t(`settings.ai.historyDaysOptions.${v}`) }))}
+              onChange={(v) => set((d) => void (d.ai.historyDays = Number(v)))}
+            />
+          </Row>
+        )}
       </Group>
 
       <Group id="ai-prompts" title={t('settings.ai.quickTitle')} note={t('settings.ai.quickNote')}>

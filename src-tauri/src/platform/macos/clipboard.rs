@@ -242,6 +242,10 @@ fn load_temp_image(path: &std::path::Path, snap: &mut ClipboardSnapshot) -> bool
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
+    // 先看文件头里的宽高，太大的不解码（HEIC 之类读不出头的交给 decode_image 判断）
+    if !crate::clipboard::encoded_image_ok(&bytes) {
+        return false;
+    }
     let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
     let is_jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
     if is_jpeg {
@@ -262,6 +266,9 @@ fn load_temp_image(path: &std::path::Path, snap: &mut ClipboardSnapshot) -> bool
 /// 照片（JPEG）：按 EXIF 方向摆正。存的时候也用 JPEG —— 转成 PNG 的话一张 1200 万像素的
 /// 手机照片有 60–80MB，超过历史的图片大小上限就存不下了。正着的直接留原字节。
 fn take_jpeg(bytes: Vec<u8>, snap: &mut ClipboardSnapshot) -> bool {
+    if !crate::clipboard::encoded_image_ok(&bytes) {
+        return false;
+    }
     let Ok((img, upright)) = crate::imaging::decode_upright(&bytes) else {
         return false;
     };
@@ -279,6 +286,10 @@ fn decode_image(data: &NSData) -> Option<RgbaImage> {
     let rep = NSBitmapImageRep::imageRepWithData(data)?;
     let (w, h) = (rep.pixelsWide(), rep.pixelsHigh());
     if w <= 0 || h <= 0 {
+        return None;
+    }
+    // 解析数据只读到宽高，真正解出像素在下面取 CGImage / 转 RGBA 时：太大的到这里就停
+    if !crate::clipboard::image_size_ok(w as u64, h as u64) {
         return None;
     }
     let cg = rep.CGImage()?;
@@ -307,11 +318,13 @@ fn read_snapshot() -> ClipboardSnapshot {
         });
     }
 
+    // 历史关着、或者应用标了"别记"且设置尊重这个标记：反正不会记，图片不读
+    let want_images = crate::clipboard::want_images(snap.privacy_flagged);
     if has_type(&types, TYPE_FILE_URL) {
         snap.files = read_files(&pb);
         if let [one] = snap.files.as_slice() {
             let one = one.clone();
-            if is_temp_image(&one) && load_temp_image(&one, &mut snap) {
+            if want_images && is_temp_image(&one) && load_temp_image(&one, &mut snap) {
                 snap.files.clear();
             }
         }
@@ -339,8 +352,10 @@ fn read_snapshot() -> ClipboardSnapshot {
             }
         }
     }
-    // 复制文件时访达会顺带放一张文件图标，那不是用户要的图片
-    if snap.files.is_empty() {
+    // 复制文件时访达会顺带放一张文件图标，那不是用户要的图片。
+    // 有非空文字时入库那边只认文字（图片反正丢掉），也不读
+    let has_text = snap.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+    if snap.files.is_empty() && !has_text && want_images {
         if has_type(&types, TYPE_PNG) {
             if let Some(data) = pb.dataForType(&ns(TYPE_PNG)) {
                 snap.image = decode_image(&data);

@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tauri::AppHandle;
@@ -11,6 +12,11 @@ use crate::state::state;
 use crate::storage::{clipboard, now_ms, ocr, screenshots};
 
 const VACUUM_INTERVAL_MS: i64 = 30 * 86_400_000;
+
+/// 这次启动时数据库打不开、改名后重建了空库（见 lib.rs `setup`）。空库里没有任何引用，
+/// 照常做孤儿清理会把 clipboard / screenshots / ocr 下的文件全当孤儿删掉，
+/// 而旧库改名保留着、用户还可能想办法救回来。所以这次启动不做孤儿清理。
+pub static DB_REBUILT: AtomicBool = AtomicBool::new(false);
 
 pub fn spawn(app: &AppHandle) {
     let app = app.clone();
@@ -34,25 +40,45 @@ fn run(app: &AppHandle) -> AppResult<()> {
         tracing::warn!("升级来源图标失败：{err}");
     }
     let st = state(app);
-    let mut referenced: HashSet<String> = HashSet::new();
-    st.db.with(|c| {
-        referenced.extend(clipboard::referenced_files(c)?);
-        referenced.extend(screenshots::referenced_files(c)?);
-        referenced.extend(ocr::referenced_files(c)?);
-        Ok(())
-    })?;
-    let mut removed = 0usize;
-    for category in ["clipboard", "screenshots", "ocr"] {
-        removed += sweep(
-            st.paths.root(),
-            &st.paths.root().join(category),
-            &referenced,
-        );
-    }
-    if removed > 0 {
-        tracing::info!(removed, "清理了孤儿文件");
+    if DB_REBUILT.load(Ordering::Relaxed) {
+        tracing::warn!("这次启动重建了数据库，跳过孤儿文件清理（旧文件留给改名保留的旧库）");
+    } else {
+        let mut referenced: HashSet<String> = HashSet::new();
+        st.db.with(|c| {
+            referenced.extend(clipboard::referenced_files(c)?);
+            referenced.extend(screenshots::referenced_files(c)?);
+            referenced.extend(ocr::referenced_files(c)?);
+            // AI 对话历史里的图（ai/ 下）：漏了这一项，下面扫 ai/ 时会把历史里的图全当孤儿删掉
+            referenced.extend(crate::storage::ai::referenced_files(c)?);
+            Ok(())
+        })?;
+        // 一条引用都没有却要删文件：多半是库被换成了空的（重建、被别的东西清了），
+        // 不是用户真把记录全删了——全删时文件会随记录一起删掉。宁可留着孤儿也不误删
+        if referenced.is_empty() {
+            tracing::info!("数据库里没有任何文件引用，跳过孤儿文件清理");
+        } else {
+            let mut removed = 0usize;
+            for category in [
+                "clipboard",
+                "screenshots",
+                "ocr",
+                crate::commands::ai::HISTORY_DIR,
+            ] {
+                removed += sweep(
+                    st.paths.root(),
+                    &st.paths.root().join(category),
+                    &referenced,
+                );
+            }
+            if removed > 0 {
+                tracing::info!(removed, "清理了孤儿文件");
+            }
+        }
     }
 
+    // VACUUM 全程持数据库锁（大库要好几秒），这期间剪贴板入库、面板查询都得等。
+    // 挪到启动 10 分钟后（上面已经等了 15 秒），避开刚启动时用户最常操作的一段
+    std::thread::sleep(Duration::from_secs(10 * 60 - 15));
     let last: i64 = st
         .db
         .kv_get("last_vacuum_at")?
@@ -166,7 +192,10 @@ fn sweep(root: &Path, dir: &Path, referenced: &HashSet<String>) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    let cutoff = SystemTime::now() - Duration::from_secs(3600);
+    // 系统时钟离谱（早于 1970 + 1 小时）时减不动：这种情况下不删
+    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(3600)) else {
+        return 0;
+    };
     let mut removed = 0;
     for entry in entries.flatten() {
         let path = entry.path();

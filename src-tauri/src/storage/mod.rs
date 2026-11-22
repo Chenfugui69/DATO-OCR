@@ -3,12 +3,14 @@
 //! 桌面应用的写入量很小，一个连接 + 互斥锁足够；查询都走索引，持锁时间是毫秒级。
 //! **禁止在持锁时做 IO 以外的慢操作**（图片编码、网络请求之类先做完再进锁）。
 
+pub mod ai;
 pub mod clipboard;
 pub mod ocr;
 pub mod screenshots;
 pub mod secrets;
 pub mod sync;
 pub mod tokenize;
+pub mod translate;
 
 use std::path::Path;
 
@@ -22,6 +24,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("../../migrations/002_sync.sql")),
     (3, include_str!("../../migrations/003_otp.sql")),
     (4, include_str!("../../migrations/004_device_kind.sql")),
+    (5, include_str!("../../migrations/005_ai_chats.sql")),
+    (6, include_str!("../../migrations/006_translate_history.sql")),
+    (7, include_str!("../../migrations/007_clip_privacy_snippets.sql")),
 ];
 
 pub struct Db {

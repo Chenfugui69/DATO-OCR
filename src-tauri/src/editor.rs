@@ -41,12 +41,21 @@ pub fn attach_screenshot(doc_id: &str, screenshot_id: i64) {
 
 /// 打开编辑窗口，返回文档 id。
 pub fn open(app: &AppHandle, image: RgbaImage, screenshot_id: Option<i64>) -> AppResult<String> {
+    open_shared(app, Arc::new(image), screenshot_id)
+}
+
+/// 同 `open`，图已经是共享的（长截图的长图还要入库、贴图的图还在贴着）：不用再整张复制一份
+pub fn open_shared(
+    app: &AppHandle,
+    image: Arc<RgbaImage>,
+    screenshot_id: Option<i64>,
+) -> AppResult<String> {
     let st = state(app);
     let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
     let image_id = format!("editor-{id}");
     let (w, h) = image.dimensions();
     st.images.remove_prefix("editor-");
-    st.images.put(image_id.clone(), Arc::new(image));
+    st.images.put(image_id.clone(), image);
     let doc = EditorDoc {
         id,
         image_id,
@@ -105,6 +114,8 @@ pub enum EditorAction {
     Ocr,
     Translate,
     Ai,
+    /// 传到图床，链接写进剪贴板
+    Upload,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -162,6 +173,17 @@ pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> A
                     ..Default::default()
                 },
             );
+        }
+        EditorAction::Upload => {
+            // 上传要等网络：放到自己的线程里等（这里是 spawn_blocking 的线程，别在这儿 block_on），
+            // 窗口不用干等着；成功、失败都由提示条告诉用户
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Err(err) = crate::upload::upload_image_blocking(&app, &image) {
+                    tracing::warn!("上传失败：{err}");
+                    wm::toast(&app, "error", err.to_string());
+                }
+            });
         }
         EditorAction::Ocr | EditorAction::Translate => {
             ocr::open_job(

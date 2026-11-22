@@ -1,0 +1,227 @@
+/* 剪贴板：隐藏内容的打码、暂停记录 / 顺序粘贴的状态提示、常用片段的编辑框 */
+
+/* ── 隐藏内容（密码管理器复制的）：一排圆点 + "隐藏内容"，按住眼睛才显示 ── */
+.concealed {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--cn-label-secondary);
+}
+.concealed__dots {
+  letter-spacing: 0.12em;
+  color: var(--cn-label);
+  white-space: nowrap;
+}
+.concealed__label {
+  font: var(--cn-text-footnote);
+  white-space: nowrap;
+}
+/* 底部卡片：居中、大一号的圆点 */
+.concealed--card {
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+}
+.concealed--card .concealed__dots {
+  font-size: 22px;
+  line-height: 26px;
+}
+.concealed--row {
+  padding: 10px 12px 0;
+}
+.concealed--detail .concealed__dots {
+  font-size: 20px;
+}
+.concealed__eye {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  color: var(--cn-label-secondary);
+  background: transparent;
+  cursor: default;
+  touch-action: none;
+}
+.concealed__eye:hover {
+  color: var(--cn-label);
+  background: var(--cn-fill-tertiary);
+}
+.concealed__eye:active {
+  color: var(--cn-accent);
+}
+/* 卡片里的眼睛：内容区右下角（底栏上方），不盖住标题栏的快捷操作 */
+.clip-card__reveal {
+  position: absolute;
+  right: 8px;
+  bottom: 30px;
+  z-index: 3;
+  background: var(--cn-bg-elevated);
+  box-shadow: 0 0 0 0.5px var(--cn-separator);
+}
+.clip-card--row .clip-card__reveal {
+  bottom: 6px;
+}
+.concealed-wrap {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.concealed-wrap__text {
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.concealed-wrap--line .concealed-wrap__text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── 顶栏的状态提示：暂停记录中 / 顺序粘贴还剩几条，右边一个小按钮（恢复 / 清空） ── */
+.panel__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 26px;
+  margin-left: 8px;
+  padding: 0 3px 0 10px;
+  border-radius: var(--cn-radius-full);
+  font: 500 12px/1 var(--cn-font-sans);
+  color: var(--cn-label);
+  background: var(--cn-fill-tertiary);
+  white-space: nowrap;
+  animation: cn-fade-in 160ms var(--cn-ease-out);
+}
+.panel__status--paused {
+  color: #b25000;
+  background: color-mix(in srgb, #ff9500 16%, transparent);
+}
+[data-theme='dark'] .panel__status--paused {
+  color: #ffb340;
+}
+.panel__status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--cn-radius-full);
+  font: 600 11.5px/1 var(--cn-font-sans);
+  color: inherit;
+  background: rgba(127, 127, 127, 0.16);
+}
+.panel__status-btn:hover {
+  background: rgba(127, 127, 127, 0.28);
+}
+
+/* ── 片段：卡片标题栏的颜色（没有来源应用），新建按钮 ── */
+.boards__tab--snippets svg {
+  color: var(--cn-accent);
+}
+.boards__tab--snippets.boards__tab--active svg {
+  color: inherit;
+}
+
+/* ── 片段的编辑框 ── */
+.snippet-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cn-space-2);
+  width: 100%;
+  min-width: 0;
+}
+.snippet-form__head {
+  font: var(--cn-text-title-3);
+}
+.snippet-form__text {
+  min-height: 96px;
+  resize: none;
+  font: var(--cn-text-body);
+}
+.snippet-form__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--cn-space-2);
+}
+/* 面板里：横向面板只有两百来像素高，编辑框要放得下 */
+.snippet-sheet {
+  width: min(520px, 92%);
+  max-height: 94%;
+  padding: var(--cn-space-3) var(--cn-space-4);
+}
+.snippet-sheet .snippet-form__text {
+  flex: 1;
+  min-height: 64px;
+  height: 110px;
+}
+.panel-root--vertical .snippet-sheet .snippet-form__text {
+  height: 240px;
+}
+.snippet-dialog {
+  width: min(480px, calc(100vw - 48px));
+}
+.snippet-dialog .snippet-form__text {
+  height: 200px;
+}
+.snippet-dialog__a11y {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* ── 主窗口的片段列表 ── */
+.snippet-row__order {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+}
+.snippet-row__order button {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  color: var(--cn-label-secondary);
+  background: transparent;
+}
+.snippet-row__order button:hover:not(:disabled) {
+  color: var(--cn-label);
+  background: var(--cn-bg-hover);
+}
+.snippet-row__order button:disabled {
+  opacity: 0.3;
+}
+.clip-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--cn-space-2);
+  margin: 0 var(--cn-space-6) var(--cn-space-3);
+  padding: 6px 6px 6px 12px;
+  border-radius: var(--cn-radius-lg);
+  font: var(--cn-text-footnote);
+  color: var(--cn-label);
+  background: var(--cn-fill-tertiary);
+}
+.clip-banner--paused {
+  background: color-mix(in srgb, #ff9500 14%, transparent);
+}
+.clip-banner > span {
+  flex: 1;
+  min-width: 0;
+}

@@ -6,6 +6,7 @@
 //! 内置免费源都是非官方网页接口，同一个源两次请求至少隔 3 秒，别把接口打爆。
 
 pub mod detect;
+pub mod glossary;
 pub mod more;
 pub mod providers;
 pub mod selection;
@@ -21,13 +22,17 @@ use sha2::{Digest, Sha256};
 use tauri::AppHandle;
 
 use crate::error::{AppError, AppResult};
+use crate::settings::TranslateSettings;
 use crate::state::state;
 use crate::storage::secrets;
-use providers::Ctx;
+use providers::{Ctx, Output};
 
 const CACHE_CAPACITY: usize = 200;
 /// 内置免费源的最小请求间隔（规格 04 §6.1）
 const FREE_MIN_INTERVAL: Duration = Duration::from_secs(3);
+/// 限流时最多排队等这么久；再久就不排了，直接换下一个源（输入翻译连着打字时，
+/// 排在后面的旧请求取消不了，排几轮就是十几秒的延迟）
+const FREE_MAX_WAIT: Duration = Duration::from_millis(1500);
 const MAX_TEXT_CHARS: usize = 20_000;
 
 pub const SECRET_DEEPL: &str = "deepl_api_key";
@@ -247,8 +252,9 @@ fn is_transient(err: &AppError) -> bool {
     }
 }
 
-/// 限流：间隔不够就等到够了再发，而不是直接失败（命中缓存的不走这里）。
-async fn throttle(app: &AppHandle, provider: &str) {
+/// 限流：间隔差得不多（≤ FREE_MAX_WAIT）就等到够了再发；差得多就不排队、返回 false，
+/// 调用方换下一个源（命中缓存的不走这里）。
+async fn throttle(app: &AppHandle, provider: &str) -> bool {
     let wait = {
         let st = state(app);
         let mut slots = st.translate.next_slot.lock();
@@ -258,7 +264,67 @@ async fn throttle(app: &AppHandle, provider: &str) {
             .copied()
             .filter(|t| *t > now)
             .unwrap_or(now);
-        // 先占位，并发的请求会排到后面
+        let wait = start - now;
+        if wait > FREE_MAX_WAIT {
+            // 不排队就不占位：不然这次没发出去的请求也会把后面的请求往后推
+            return false;
+        }
+        // 决定排队了才占位，并发的请求会排到后面
+        slots.insert(provider.to_string(), start + FREE_MIN_INTERVAL);
+        wait
+    };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+    true
+}
+
+fn cache_key(text: &str, to: &str, provider: &str, glossary: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    // 用到了术语时带上这些术语的指纹：改了术语表（加词、换译法）不会命中旧缓存
+    if glossary.is_empty() {
+        format!("{hex}:{to}:{provider}")
+    } else {
+        format!("{hex}:{to}:{provider}:{glossary}")
+    }
+}
+
+/// AI 大模型类的源：术语直接写进提示词，不用占位符（模型照着译，语序也自然）
+fn is_ai(settings: &TranslateSettings, provider: &str) -> bool {
+    provider == "openai"
+        || settings
+            .custom
+            .iter()
+            .any(|c| c.id == provider && c.kind == "ai")
+}
+
+/// 翻成 `to` 时生效的术语（设置里关了术语表就是空的）
+fn glossary_terms(app: &AppHandle, settings: &TranslateSettings, to: &str) -> Vec<glossary::Term> {
+    if !settings.glossary_enabled {
+        return Vec::new();
+    }
+    state(app)
+        .db
+        .with(|c| crate::storage::translate::glossary_terms(c, to))
+        .unwrap_or_else(|err| {
+            tracing::warn!("读取术语表失败，这次不套用：{err}");
+            Vec::new()
+        })
+}
+
+/// 占位符被改坏、要不带保护重翻一次时用：免费源照样守请求间隔，但不嫌等得久（这一次非发不可，
+/// 和 `throttle` 不同，不会因为要等就跳过）
+async fn wait_slot(app: &AppHandle, provider: &str) {
+    let wait = {
+        let st = state(app);
+        let mut slots = st.translate.next_slot.lock();
+        let now = Instant::now();
+        let start = slots
+            .get(provider)
+            .copied()
+            .filter(|t| *t > now)
+            .unwrap_or(now);
         slots.insert(provider.to_string(), start + FREE_MIN_INTERVAL);
         start - now
     };
@@ -267,10 +333,78 @@ async fn throttle(app: &AppHandle, provider: &str) {
     }
 }
 
-fn cache_key(text: &str, to: &str, provider: &str) -> String {
-    let digest = Sha256::digest(text.as_bytes());
-    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("{hex}:{to}:{provider}")
+/// 让某一个源翻一次。`hint` 是写进 AI 提示词的术语（机翻类的源传空）
+async fn call(
+    app: &AppHandle,
+    settings: &TranslateSettings,
+    provider: &str,
+    ctx: &Ctx<'_>,
+    detected: &str,
+    hint: &str,
+) -> AppResult<Output> {
+    match provider {
+        "bing" => providers::bing(ctx).await,
+        "transmart" => providers::transmart(ctx, detected).await,
+        "youdao" => providers::youdao(ctx).await,
+        "google" => providers::google(ctx).await,
+        "deepl" => match secret(app, SECRET_DEEPL) {
+            Some(k) => providers::deepl(ctx, &k).await,
+            None => Err(AppError::msg("未填写 DeepL 密钥")),
+        },
+        "openai" => match secret(app, SECRET_OPENAI) {
+            Some(k) => {
+                providers::openai(
+                    ctx,
+                    &settings.custom_base_url,
+                    &settings.custom_model,
+                    &k,
+                    "",
+                    hint,
+                )
+                .await
+            }
+            None => Err(AppError::msg("未填写 AI 接口密钥")),
+        },
+        id @ ("baidu" | "caiyun" | "niutrans" | "azure" | "tencentcloud" | "volcengine") => {
+            let get = |name: &str| field(app, id, name);
+            let missing = more::builtin(id)
+                .is_some_and(|b| b.fields.iter().any(|f| f.required && get(f.key).is_empty()));
+            if missing {
+                Err(AppError::msg("这个翻译源的密钥还没填全"))
+            } else {
+                match id {
+                    "baidu" => more::baidu(ctx, &get("appid"), &get("key")).await,
+                    "caiyun" => more::caiyun(ctx, &get("token")).await,
+                    "niutrans" => more::niutrans(ctx, &get("apikey")).await,
+                    "azure" => more::azure(ctx, &get("key"), &get("region")).await,
+                    "tencentcloud" => {
+                        more::tencent_cloud(
+                            ctx,
+                            &get("secretId"),
+                            &get("secretKey"),
+                            &get("region"),
+                        )
+                        .await
+                    }
+                    _ => more::volcengine(ctx, &get("accessKey"), &get("secretKey")).await,
+                }
+            }
+        }
+        other => match settings.custom.iter().find(|c| c.id == other) {
+            Some(c) => {
+                let key = field(app, &c.id, "key");
+                match c.kind.as_str() {
+                    "ai" => providers::openai(ctx, &c.url, &c.model, &key, &c.prompt, hint).await,
+                    "deeplx" => more::deeplx(ctx, &c.url, &key).await,
+                    _ => {
+                        more::http_template(ctx, &c.url, &c.headers, &c.body, &c.path, &key)
+                            .await
+                    }
+                }
+            }
+            None => Err(AppError::msg(format!("未知翻译源 {other}"))),
+        },
+    }
 }
 
 pub async fn translate(app: &AppHandle, req: TranslateRequest) -> AppResult<TranslateResult> {
@@ -316,85 +450,68 @@ pub async fn translate(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
     }
     let http = crate::net::client(app, crate::net::Purpose::Translate);
 
+    // 术语表：机翻类的源翻换好占位符的原文、翻完还原；AI 类的把用到的术语写进提示词
+    let terms = glossary_terms(app, &settings, &to);
+    let hits = glossary::find(&text, &terms);
+    let glossary_fp = glossary::fingerprint(&terms, &hits);
+    let masked = glossary::protect(&text, &hits);
+    let hint = glossary::prompt_hint(&terms, &hits);
+
     let mut last_err: Option<AppError> = None;
     for provider in order {
-        let key = cache_key(&text, &to, &provider);
+        let key = cache_key(&text, &to, &provider, &glossary_fp);
         if !req.fresh {
             if let Some(mut hit) = state(app).translate.cache.lock().get(&key) {
                 hit.cached = true;
                 return Ok(hit);
             }
         }
-        if is_free(&provider) {
-            throttle(app, &provider).await;
+        if is_free(&provider) && !throttle(app, &provider).await {
+            // 这个源刚发过请求、要等太久：跳过（不算失败、不降级）。前面的源真失败过就保留那个错误
+            tracing::debug!(%provider, "免费源限流中，换下一个");
+            last_err.get_or_insert_with(|| AppError::msg("请求太频繁，请稍后再试"));
+            continue;
         }
+        let ai = is_ai(&settings, &provider);
+        let send = match (&masked, ai) {
+            (Some(m), false) => m.text.as_str(),
+            _ => text.as_str(),
+        };
         let ctx = Ctx {
             client: &http,
-            text: &text,
+            text: send,
             from: from.as_deref(),
             to: &to,
         };
-        let result = match provider.as_str() {
-            "bing" => providers::bing(&ctx).await,
-            "transmart" => providers::transmart(&ctx, &detected).await,
-            "youdao" => providers::youdao(&ctx).await,
-            "google" => providers::google(&ctx).await,
-            "deepl" => match secret(app, SECRET_DEEPL) {
-                Some(k) => providers::deepl(&ctx, &k).await,
-                None => Err(AppError::msg("未填写 DeepL 密钥")),
-            },
-            "openai" => match secret(app, SECRET_OPENAI) {
-                Some(k) => {
-                    providers::openai(
-                        &ctx,
-                        &settings.custom_base_url,
-                        &settings.custom_model,
-                        &k,
-                        "",
-                    )
-                    .await
-                }
-                None => Err(AppError::msg("未填写 AI 接口密钥")),
-            },
-            id @ ("baidu" | "caiyun" | "niutrans" | "azure" | "tencentcloud" | "volcengine") => {
-                let get = |name: &str| field(app, id, name);
-                let missing = more::builtin(id)
-                    .is_some_and(|b| b.fields.iter().any(|f| f.required && get(f.key).is_empty()));
-                if missing {
-                    Err(AppError::msg("这个翻译源的密钥还没填全"))
-                } else {
-                    match id {
-                        "baidu" => more::baidu(&ctx, &get("appid"), &get("key")).await,
-                        "caiyun" => more::caiyun(&ctx, &get("token")).await,
-                        "niutrans" => more::niutrans(&ctx, &get("apikey")).await,
-                        "azure" => more::azure(&ctx, &get("key"), &get("region")).await,
-                        "tencentcloud" => {
-                            more::tencent_cloud(
-                                &ctx,
-                                &get("secretId"),
-                                &get("secretKey"),
-                                &get("region"),
-                            )
-                            .await
+        let result = call(app, &settings, &provider, &ctx, &detected, if ai { &hint } else { "" }).await;
+        let result = match result {
+            Ok(out) if !ai && !hits.is_empty() && !out.text.trim().is_empty() => {
+                let restored = match &masked {
+                    Some(m) => match glossary::restore(&out.text, m, &terms) {
+                        Ok(t) => t,
+                        Err(partial) => {
+                            // 占位符被引擎翻掉 / 丢了：不带保护重翻一次，再把译文里原样留着的原词换掉；
+                            // 重翻也不行就用这次的（残渣已经删掉了）
+                            tracing::info!(%provider, "术语占位符被翻译源改坏了，不带保护重翻一次");
+                            if is_free(&provider) {
+                                wait_slot(app, &provider).await;
+                            }
+                            let plain = Ctx { text: &text, ..ctx };
+                            match call(app, &settings, &provider, &plain, &detected, "").await {
+                                Ok(o) if !o.text.trim().is_empty() => glossary::apply_after(&o.text, &terms),
+                                _ => partial,
+                            }
                         }
-                        _ => more::volcengine(&ctx, &get("accessKey"), &get("secretKey")).await,
-                    }
-                }
+                    },
+                    // 原文里本来就有像占位符的字样，没法保护：翻完把留着的原词换掉
+                    None => glossary::apply_after(&out.text, &terms),
+                };
+                Ok(Output {
+                    text: restored,
+                    detected: out.detected,
+                })
             }
-            other => match settings.custom.iter().find(|c| c.id == other) {
-                Some(c) => {
-                    let key = field(app, &c.id, "key");
-                    match c.kind.as_str() {
-                        "ai" => providers::openai(&ctx, &c.url, &c.model, &key, &c.prompt).await,
-                        "deeplx" => more::deeplx(&ctx, &c.url, &key).await,
-                        _ => {
-                            more::http_template(&ctx, &c.url, &c.headers, &c.body, &c.path, &key)
-                                .await
-                        }
-                    }
-                }
-                None => Err(AppError::msg(format!("未知翻译源 {other}"))),
-            },
+            other => other,
         };
         match result {
             Ok(out) if !out.text.trim().is_empty() => {

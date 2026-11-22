@@ -176,18 +176,35 @@ fn translate_selection_or(app: &AppHandle, at: Option<(i32, i32)>, known: Option
                 show_popup(&app, text, at);
             }
             (Ok(None), None) => wm::toast(&app, "info", "没有选中文字"),
+            // 没有辅助功能权限（macOS 模拟不了 ⌘C）：按钮直接带到设置页的系统权限
+            (Err(err), None) if platform::permissions().accessibility == Some(false) => {
+                wm::toast_action(&app, "error", format!("读取选中文字失败：{err}"), wm::ToastAction::OpenPermissions)
+            }
             (Err(err), None) => wm::toast(&app, "error", format!("读取选中文字失败：{err}")),
         }
     });
 }
 
+/// 模拟复制后等剪贴板变化的时间。等不到就按"没选中"返回
+const COPY_WAIT: Duration = Duration::from_millis(500);
+/// 等不到之后在后台再盯这么久：有的程序响应慢，复制晚到了会把用户原来的剪贴板顶掉
+const LATE_COPY_WATCH: Duration = Duration::from_millis(1500);
+
 fn grab_selection(app: &AppHandle) -> AppResult<Option<String>> {
+    // 终端里 Ctrl+C 是"中断"，模拟复制等于把用户正在跑的命令杀掉。不按键，
+    // 只用弹按钮时系统告诉我们的选中文字（UIA，调用方的 `known`）
+    #[cfg(windows)]
+    if foreground_is_terminal() {
+        tracing::debug!("划词：前台是终端，不模拟 Ctrl+C");
+        return Ok(None);
+    }
     let backup = platform::clipboard_backup();
     let before = platform::clipboard_sequence();
-    clipboard::begin_ignore(app);
+    // 守卫保证无论从哪返回（包括下面 send_copy 出错），忽略区间都会收尾
+    let ignore = clipboard::IgnoreGuard::begin(app);
     platform::send_copy()?;
 
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + COPY_WAIT;
     let mut changed = false;
     while Instant::now() < deadline {
         if platform::clipboard_sequence() != before {
@@ -198,24 +215,88 @@ fn grab_selection(app: &AppHandle) -> AppResult<Option<String>> {
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    let text = if changed {
-        platform::clipboard_read_text()
-    } else {
-        None
-    };
-    clipboard::end_ignore(app);
+    if !changed {
+        watch_late_copy(ignore, before, backup);
+        return Ok(None);
+    }
+    let text = platform::clipboard_read_text();
+    drop(ignore);
 
-    if changed {
-        if let Some(backup) = backup.clone() {
-            clipboard::begin_ignore(app);
-            platform::clipboard_restore(backup);
-            clipboard::end_ignore(app);
-        }
-        if let Some(text) = &text {
-            clipboard::expect_echo(text, backup);
-        }
+    if let Some(backup) = backup.clone() {
+        let _restore = clipboard::IgnoreGuard::begin(app);
+        platform::clipboard_restore(backup);
+    }
+    if let Some(text) = &text {
+        clipboard::expect_echo(text, backup);
     }
     Ok(text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()))
+}
+
+/// 模拟复制没等到变化：在后台接着盯一会儿。复制晚到了（序列号变了）就把备份恢复回去，
+/// 那次变化和恢复都落在 `ignore` 这段区间里，不进历史。盯完（或恢复完）守卫丢掉，区间收尾。
+/// 这段时间里用户自己复制的东西也会被当成晚到的复制 —— 时间很短，按下翻译后马上又复制的情况少见。
+fn watch_late_copy(
+    ignore: clipboard::IgnoreGuard,
+    before: u32,
+    backup: Option<platform::ClipboardBackup>,
+) {
+    // 线程起不来时闭包连同守卫一起丢掉，区间照样收尾
+    let _ = std::thread::Builder::new()
+        .name("selection-late-copy".into())
+        .spawn(move || {
+            let deadline = Instant::now() + LATE_COPY_WATCH;
+            while Instant::now() < deadline {
+                if platform::clipboard_sequence() != before {
+                    // 和上面一样，等它分几步写完再恢复
+                    std::thread::sleep(Duration::from_millis(40));
+                    if let Some(backup) = backup {
+                        platform::clipboard_restore(backup);
+                    }
+                    tracing::debug!("划词：模拟复制晚到了，已恢复原剪贴板");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            drop(ignore);
+        });
+}
+
+/// 前台是不是终端（按进程名认）。这些程序里 Ctrl+C 会发中断，不能拿来模拟复制
+#[cfg(windows)]
+fn foreground_is_terminal() -> bool {
+    const TERMINALS: &[&str] = &[
+        "windowsterminal.exe",
+        "openconsole.exe",
+        "conhost.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wsl.exe",
+        "bash.exe",
+        "mintty.exe",
+        "putty.exe",
+        "kitty.exe",
+        "alacritty.exe",
+        "wezterm-gui.exe",
+        "wezterm.exe",
+        "conemu.exe",
+        "conemu64.exe",
+        "cmder.exe",
+        "mobaxterm.exe",
+        "tabby.exe",
+        "hyper.exe",
+        "termius.exe",
+        "xshell.exe",
+        "securecrt.exe",
+        "fluent-terminal.exe",
+        "rio.exe",
+        "ghostty.exe",
+    ];
+    platform::foreground_window()
+        .and_then(platform::app_info_of)
+        .and_then(|info| info.exe_path)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .is_some_and(|name| TERMINALS.contains(&name.as_str()))
 }
 
 /// 面板大小：按设置；高度设成"自动"时，同时显示多个翻译源就按源的个数加高。

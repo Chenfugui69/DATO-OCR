@@ -19,6 +19,7 @@ import { SpeakButton } from '@/ui/SpeakButton';
 import { LANGS } from '@/views/translate/TranslateBox';
 
 import { GlassPreview } from './GlassPreview';
+import { GlossaryGroup, TranslateHistoryGroup } from './GlossarySettings';
 import { Group, Row } from './settingsParts';
 import { TranslateProviderList } from './TranslateProviders';
 
@@ -102,6 +103,10 @@ export function TranslateSettingsGroups({ settings, set }: { settings: Settings;
         </Row>
         <TranslateProviderList settings={settings} set={set} />
       </Group>
+
+      <GlossaryGroup settings={settings} set={set} />
+
+      <TranslateHistoryGroup settings={settings} set={set} />
 
       <Group id="selection" title={t('settings.section.selection')} note={t('settings.selection.note', { hotkey: accelLabel(settings.hotkeys.translate) })}>
         <Row title={t('settings.selection.showButton')} desc={t('settings.selection.showButtonDesc')}>

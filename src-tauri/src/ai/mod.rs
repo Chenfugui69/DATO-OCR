@@ -33,6 +33,15 @@ use crate::{events, imaging, wm};
 pub const WINDOW: &str = "ai";
 /// 发给模型的图片长边上限
 const MAX_IMAGE_SIDE: u32 = 2000;
+/// SSE 单行上限：正常的一行（一个 JSON 事件）只有几 KB，超过这么长还没换行就是服务不对劲
+const MAX_SSE_LINE: usize = 1 << 20;
+/// 不显示在界面上的一问一答（`complete`）整段最多等多久：HTTP 客户端只有读超时，
+/// 流式回答一直一点点来的话永远不会超时
+const COMPLETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// 流式回答合并多久再推给前端一次：模型一次只吐几个字，逐块推会把 IPC 和前端渲染打满
+const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+/// 编好的图片缓存几张：多轮对话每轮都要把历史里的图重新发一遍，不用每轮重新读、缩放、编码
+const IMAGE_CACHE: usize = 6;
 
 fn secret_key(provider_id: &str) -> String {
     format!("ai_key:{provider_id}")
@@ -83,7 +92,7 @@ pub fn masked_keys(app: &AppHandle) -> HashMap<String, String> {
 
 // ───────────────────────── 请求 / 事件 ─────────────────────────
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum ChatImage {
     /// 内存图库里的图（截图）
@@ -249,20 +258,32 @@ pub(crate) async fn api_error(resp: reqwest::Response) -> AppError {
 #[derive(Default)]
 pub(crate) struct Sse {
     buf: Vec<u8>,
+    /// `buf` 里这之前已经找过、没有换行：下一块来了从这里接着找，不用每次从头扫
+    scanned: usize,
 }
 
 impl Sse {
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+    pub fn feed(&mut self, chunk: &[u8]) -> AppResult<Vec<String>> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line);
+        let mut start = 0;
+        let mut from = self.scanned;
+        while let Some(rel) = self.buf[from..].iter().position(|&b| b == b'\n') {
+            let end = from + rel;
+            let line = String::from_utf8_lossy(&self.buf[start..end]);
             if let Some(data) = line.trim_end().strip_prefix("data:") {
                 out.push(data.trim_start().to_string());
             }
+            start = end + 1;
+            from = start;
         }
-        out
+        // 用掉的行一次挪走（逐行 drain 每次都要把后面的整段往前搬）
+        self.buf.drain(..start);
+        self.scanned = self.buf.len();
+        if self.buf.len() > MAX_SSE_LINE {
+            return Err(AppError::msg("服务返回的数据格式不对（一行太长）"));
+        }
+        Ok(out)
     }
 }
 
@@ -360,6 +381,67 @@ fn encode_image(img: &RgbaImage) -> AppResult<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
+/// 读图 + 编码，结果放进一个很小的 LRU（最近用的放最后）。
+/// 内存图库里的图按 id 认，但 id 可能被重复用（贴图、长截图预览都用固定的 id 换内容），
+/// 所以还要是同一份图（缓存里记一个弱引用，比对是不是同一个 Arc；弱引用拿着，地址不会被别的图复用）。
+/// 磁盘上的图按绝对路径 + 修改时间 + 大小认，文件换了就重新编
+fn encoded_image(app: &AppHandle, image: &ChatImage) -> AppResult<String> {
+    type Entry = (String, Option<std::sync::Weak<RgbaImage>>, String);
+    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let (key, loaded) = match image {
+        ChatImage::Store { id } => {
+            let img = load_image(app, image)?;
+            (Some(format!("s:{id}")), Some(img))
+        }
+        ChatImage::File { path } => {
+            let p = std::path::Path::new(path);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                state(app).paths.abs(path)
+            };
+            let key = std::fs::metadata(&abs).ok().and_then(|meta| {
+                let modified = meta
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos();
+                Some(format!("f:{}:{modified}:{}", abs.display(), meta.len()))
+            });
+            (key, None)
+        }
+    };
+    let same = |weak: &Option<std::sync::Weak<RgbaImage>>| match (&loaded, weak) {
+        (Some(img), Some(w)) => w.upgrade().is_some_and(|old| Arc::ptr_eq(&old, img)),
+        (None, None) => true,
+        _ => false,
+    };
+    if let Some(key) = &key {
+        let mut cache = CACHE.lock();
+        if let Some(i) = cache.iter().position(|(k, w, _)| k == key && same(w)) {
+            let hit = cache.remove(i);
+            let value = hit.2.clone();
+            cache.push(hit);
+            return Ok(value);
+        }
+    }
+    let img = match &loaded {
+        Some(img) => img.clone(),
+        None => load_image(app, image)?,
+    };
+    let encoded = encode_image(&img)?;
+    if let Some(key) = key {
+        let mut cache = CACHE.lock();
+        cache.retain(|(k, _, _)| *k != key);
+        cache.push((key, loaded.as_ref().map(Arc::downgrade), encoded.clone()));
+        while cache.len() > IMAGE_CACHE {
+            cache.remove(0);
+        }
+    }
+    Ok(encoded)
+}
+
 fn prepare(app: &AppHandle, messages: &[ChatMessage]) -> AppResult<Vec<Prepared>> {
     messages
         .iter()
@@ -368,7 +450,7 @@ fn prepare(app: &AppHandle, messages: &[ChatMessage]) -> AppResult<Vec<Prepared>
             let images = m
                 .images
                 .iter()
-                .map(|i| load_image(app, i).and_then(|img| encode_image(&img)))
+                .map(|i| encoded_image(app, i))
                 .collect::<AppResult<Vec<_>>>()?;
             Ok(Prepared {
                 role: m.role.clone(),
@@ -412,9 +494,13 @@ pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>)
     let _ = channel.send(ChatEvent::Start {
         model: format!("{} · {model}", provider.name),
     });
+    // 片段先交给转发任务，由它每 FLUSH_EVERY 合并一次再推给前端。转发任务单独跑：
+    // 停止（abort 下面的任务）时发送端跟着销毁，转发任务把攒着的冲出去再结束，已经收到的字不丢
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatEvent>();
+    tauri::async_runtime::spawn(forward(rx, channel));
     let handle = tauri::async_runtime::spawn(async move {
         let delta = |piece: Piece| {
-            let _ = channel.send(match piece {
+            let _ = tx.send(match piece {
                 Piece::Text(text) => ChatEvent::Delta {
                     text: text.to_string(),
                 },
@@ -450,7 +536,7 @@ pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>)
                 .await
             }
         };
-        let _ = channel.send(match result {
+        let _ = tx.send(match result {
             Ok(()) => ChatEvent::Done,
             Err(err) => {
                 // 日志只记模型和错误，不记对话内容
@@ -469,6 +555,55 @@ pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>)
         .get_or_insert_with(HashMap::new)
         .insert(req.id, handle);
     Ok(())
+}
+
+/// 把回答的片段转给前端：相邻的同类片段（正文 / 思考）合并，最多每 FLUSH_EVERY 推一次；
+/// 别的事件（提示、结束、出错）先把攒着的推完再原样推，顺序不变。发送端没了就把剩下的推完结束
+async fn forward(mut rx: tokio::sync::mpsc::UnboundedReceiver<ChatEvent>, channel: Channel<ChatEvent>) {
+    let mut pending: Vec<ChatEvent> = Vec::new();
+    let mut last = tokio::time::Instant::now();
+    let flush = |pending: &mut Vec<ChatEvent>| {
+        for ev in pending.drain(..) {
+            let _ = channel.send(ev);
+        }
+    };
+    loop {
+        let next = if pending.is_empty() {
+            rx.recv().await
+        } else {
+            match tokio::time::timeout_at(last + FLUSH_EVERY, rx.recv()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    flush(&mut pending);
+                    last = tokio::time::Instant::now();
+                    continue;
+                }
+            }
+        };
+        let Some(ev) = next else {
+            flush(&mut pending);
+            return;
+        };
+        let mut urgent = false;
+        match ev {
+            ChatEvent::Delta { text } => match pending.last_mut() {
+                Some(ChatEvent::Delta { text: acc }) => acc.push_str(&text),
+                _ => pending.push(ChatEvent::Delta { text }),
+            },
+            ChatEvent::Reasoning { text } => match pending.last_mut() {
+                Some(ChatEvent::Reasoning { text: acc }) => acc.push_str(&text),
+                _ => pending.push(ChatEvent::Reasoning { text }),
+            },
+            other => {
+                pending.push(other);
+                urgent = true;
+            }
+        }
+        if urgent || last.elapsed() >= FLUSH_EVERY {
+            flush(&mut pending);
+            last = tokio::time::Instant::now();
+        }
+    }
 }
 
 /// 不显示在界面上的一问一答（剪贴板的智能推荐用）：用指定的模型（没指定或用不了就用默认模型）、不带图片，
@@ -534,30 +669,36 @@ async fn complete_inner(
             out.push_str(t);
         }
     };
-    match provider.kind.as_str() {
-        "anthropic" => {
-            anthropic::stream(
-                &client,
-                &provider.base_url,
-                key.as_deref(),
-                &params,
-                &messages,
-                collect,
-            )
-            .await?
+    let run = async {
+        match provider.kind.as_str() {
+            "anthropic" => {
+                anthropic::stream(
+                    &client,
+                    &provider.base_url,
+                    key.as_deref(),
+                    &params,
+                    &messages,
+                    collect,
+                )
+                .await
+            }
+            _ => {
+                openai::stream(
+                    &client,
+                    &provider.base_url,
+                    key.as_deref(),
+                    &params,
+                    &messages,
+                    collect,
+                )
+                .await
+            }
         }
-        _ => {
-            openai::stream(
-                &client,
-                &provider.base_url,
-                key.as_deref(),
-                &params,
-                &messages,
-                collect,
-            )
-            .await?
-        }
-    }
+    };
+    // 整段限时：客户端只有读超时，流一直一点点来的话会一直等下去
+    tokio::time::timeout(COMPLETE_TIMEOUT, run)
+        .await
+        .map_err(|_| AppError::msg("AI 回答超时"))??;
     tracing::info!(
         model = %params.model,
         first_text_ms = first,
@@ -587,6 +728,8 @@ pub struct AiContext {
     pub source: String,
     /// 已有的对话（从划词面板挪到独立窗口时带过去接着聊）。前端的格式，这里原样转交
     pub history: Vec<serde_json::Value>,
+    /// 带过来的对话在历史里是哪一段（挪到独立窗口接着聊时接着存进同一段，不另起一段）
+    pub chat_id: Option<String>,
     /// 每次打开加一，前端据此开新对话
     pub seq: u64,
 }

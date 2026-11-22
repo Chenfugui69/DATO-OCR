@@ -2,14 +2,27 @@
 // 也可以 Ctrl+C 复制、Esc 取消。
 
 import clsx from 'clsx';
-import { Check, Copy, X } from 'lucide-react';
+import { Check, Copy, ListOrdered, X } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { modKey } from '@/lib/platform';
 import type { ClipItem } from '@/lib/types';
 
-export function PickBar({ count, onCopy, onClear, className }: { count: number; onCopy: () => void; onClear: () => void; className?: string }) {
+export function PickBar({
+  count,
+  onCopy,
+  onClear,
+  onQueue,
+  className,
+}: {
+  count: number;
+  onCopy: () => void;
+  onClear: () => void;
+  /** 顺序粘贴：勾上的按顺序排进队列，之后每按一次"粘贴队列里的下一条"粘一条（勾了两条以上才有） */
+  onQueue?: () => void;
+  className?: string;
+}) {
   const { t } = useTranslation();
   if (!count) return null;
   return (
@@ -18,6 +31,11 @@ export function PickBar({ count, onCopy, onClear, className }: { count: number; 
       <button type="button" className="clip-pickbar__icon clip-pickbar__icon--primary" onClick={onCopy} title={t('clip.copy')} aria-label={t('clip.copy')}>
         <Copy size={14} strokeWidth={2} />
       </button>
+      {onQueue && count > 1 && (
+        <button type="button" className="clip-pickbar__icon" onClick={onQueue} title={t('clip.queue.hint')} aria-label={t('clip.queue.start')}>
+          <ListOrdered size={14} strokeWidth={2} />
+        </button>
+      )}
       <button type="button" className="clip-pickbar__icon" onClick={onClear} title={t('common.cancel')} aria-label={t('common.cancel')}>
         <X size={14} strokeWidth={2} />
       </button>

@@ -32,6 +32,9 @@ const AUDIO_LAG: i64 = 1_500_000;
 const AUDIO_GAP: i64 = (RATE / 50) as i64;
 /// 一次写进去的静音最长多少帧
 const SILENCE_CHUNK: i64 = RATE as i64 / 2;
+/// 录制时画面在写入器里积压超过这么多字节就丢新来的帧（声音照写）：关了限流，编码跟不上时
+/// 积压没有上限，内存会一直涨
+const MAX_VIDEO_QUEUED: u32 = 256 * 1024 * 1024;
 
 /// 画面送进编码器的格式：BGRA（编码器自己转），不行就自己转成 NV12
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +251,19 @@ struct Sink {
 }
 
 impl Sink {
+    /// 这条流在写入器里排着、还没处理的字节数。录制时关了限流（见 `try_open`），编码跟不上时
+    /// 写入器内部会一直攒，这里看一眼好决定丢帧。查不到返回 None（照常写）
+    fn queued_bytes(&self, stream: u32) -> Option<u32> {
+        let mut stats = MF_SINK_WRITER_STATISTICS {
+            cb: std::mem::size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
+            ..Default::default()
+        };
+        let w = self.writer.lock();
+        // SAFETY: 输出参数是本地变量，`cb` 已按结构体大小填好
+        unsafe { w.0.GetStatistics(stream, &mut stats) }.ok()?;
+        Some(stats.dwByteCountQueued)
+    }
+
     fn write(&self, stream: u32, sample: &IMFSample) -> windows::core::Result<()> {
         let w = self.writer.lock();
         // SAFETY: 锁里写
@@ -373,6 +389,8 @@ pub struct VideoWriter {
     tracks: Vec<Arc<Track>>,
     captures: Vec<Capture>,
     warnings: Vec<String>,
+    /// 积压太多丢掉的画面帧数（日志用）
+    dropped: u32,
 }
 
 impl VideoWriter {
@@ -444,6 +462,7 @@ impl VideoWriter {
             tracks,
             captures,
             warnings,
+            dropped: 0,
         })
     }
 
@@ -470,6 +489,21 @@ impl VideoWriter {
         }
         if self.origin.load(Ordering::Acquire) == i64::MAX {
             self.start(Instant::now() - Duration::from_millis(ms));
+        }
+        // 编码跟不上、写入器里积压太多：丢这一帧（手里压着的上一帧顺延到下一帧来），声音不丢
+        if self
+            .sink
+            .queued_bytes(self.video)
+            .is_some_and(|q| q > MAX_VIDEO_QUEUED)
+        {
+            self.dropped += 1;
+            if self.dropped.is_power_of_two() {
+                tracing::warn!(
+                    dropped = self.dropped,
+                    "视频编码跟不上，写入器积压太多，丢帧"
+                );
+            }
+            return Ok(());
         }
         let (w, h) = (self.width as usize, self.height as usize);
         let time = ms as i64 * 10_000;
@@ -727,7 +761,8 @@ impl OutTrack {
     }
 }
 
-/// 解码出来的一帧 NV12（可能带对齐用的空白行列）→ 紧凑的 w × h NV12
+/// 解码出来的一帧 NV12（可能带对齐用的空白行列）→ 紧凑的 w × h NV12。
+/// 缓冲区比按宽高、行宽算出来的小（解码器给的帧和报的尺寸对不上）就不读，`out` 留着上一帧的画面
 fn copy_nv12(
     sample: &IMFSample,
     w: u32,
@@ -737,26 +772,65 @@ fn copy_nv12(
     out: &mut [u8],
 ) -> windows::core::Result<()> {
     let (w, h) = (w as usize, h as usize);
-    // SAFETY: 锁住解码器的缓冲区读，读完解锁；行宽按缓冲区自己报的走
+    if out.len() < w * h + w * (h / 2) {
+        return Ok(());
+    }
+    // 从第 0 行开头起，读完亮度 h 行、色度 h/2 行一共要多少字节（行宽 `pitch`）
+    let need = |pitch: usize| {
+        let luma = pitch * h.saturating_sub(1) + w;
+        let chroma = pitch * (padded_h as usize + h / 2).saturating_sub(1) + w;
+        luma.max(chroma)
+    };
+    // SAFETY: 锁住解码器的缓冲区读，读完解锁；行宽按缓冲区自己报的走，读之前核对过缓冲区够长
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer()?;
-        let (base, pitch, locked2d) = if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
+        // (第 0 行, 行宽, 够不够长, 怎么解锁)
+        // 新接口（Win8 起）连缓冲区的起点和长度一起报；锁不上的退回老接口
+        let sized = buffer.cast::<IMF2DBuffer2>().ok().and_then(|b2| {
+            let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
+            let (mut start, mut len) = (std::ptr::null_mut(), 0u32);
+            b2.Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut p,
+                &mut pitch,
+                &mut start,
+                &mut len,
+            )
+            .ok()?;
+            Some((b2, p, pitch, start, len))
+        });
+        let (base, pitch, fits, locked2d) = if let Some((b2, p, pitch, start, len)) = sized {
+            let offset = (p as usize).wrapping_sub(start as usize);
+            let fits = pitch > 0
+                && (pitch as usize) >= w
+                && offset <= len as usize
+                && need(pitch as usize) <= len as usize - offset;
+            // IMF2DBuffer2 继承自 IMF2DBuffer，解锁用同一个对象
+            (p, pitch as isize, fits, Some((*b2).clone()))
+        } else if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
+            // 老接口报不了缓冲区多长，只能核对行宽
             let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
             b2.Lock2D(&mut p, &mut pitch)?;
-            (p, pitch as isize, Some(b2))
+            let fits = pitch > 0 && (pitch as usize) >= w;
+            (p, pitch as isize, fits, Some(b2))
         } else {
-            let mut p = std::ptr::null_mut();
-            buffer.Lock(&mut p, None, None)?;
-            (p, default_stride.max(w as u32) as isize, None)
+            let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+            buffer.Lock(&mut p, None, Some(&mut len))?;
+            let pitch = default_stride.max(w as u32) as usize;
+            (p, pitch as isize, need(pitch) <= len as usize, None)
         };
-        for y in 0..h {
-            let row = base.offset(y as isize * pitch);
-            std::ptr::copy_nonoverlapping(row, out.as_mut_ptr().add(y * w), w);
-        }
-        let uv = base.offset(pitch * padded_h as isize);
-        for y in 0..h / 2 {
-            let row = uv.offset(y as isize * pitch);
-            std::ptr::copy_nonoverlapping(row, out.as_mut_ptr().add(w * h + y * w), w);
+        if fits && !base.is_null() {
+            for y in 0..h {
+                let row = base.offset(y as isize * pitch);
+                std::ptr::copy_nonoverlapping(row, out.as_mut_ptr().add(y * w), w);
+            }
+            let uv = base.offset(pitch * padded_h as isize);
+            for y in 0..h / 2 {
+                let row = uv.offset(y as isize * pitch);
+                std::ptr::copy_nonoverlapping(row, out.as_mut_ptr().add(w * h + y * w), w);
+            }
+        } else {
+            tracing::warn!(w, h, padded_h, pitch, "解码出来的帧缓冲区不够长，丢这一帧");
         }
         match locked2d {
             Some(b2) => b2.Unlock2D()?,

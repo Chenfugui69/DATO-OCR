@@ -42,16 +42,37 @@ impl ImageStore {
     }
 }
 
-fn respond(status: StatusCode, mime: &str, body: Vec<u8>) -> Response<Vec<u8>> {
+/// 应用自己页面的来源：Windows（WebView2）是 `http://tauri.localhost`（开了 https 方案时是 https），
+/// macOS 是 `tauri://localhost`；调试版的页面来自开发服务器
+fn is_app_origin(origin: &str) -> bool {
+    matches!(
+        origin,
+        "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
+    ) || (cfg!(debug_assertions) && origin == "http://localhost:1420")
+}
+
+fn respond(
+    status: StatusCode,
+    mime: &str,
+    body: Vec<u8>,
+    origin: Option<&str>,
+) -> Response<Vec<u8>> {
     let mut response = Response::new(body);
     *response.status_mut() = status;
     let headers = response.headers_mut();
     if let Ok(v) = mime.parse() {
         headers.insert(header::CONTENT_TYPE, v);
     }
-    // 自定义协议对 WebView 而言是跨源的，没有这个头 fetch 会被静默拒绝
-    if let Ok(v) = "*".parse() {
-        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    // 自定义协议对 WebView 而言是跨源的，没有这个头 fetch 会被静默拒绝。
+    // 只回给应用自己的页面（不用 `*`）：图库里是冻结的屏幕画面，别的来源的页面不该读得到。
+    // `<img>` 不带 crossorigin 时不看这个头，照样显示
+    if let Some(origin) = origin.filter(|o| is_app_origin(o)) {
+        if let Ok(v) = origin.parse() {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+        }
+        if let Ok(v) = "Origin".parse() {
+            headers.insert(header::VARY, v);
+        }
     }
     if let Ok(v) = "no-store".parse() {
         headers.insert(header::CACHE_CONTROL, v);
@@ -66,19 +87,30 @@ pub fn handle<R: Runtime>(
 ) {
     let app = ctx.app_handle().clone();
     let id = request.uri().path().trim_matches('/').to_string();
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     // 编码放到工作线程，别占着 WebView 的协议回调线程
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
         let response = match state.images.get(&id) {
             Some(img) => match imaging::encode_for_webview(&img) {
-                Ok((bytes, mime)) => respond(StatusCode::OK, mime, bytes),
+                Ok((bytes, mime)) => respond(StatusCode::OK, mime, bytes, origin.as_deref()),
                 Err(err) => respond(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "text/plain",
                     err.to_string().into_bytes(),
+                    origin.as_deref(),
                 ),
             },
-            None => respond(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec()),
+            None => respond(
+                StatusCode::NOT_FOUND,
+                "text/plain",
+                b"not found".to_vec(),
+                origin.as_deref(),
+            ),
         };
         responder.respond(response);
     });

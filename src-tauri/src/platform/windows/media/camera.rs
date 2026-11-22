@@ -89,7 +89,11 @@ impl Camera {
                 thread: Some(thread),
             }),
             Ok(Err(e)) => Err(AppError::Msg(e)),
-            Err(_) => Err(AppError::msg("摄像头用不了")),
+            Err(_) => {
+                // 摄像头迟迟没响应：先让线程知道不用了，它哪天打开了也马上关掉（灯灭），不在后台一直读
+                stop.store(true, Ordering::Release);
+                Err(AppError::msg("摄像头用不了"))
+            }
         }
     }
 
@@ -204,31 +208,66 @@ fn square_frame(sample: &IMFSample, w: u32, h: u32, size: u32) -> Option<RgbaIma
     }
     let (x0, y0) = ((w - side) / 2, (h - side) / 2);
     let mut square = RgbaImage::new(side, side);
-    // SAFETY: 锁住缓冲区读，行宽按它自己报的（负的是从下往上存）
+    // 要读的字节相对第 0 行开头的范围（行宽 `pitch` 可能是负的）：第 y0 ～ y0+side-1 行，每行 x0 ～ x0+side 列
+    let span = |pitch: isize| {
+        let (a, b) = (y0 as isize * pitch, (y0 + side - 1) as isize * pitch);
+        (
+            a.min(b) + x0 as isize * 4,
+            a.max(b) + (x0 + side) as isize * 4,
+        )
+    };
+    // SAFETY: 锁住缓冲区读，行宽按它自己报的（负的是从下往上存）；读之前核对过要读的都在缓冲区里
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer().ok()?;
-        let (base, pitch, b2) = match buffer.cast::<IMF2DBuffer>() {
-            Ok(b2) => {
-                let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
-                b2.Lock2D(&mut p, &mut pitch).ok()?;
-                (p, pitch as isize, Some(b2))
-            }
-            Err(_) => {
-                let mut p = std::ptr::null_mut();
-                buffer.Lock(&mut p, None, None).ok()?;
-                (p, (w * 4) as isize, None)
-            }
+        // (第 0 行, 行宽, 够不够长, 怎么解锁)
+        // 新接口（Win8 起）连缓冲区的起点和长度一起报；锁不上的退回老接口
+        let sized = buffer.cast::<IMF2DBuffer2>().ok().and_then(|b2| {
+            let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
+            let (mut start, mut len) = (std::ptr::null_mut(), 0u32);
+            b2.Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut p,
+                &mut pitch,
+                &mut start,
+                &mut len,
+            )
+            .ok()?;
+            Some((b2, p, pitch, start, len))
+        });
+        let (base, pitch, fits, b2) = if let Some((b2, p, pitch, start, len)) = sized {
+            let pitch = pitch as isize;
+            let offset = (p as usize).wrapping_sub(start as usize) as isize;
+            let (lo, hi) = span(pitch);
+            let fits = pitch.unsigned_abs() >= w as usize * 4
+                && offset + lo >= 0
+                && offset + hi <= len as isize;
+            // IMF2DBuffer2 继承自 IMF2DBuffer，解锁用同一个对象
+            (p, pitch, fits, Some((*b2).clone()))
+        } else if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
+            // 老接口报不了缓冲区多长，只能核对行宽
+            let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
+            b2.Lock2D(&mut p, &mut pitch).ok()?;
+            let pitch = pitch as isize;
+            (p, pitch, pitch.unsigned_abs() >= w as usize * 4, Some(b2))
+        } else {
+            let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+            buffer.Lock(&mut p, None, Some(&mut len)).ok()?;
+            let pitch = (w * 4) as isize;
+            let (lo, hi) = span(pitch);
+            (p, pitch, lo >= 0 && hi <= len as isize, None)
         };
-        for y in 0..side {
-            let row = base.offset((y + y0) as isize * pitch).add(x0 as usize * 4);
-            for x in 0..side {
-                let p = row.add(x as usize * 4);
-                // 镜像：右边的像素放到左边
-                square.put_pixel(
-                    side - 1 - x,
-                    y,
-                    image::Rgba([*p.add(2), *p.add(1), *p, 255]),
-                );
+        if fits && !base.is_null() {
+            for y in 0..side {
+                let row = base.offset((y + y0) as isize * pitch).add(x0 as usize * 4);
+                for x in 0..side {
+                    let p = row.add(x as usize * 4);
+                    // 镜像：右边的像素放到左边
+                    square.put_pixel(
+                        side - 1 - x,
+                        y,
+                        image::Rgba([*p.add(2), *p.add(1), *p, 255]),
+                    );
+                }
             }
         }
         match b2 {
@@ -238,6 +277,10 @@ fn square_frame(sample: &IMFSample, w: u32, h: u32, size: u32) -> Option<RgbaIma
             None => {
                 let _ = buffer.Unlock();
             }
+        }
+        if !fits || base.is_null() {
+            // 缓冲区和报的尺寸对不上：丢这一帧，手里还是上一帧
+            return None;
         }
     }
     Some(if side == size {

@@ -154,9 +154,12 @@ fn candidates(app: &AppHandle) -> AppResult<Vec<ClipItem>> {
             .map(String::from)
             .to_vec(),
         limit: CANDIDATES,
+        // 隐藏内容（密码）不当候选：AI 细化时候选的摘要会发给 AI 服务商。查询默认就不带，这里再明确写一遍
+        include_concealed: false,
         ..Default::default()
     };
-    Ok(state(app).db.with(|c| repo::query(c, &q))?.items)
+    let items = state(app).db.with(|c| repo::query(c, &q))?.items;
+    Ok(items.into_iter().filter(|i| !i.concealed).collect())
 }
 
 /// 读好的"你在做什么"：什么时候读的、是哪个窗口、内容。打开面板时后台读一份，点 ✨ 和接着的 AI 细化都用它
@@ -319,7 +322,12 @@ they are doing right now. Reply with JSON only, no prose: {{\"ids\": [up to {PIC
     let end = reply
         .rfind('}')
         .ok_or_else(|| AppError::msg("模型没有回 JSON"))?;
-    let v: serde_json::Value = serde_json::from_str(&reply[start..=end])?;
+    // 回复里 '}' 在 '{' 前面（比如 "} ... {"）时切片会越界 panic，release 下就是整个程序退出
+    let json = reply
+        .get(start..=end)
+        .filter(|_| end > start)
+        .ok_or_else(|| AppError::msg("模型没有回 JSON"))?;
+    let v: serde_json::Value = serde_json::from_str(json)?;
     let ids = v["ids"]
         .as_array()
         .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
@@ -457,6 +465,9 @@ mod tests {
             last_used_at: 0,
             origin_text: None,
             device_kind: None,
+            concealed: false,
+            snippet: false,
+            snippet_title: None,
         }
     }
 

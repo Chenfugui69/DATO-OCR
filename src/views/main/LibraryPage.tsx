@@ -1,11 +1,11 @@
 // 截图库：每次截图都会存一份，按日期分组浏览；双击用编辑器打开。
 
-import { Copy, Download, FolderOpen, Images, PenLine, Pin, ScanText, Star, Trash2 } from 'lucide-react';
+import { CloudUpload, Copy, Download, FolderOpen, Images, PenLine, Pin, ScanText, Star, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { dayGroup, formatBytes, formatDateTime } from '@/lib/format';
-import { editor, library } from '@/lib/ipc';
+import { editor, library, upload } from '@/lib/ipc';
 import { assetUrl, modKey } from '@/lib/platform';
 import { useShots } from '@/lib/queries';
 import type { Shot } from '@/lib/types';
@@ -101,6 +101,15 @@ export function LibraryPage() {
     { label: t('library.ocr'), icon: ScanText, onSelect: () => run(library.ocr(s.id)) },
     { separator: true },
     ...(s.kind === 'gif' ? [] : [{ label: t('library.saveAs'), icon: Download, onSelect: () => run(library.saveAs(s.id)) }]),
+    // 只在点了才传（设置 → 截图 → 上传 里配的图床），成功后链接在剪贴板里
+    {
+      label: t('upload.copyLink'),
+      icon: CloudUpload,
+      onSelect: () => {
+        notify.info(t('upload.uploading'));
+        run(upload.shot(s.id));
+      },
+    },
     { label: t('library.reveal'), icon: FolderOpen, onSelect: () => run(library.reveal(s.id)) },
     { label: s.favorite ? t('library.unfavorite') : t('library.favorite'), icon: Star, onSelect: () => run(library.setFavorite(s.id, !s.favorite)) },
     { separator: true },

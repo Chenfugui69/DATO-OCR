@@ -1,6 +1,8 @@
 //! 局域网主机：本机开一个 HTTP 服务，其他设备用设备码申请加入，本机点"同意"后发给它凭据。
 //!
-//! - 电脑（跑着 DATO OCR 的）：配对时双方交换一次性 X25519 公钥，两边屏幕显示同一个 4 位核对数字；
+//! - 电脑（跑着 DATO OCR 的）：配对时双方交换一次性 X25519 公钥，两边屏幕显示同一个 6 位核对数字。
+//!   加入方先在 `/api/pair/request` 里只交公钥的承诺（哈希），拿到主机公钥后再在 `/api/pair/reveal`
+//!   交公钥本体，主机核对承诺后才算核对数字、弹给用户（旧版加入方直接交公钥、4 位数字，仍然认）；
 //!   同意后主机给它一把专属密钥（用配对会话密钥加密传过去）。之后每条记录都用这把密钥加密，
 //!   主机通过 SSE 长连接推给它，它用 POST 推上来。
 //! - 手机浏览器 / 快捷指令：同意后发一个令牌（浏览器存在 Cookie 里，快捷指令放在请求头里）。
@@ -15,7 +17,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -42,6 +44,8 @@ const WEB_PAGE: &str = include_str!("../../../assets/sync-web.html");
 const AUTH_SKEW_MS: i64 = 5 * 60 * 1000;
 const PAIR_TTL: Duration = Duration::from_secs(180);
 const MAX_PENDING: usize = 8;
+/// 配对申请的请求体（设备码、名字、公钥）只有几百字节，不用等全局那个按图片大小定的上限
+const PAIR_BODY_MAX: usize = 4 * 1024;
 const COOKIE: &str = "dato_token";
 
 pub const AAD_RECORD: &[u8] = b"dato-cor/record";
@@ -85,8 +89,8 @@ pub enum Content {
 /// 主机需要应用提供的东西。
 pub trait Backend: Send + Sync + 'static {
     fn info(&self) -> HostInfo;
-    /// 有新的加入申请（界面上弹出来让用户同意）
-    fn pair_requested(&self);
+    /// 有新的加入申请（界面上弹出来让用户同意）。`from` 是申请方的地址，用来限频
+    fn pair_requested(&self, from: IpAddr);
     /// 同意后保存设备。电脑带着密钥原文（由应用加密保存），网页的 `peer.secret` 已经是令牌哈希
     fn save_member(&self, peer: Peer, key: Option<SecretKey>) -> AppResult<()>;
     fn member_key(&self, device_id: &str) -> Option<SecretKey>;
@@ -121,6 +125,8 @@ struct Pending {
     view: PairRequestView,
     device_id: String,
     session_key: Option<SecretKey>,
+    /// v2 电脑配对：主机这边的一次性密钥和加入方交来的承诺，等它揭示公钥后才用掉
+    reveal: Option<(Handshake, [u8; 32])>,
     state: PendState,
     notify: Arc<Notify>,
     created: Instant,
@@ -152,7 +158,8 @@ impl Host {
         map.retain(|_, p| p.created.elapsed() < PAIR_TTL);
         let mut list: Vec<_> = map
             .values()
-            .filter(|p| matches!(p.state, PendState::Waiting))
+            // 电脑还没揭示公钥的不显示：核对数字还没算出来，用户没法比对
+            .filter(|p| matches!(p.state, PendState::Waiting) && p.reveal.is_none())
             .map(|p| (p.created, p.view.clone()))
             .collect();
         list.sort_by_key(|(at, _)| *at);
@@ -164,7 +171,7 @@ impl Host {
         let mut map = self.pending.lock();
         let p = map
             .get_mut(id)
-            .filter(|p| matches!(p.state, PendState::Waiting))
+            .filter(|p| matches!(p.state, PendState::Waiting) && p.reveal.is_none())
             .ok_or_else(|| AppError::msg("这个申请已经过期了"))?;
         if !approve {
             p.state = PendState::Denied;
@@ -359,11 +366,18 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 type Shared = Arc<Host>;
 
 pub fn router(host: Shared) -> Router {
-    let max_upload = host.backend.info().max_upload.max(1024 * 1024) + 64 * 1024;
+    let max_upload = body_limit(&host);
     Router::new()
         .route("/", get(page))
         .route("/api/info", get(info))
-        .route("/api/pair/request", post(pair_request))
+        .route(
+            "/api/pair/request",
+            post(pair_request).layer(DefaultBodyLimit::max(PAIR_BODY_MAX)),
+        )
+        .route(
+            "/api/pair/reveal",
+            post(pair_reveal).layer(DefaultBodyLimit::max(PAIR_BODY_MAX)),
+        )
         .route("/api/pair/wait", get(pair_wait))
         .route("/api/me", get(me))
         .route("/api/items", get(items))
@@ -426,9 +440,12 @@ struct PairRequest {
     kind: String,
     #[serde(default)]
     device_id: Option<String>,
-    /// 电脑：一次性 X25519 公钥（base64）
+    /// 旧版电脑：一次性 X25519 公钥（base64），直接交
     #[serde(default)]
     public_key: Option<String>,
+    /// 新版电脑：公钥的承诺（`crypto::pair_commitment`，base64），公钥本体之后在 `/api/pair/reveal` 交
+    #[serde(default)]
+    commitment: Option<String>,
 }
 
 pub fn normalize_code(code: &str) -> String {
@@ -467,20 +484,36 @@ async fn pair_request(
         .filter(|id| kind == "desktop" && (8..=64).contains(&id.len()) && id != &info.device_id)
         .unwrap_or_else(|| format!("web-{}", uuid::Uuid::new_v4().simple()));
 
+    // 电脑配对：新版先交承诺，主机这时候只回自己的公钥，核对数字等揭示之后再算；
+    // 旧版直接交公钥，当场算出 4 位核对数字
+    let mut reveal = None;
     let (session_key, sas, host_pub) = if kind == "desktop" {
-        let Some(member_pub) = req.public_key.and_then(|k| B64.decode(k).ok()) else {
-            return (StatusCode::BAD_REQUEST, "缺少公钥").into_response();
-        };
         let hs = Handshake::new();
         let host_pub = hs.public();
-        let transcript = crypto::pair_transcript(&member_pub, &host_pub, &info.code);
-        match hs.finish(&member_pub, &transcript) {
-            Ok(s) => (Some(s.key), Some(s.sas), Some(B64.encode(host_pub))),
-            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        if let Some(commitment) = req.commitment {
+            let Some(commitment) = B64
+                .decode(commitment)
+                .ok()
+                .and_then(|c| <[u8; 32]>::try_from(c).ok())
+            else {
+                return (StatusCode::BAD_REQUEST, "承诺格式不对").into_response();
+            };
+            reveal = Some((hs, commitment));
+            (None, None, Some(B64.encode(host_pub)))
+        } else {
+            let Some(member_pub) = req.public_key.and_then(|k| B64.decode(k).ok()) else {
+                return (StatusCode::BAD_REQUEST, "缺少公钥").into_response();
+            };
+            let transcript = crypto::pair_transcript_v1(&member_pub, &host_pub, &info.code);
+            match hs.finish(&member_pub, &transcript, crypto::SAS_DIGITS_V1) {
+                Ok(s) => (Some(s.key), Some(s.sas), Some(B64.encode(host_pub))),
+                Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            }
         }
     } else {
         (None, None, None)
     };
+    let ready = reveal.is_none();
 
     let id = uuid::Uuid::new_v4().simple().to_string();
     {
@@ -502,13 +535,17 @@ async fn pair_request(
                 },
                 device_id,
                 session_key,
+                reveal,
                 state: PendState::Waiting,
                 notify: Arc::new(Notify::new()),
                 created: Instant::now(),
             },
         );
     }
-    host.backend.pair_requested();
+    // 新版电脑的申请要等揭示公钥、核对数字算出来才拿给用户看
+    if ready {
+        host.backend.pair_requested(addr.ip());
+    }
     Json(serde_json::json!({
         "id": id,
         "hostId": info.device_id,
@@ -517,6 +554,64 @@ async fn pair_request(
         "sas": sas,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevealRequest {
+    id: String,
+    public_key: String,
+}
+
+/// 新版电脑配对的第二步：加入方拿到主机公钥之后交出自己的公钥。和之前交的承诺对得上，才算出核对数字、
+/// 把申请拿给用户看。对不上（中间有人换了公钥）这个申请直接作废，一个申请只能揭示一次
+async fn pair_reveal(
+    State(host): State<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<RevealRequest>,
+) -> Response {
+    if host.blocked(addr.ip()) {
+        return (StatusCode::TOO_MANY_REQUESTS, "尝试次数太多，稍后再试").into_response();
+    }
+    let code = host.backend.info().code;
+    let sas = {
+        let mut map = host.pending.lock();
+        let Some(p) = map
+            .get_mut(&req.id)
+            .filter(|p| matches!(p.state, PendState::Waiting) && p.created.elapsed() < PAIR_TTL)
+        else {
+            return (StatusCode::NOT_FOUND, "这个申请已经过期了").into_response();
+        };
+        // 申请从哪来的就得从哪揭示
+        if p.view.address != addr.ip().to_string() {
+            return (StatusCode::FORBIDDEN, "申请来源不对").into_response();
+        }
+        let Some((hs, commitment)) = p.reveal.take() else {
+            return (StatusCode::CONFLICT, "这个申请已经交过公钥了").into_response();
+        };
+        let member_pub = B64.decode(req.public_key.trim()).unwrap_or_default();
+        if crypto::pair_commitment(&member_pub) != commitment {
+            map.remove(&req.id);
+            drop(map);
+            host.strike(addr.ip());
+            return (StatusCode::FORBIDDEN, "公钥和之前的承诺对不上，已停止").into_response();
+        }
+        let host_pub = hs.public();
+        let transcript = crypto::pair_transcript(&member_pub, &host_pub, &code);
+        match hs.finish(&member_pub, &transcript, crypto::SAS_DIGITS) {
+            Ok(s) => {
+                p.session_key = Some(s.key);
+                p.view.sas = Some(s.sas.clone());
+                s.sas
+            }
+            Err(e) => {
+                map.remove(&req.id);
+                return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+            }
+        }
+    };
+    host.backend.pair_requested(addr.ip());
+    Json(serde_json::json!({ "sas": sas })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -682,11 +777,16 @@ async fn web_push(
     State(host): State<Shared>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    // 先认人再收请求体：没登记过的设备不能让主机先收下几十 MB 再拒绝
     let peer = match host.web_auth(&headers) {
         Ok(p) => p,
         Err(code) => return code.into_response(),
+    };
+    let body = match read_body(&host, body).await {
+        Ok(b) => b,
+        Err(res) => return res,
     };
     host.backend.seen(&peer.device_id, addr);
     if body.is_empty() {
@@ -724,6 +824,20 @@ async fn web_push(
     // 入库、解码图片、写剪贴板都是同步的慢活，别占着网络线程
     let _ = tokio::task::spawn_blocking(move || backend.received(record, &from)).await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// 请求体的上限：和全局的 `DefaultBodyLimit` 一样（按图片上限定）。直接拿 `Body` 时那一层管不到，自己限
+fn body_limit(host: &Host) -> usize {
+    host.backend.info().max_upload.max(1024 * 1024) + 64 * 1024
+}
+
+/// 认证过了再把请求体收下来，超过上限回 413
+// 出错时直接把要回的响应带出去（axum 的惯用写法），响应本身就这么大
+#[allow(clippy::result_large_err)]
+async fn read_body(host: &Host, body: Body) -> Result<Bytes, Response> {
+    axum::body::to_bytes(body, body_limit(host))
+        .await
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "内容太大").into_response())
 }
 
 fn sse_stream(
@@ -770,11 +884,16 @@ async fn member_push(
     State(host): State<Shared>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    // 同 `web_push`：认证只看请求头，过了才读请求体
     let (device, key) = match host.desktop_auth(&headers) {
         Ok(v) => v,
         Err(code) => return code.into_response(),
+    };
+    let body = match read_body(&host, body).await {
+        Ok(b) => b,
+        Err(res) => return res,
     };
     host.backend.seen(&device, addr);
     let record = match crypto::open(&key, &body, AAD_RECORD).and_then(|b| SyncRecord::decode(&b)) {

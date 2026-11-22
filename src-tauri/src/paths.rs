@@ -126,41 +126,70 @@ fn remove_old(from: &Path, default_root: &Path) {
     }
 }
 
+/// 搬数据时先在目标里放这个标记，复制完才删。下次启动看到它 = 上次复制到一半被打断，
+/// 目标里的东西是我们自己复制的半截，可以清掉重来；没有它的"目标里已有东西"不能碰
+const MOVING_MARKER: &str = ".dato-moving";
+
 /// 数据实际在哪：按位置文件来；有没搬完的就先搬（在打开数据库、写日志之前）
 fn located_root(default_root: &Path) -> (PathBuf, Option<Result<PathBuf, String>>) {
     let mut loc = read_location(default_root);
     let target = loc.root.clone().unwrap_or_else(|| default_root.to_path_buf());
     let mut relocated = None;
     if let Some(from) = loc.move_from.take() {
+        let marker = target.join(MOVING_MARKER);
+        // 上次复制到一半被打断留下的半截：清掉重来（默认目录只清空、留着位置文件）
+        if from != target && marker.exists() {
+            remove_old(&target, default_root);
+        }
+        // 目标里已经有别人的东西：不搬，也绝不能删它
+        let occupied = from != target && has_data(&target);
         let result = if from == target {
             Ok(())
-        } else if has_data(&target) {
+        } else if occupied {
             Err(format!("{} 里已经有东西了", target.display()))
         } else {
-            copy_tree(&from, &target).map_err(|e| e.to_string())
+            std::fs::create_dir_all(&target)
+                .and_then(|()| std::fs::write(&marker, b"moving"))
+                .and_then(|()| copy_tree(&from, &target))
+                .and_then(|()| std::fs::remove_file(&marker))
+                .map_err(|e| e.to_string())
         };
         match result {
             Ok(()) => {
-                if from != target {
-                    remove_old(&from, default_root);
-                }
                 // 搬回默认位置：位置文件也不要了
                 if target == default_root {
                     loc.root = None;
                 }
-                relocated = Some(Ok(from));
+                // 先把位置文件改成"数据在新位置、没有要搬的"，再删旧目录：删到一半被杀的话，
+                // 下次启动直接用已经完整的新目录，不会再去搬、更不会把新目录当失败品删掉
+                match write_location(default_root, &loc) {
+                    Ok(()) => {
+                        if from != target {
+                            remove_old(&from, default_root);
+                        }
+                        relocated = Some(Ok(from));
+                    }
+                    // 位置文件写不进去：这次和以后都继续用旧目录（旧目录不删）。下次启动还会再试着搬，
+                    // 目标里的副本没有标记，按"已有东西"拒绝，仍用旧目录——数据始终只在一处改，不会丢
+                    Err(err) => {
+                        eprintln!("写数据位置文件失败，继续用原来的数据目录：{err}");
+                        loc.root = (from != default_root).then(|| from.clone());
+                        relocated = Some(Err(format!("写数据位置文件失败：{err}")));
+                    }
+                }
             }
             Err(err) => {
-                // 搬失败：复制了一半的新目录不要了，继续用原来的
-                if from != target && target != default_root {
-                    let _ = std::fs::remove_dir_all(&target);
+                // 复制失败：复制了一半的新目录不要了（默认目录只清空、留着位置文件），继续用原来的。
+                // 目标里本来就有东西的不删
+                if !occupied && from != target {
+                    remove_old(&target, default_root);
                 }
                 loc.root = (from != default_root).then(|| from.clone());
                 relocated = Some(Err(err));
+                if let Err(err) = write_location(default_root, &loc) {
+                    eprintln!("写数据位置文件失败：{err}");
+                }
             }
-        }
-        if let Err(err) = write_location(default_root, &loc) {
-            eprintln!("写数据位置文件失败：{err}");
         }
     }
     let root = loc.root.unwrap_or_else(|| default_root.to_path_buf());

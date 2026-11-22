@@ -11,6 +11,8 @@ pub const CAPTURE_HOTKEY: &str = "capture-hotkey";
 pub const LONGSHOT_PROGRESS: &str = "longshot-progress";
 pub const LONGSHOT_LIVE: &str = "longshot-live";
 pub const LONGSHOT_STATE: &str = "longshot-state";
+/// 长截图自动滚动开了 / 停了（停的原因）
+pub const LONGSHOT_AUTO: &str = "longshot-auto";
 pub const GIF_STATE: &str = "gif-state";
 pub const GIF_PROGRESS: &str = "gif-progress";
 /// 录制时按下了一个键（按键显示用），带显示的写法：⌘C、⏎……
@@ -24,6 +26,8 @@ pub const RECORD_EDIT: &str = "record-edit";
 
 pub const CLIPBOARD_CHANGED: &str = "clipboard-changed";
 pub const CLIPBOARD_PANEL_SHOW: &str = "clipboard-panel-show";
+/// 剪贴板记录暂停 / 恢复了、顺序粘贴的队列变了（`clipboard::status::Status`）
+pub const CLIPBOARD_STATUS: &str = "clipboard-status";
 /// 大预览窗口要显示哪一条（剪贴板记录 ID）
 pub const CLIP_PREVIEW: &str = "clip-preview";
 /// 按住 Shift 的悬浮预览：看哪一条（null = 收起）
@@ -55,6 +59,10 @@ pub const OCR_HISTORY_CHANGED: &str = "ocr-history-changed";
 pub const OCR_ENGINE_DOWNLOAD: &str = "ocr-engine-download";
 /// 本地公式识别模型的下载进度（`ocr::latex::DownloadStatus`）
 pub const OCR_LATEX_DOWNLOAD: &str = "ocr-latex-download";
+/// 批量识字的进度（`ocr::batch::BatchProgress`）
+pub const OCR_BATCH: &str = "ocr-batch";
+/// 往主窗口拖文件：进来 / 离开 / 松手（`ocr::batch::DragState`），识字记录页拿来接批量识字
+pub const OCR_BATCH_DRAG: &str = "ocr-batch-drag";
 
 pub const TOAST: &str = "toast";
 /// 本程序要截图了：开着毛玻璃的面板换成实心底（true）/ 换回来（false），见 `wm::GlassSnapshot`
@@ -65,8 +73,14 @@ pub const TRANSLATE_REQUEST: &str = "translate-request";
 pub const TRANSLATE_OUTSIDE: &str = "translate-outside";
 /// 设置页的面板预览被收起了（面板上点了关闭）：设置页把"预览"开关拨回去
 pub const TRANSLATE_PREVIEW_CLOSED: &str = "translate-preview-closed";
+/// 翻译记录变了（划词 / 输入翻译存了一条、删了、清了）：主窗口的翻译记录页重拉
+pub const TRANSLATE_HISTORY_CHANGED: &str = "translate-history-changed";
+/// 术语表变了：设置页重拉
+pub const GLOSSARY_CHANGED: &str = "glossary-changed";
 /// 划词悬浮按钮要显示了（payload：第几次显示，前端用来重放出场动画）
 pub const SELECTION_BUTTON_SHOW: &str = "selection-button-show";
 /// AI 窗口换上新的上下文（payload：AiContext）
 pub const AI_CONTEXT: &str = "ai-context";
+/// AI 对话历史变了（存了一轮、改名、删除、清理）：独立 AI 窗口的历史列表据此刷新
+pub const AI_HISTORY_CHANGED: &str = "ai-history-changed";
 pub const EDITOR_OPEN: &str = "editor-open";

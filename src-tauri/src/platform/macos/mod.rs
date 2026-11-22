@@ -15,6 +15,7 @@ pub mod hook;
 pub mod input;
 pub mod messages;
 pub mod ocr;
+pub mod pdf;
 pub mod permissions;
 pub mod process;
 pub mod record_input;

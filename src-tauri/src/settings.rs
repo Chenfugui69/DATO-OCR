@@ -31,6 +31,8 @@ pub struct Settings {
     pub ai: AiSettings,
     pub mcp: McpSettings,
     pub record: RecordSettings,
+    /// 老设置文件里没有这一节时不用 `Default`（那是给全新安装的，带存储上限），见 `StorageSettings::upgraded`
+    #[serde(default = "StorageSettings::upgraded")]
     pub storage: StorageSettings,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -44,6 +46,12 @@ pub struct StorageSettings {
     pub auto_clean_days: u32,
     /// 自动清理哪几类：clipboard | screenshots | ocr | logs
     pub auto_clean_targets: Vec<String>,
+    /// 存储总量上限（GB）：0 = 不限。超过时定时清理从最旧的删起，删到上限的九成以下（见 `cleanup`）。
+    /// 全新安装默认 10；已有的设置文件里没有这个字段（老版本升级上来）按 0：
+    /// 不能一升级就替用户把攒了很久的截图、剪贴板删掉。所以字段级 default 是 0（u32 的默认），
+    /// 和 `StorageSettings::default()` 里的 10 故意不一样
+    #[serde(default)]
+    pub max_total_gb: u32,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -53,7 +61,18 @@ impl Default for StorageSettings {
         Self {
             auto_clean_days: 0,
             auto_clean_targets: vec!["clipboard".into(), "ocr".into(), "logs".into()],
+            max_total_gb: 10,
             extra: Map::new(),
+        }
+    }
+}
+
+impl StorageSettings {
+    /// 已有设置文件、但里面整个没有 `storage` 这一节（更老的版本）：同样不限总量
+    pub fn upgraded() -> Self {
+        Self {
+            max_total_gb: 0,
+            ..Self::default()
         }
     }
 }
@@ -335,6 +354,8 @@ pub struct GeneralSettings {
     pub close_to_tray: bool,
     /// 完全离线：禁用翻译等所有联网功能
     pub offline_mode: bool,
+    /// 看过（或跳过了）首次启动引导。全新安装是 false；升级上来的老用户在 `Settings::load` 里直接置 true
+    pub onboarded: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -346,6 +367,7 @@ impl Default for GeneralSettings {
             auto_start: false,
             close_to_tray: true,
             offline_mode: false,
+            onboarded: false,
             extra: Map::new(),
         }
     }
@@ -388,6 +410,8 @@ pub struct HotkeySettings {
     pub pin_clipboard: String,
     /// 输入翻译：弹出翻译面板，自己打字翻（默认不设）
     pub input_translate: String,
+    /// 顺序粘贴：粘贴队列里的下一条（面板里多选后点"顺序粘贴"排的队，默认不设）
+    pub paste_next: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -406,6 +430,7 @@ impl Default for HotkeySettings {
             ai: String::new(),
             pin_clipboard: String::new(),
             input_translate: keys.input_translate.into(),
+            paste_next: String::new(),
             extra: Map::new(),
         }
     }
@@ -473,9 +498,16 @@ pub struct CaptureSettings {
     /// png | jpg
     pub image_format: String,
     pub jpg_quality: u8,
+    /// 自动打码识别哪几类：phone | email | idCard | bankCard | ipv4 | secret（默认全开）
+    pub redact_kinds: Vec<String>,
+    /// 截图上传（自定义 HTTP 图床）；令牌不在这里，在密钥表里（见 upload.rs）
+    pub upload: crate::upload::UploadSettings,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+
+/// 自动打码认识的几类敏感内容（和前端 redact.ts 的 REDACT_KINDS 一致）
+pub const REDACT_KINDS: [&str; 6] = ["phone", "email", "idCard", "bankCard", "ipv4", "secret"];
 
 impl Default for CaptureSettings {
     fn default() -> Self {
@@ -517,6 +549,8 @@ impl Default for CaptureSettings {
             file_name_template: DEFAULT_FILE_NAME.into(),
             image_format: "png".into(),
             jpg_quality: 92,
+            redact_kinds: owned(&REDACT_KINDS),
+            upload: crate::upload::UploadSettings::default(),
             extra: Map::new(),
         }
     }
@@ -537,22 +571,26 @@ pub const TOOLBAR_TOOLS: [&str; 12] = [
     "template",
     "eraser",
 ];
-pub const TOOLBAR_ACTIONS: [&str; 8] = [
+pub const TOOLBAR_ACTIONS: [&str; 9] = [
     "ocr",
     "translate",
     "qr",
     "table",
     "formula",
+    // 自动打码：识字找出手机号、邮箱这些，原地盖上马赛克
+    "redact",
     "ai",
     "longshot",
     "record",
 ];
-pub const TOOLBAR_ORDER: [&str; 5] = ["undo", "save", "pin", "cancel", "done"];
+/// upload：上传到图床并复制链接（没设置上传接口时工具条上不显示）
+pub const TOOLBAR_ORDER: [&str; 6] = ["undo", "save", "upload", "pin", "cancel", "done"];
 /// 新装时中间那一组的顺序（二维码、表格、公式在「识别」组里）
-const DEFAULT_ACTIONS: [&str; 6] = [
+const DEFAULT_ACTIONS: [&str; 7] = [
     "ocr",
     "translate",
     "group:recognize",
+    "redact",
     "ai",
     "longshot",
     "record",
@@ -783,6 +821,11 @@ pub struct LongshotSettings {
     pub scroll_debounce_ms: u64,
     pub max_height: u32,
     pub detect_fixed_header: bool,
+    /// 进入长截图后自动往下滚（默认关：有的页面不接受模拟滚轮，手动滚最稳）。
+    /// 关着时提示条上的按钮仍可临时开一次
+    pub auto_scroll: bool,
+    /// 自动滚动的速度：slow | medium | fast
+    pub auto_scroll_speed: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -793,6 +836,8 @@ impl Default for LongshotSettings {
             scroll_debounce_ms: 160,
             max_height: 32_000,
             detect_fixed_header: true,
+            auto_scroll: false,
+            auto_scroll_speed: "medium".into(),
             extra: Map::new(),
         }
     }
@@ -843,6 +888,10 @@ pub struct AiSettings {
     /// 快捷提问。`{text}` 换成上下文文字（选中的字 / 识字结果）
     pub quick_prompts: Vec<QuickPrompt>,
     pub panel: AiPanelStyle,
+    /// 对话自动存进历史（独立窗口里能翻、能接着聊）。关掉只是不再存，已经存的不删
+    pub save_history: bool,
+    /// 历史对话留多少天（按最后聊的时间算），0 = 一直留着。定时清理里按它删
+    pub history_days: u32,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -962,6 +1011,8 @@ impl Default for AiSettings {
             thinking: "auto".into(),
             quick_prompts,
             panel: Default::default(),
+            save_history: true,
+            history_days: 90,
             extra: Map::new(),
         }
     }
@@ -1065,6 +1116,12 @@ pub struct TranslateSettings {
     pub popup: PopupStyle,
     /// 朗读（翻译面板上的小喇叭）
     pub speech: SpeechSettings,
+    /// 保存翻译记录（划词翻译、输入翻译看到的结果；截图原位翻译不存）
+    pub save_history: bool,
+    /// 翻译记录保留多少天，0 = 永久；收藏的不清
+    pub history_days: u32,
+    /// 翻译时套用术语表（术语本身存在数据库里，不在设置文件）
+    pub glossary_enabled: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -1155,6 +1212,9 @@ impl Default for TranslateSettings {
             selection: Default::default(),
             popup: Default::default(),
             speech: Default::default(),
+            save_history: true,
+            history_days: 90,
+            glossary_enabled: true,
             extra: Map::new(),
         }
     }
@@ -1381,8 +1441,12 @@ pub struct ClipboardSettings {
     pub single_click_paste: bool,
     pub max_text_mb: u32,
     pub max_image_mb: u32,
-    /// 尊重应用的"不要记录"标记（密码管理器）。默认关闭 = 全量记录（铁律 6）
-    pub respect_privacy_flag: bool,
+    /// 应用标了"不要记录"的内容（密码管理器复制的密码）怎么办：
+    /// record = 照常记 | protect = 记下但打码、不同步、不给 MCP / AI、不进搜索、到时自动删（默认）| skip = 不记。
+    /// 以前是布尔的 `respectPrivacyFlag`：true 换成 skip，false / 没有换成 protect（见 `sanitized`）
+    pub privacy_mode: String,
+    /// 隐藏内容在历史里留多久（分钟），0 = 不自动删。置顶、收藏的不删
+    pub privacy_expire_mins: u32,
     pub use_blacklist: bool,
     /// 黑名单：可执行文件名（小写），如 `keepass.exe`
     pub blacklist: Vec<String>,
@@ -1498,7 +1562,8 @@ impl Default for ClipboardSettings {
             single_click_paste: false,
             max_text_mb: 5,
             max_image_mb: 30,
-            respect_privacy_flag: false,
+            privacy_mode: "protect".into(),
+            privacy_expire_mins: 10,
             use_blacklist: false,
             blacklist: Vec::new(),
             retention_days: 0,
@@ -1515,23 +1580,64 @@ impl Default for ClipboardSettings {
     }
 }
 
+/// `Settings::load` 在日志初始化之前跑，那时打的 tracing 警告没人收。
+/// 先记在这里，日志起来后由 lib.rs 用 [`take_load_warnings`] 取出补记。
+static LOAD_WARNINGS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// 取出读配置时攒下的警告（取一次就清空）。
+pub fn take_load_warnings() -> Vec<String> {
+    std::mem::take(&mut *LOAD_WARNINGS.lock())
+}
+
+fn load_warn(msg: String) {
+    tracing::warn!("{msg}");
+    LOAD_WARNINGS.lock().push(msg);
+}
+
 impl Settings {
     /// 读配置。任何失败都退回默认值并尽量重写文件，绝不让应用起不来。
     pub fn load(path: &Path) -> Self {
-        let parsed = std::fs::read_to_string(path).ok().and_then(|text| {
+        let text = std::fs::read_to_string(path).ok();
+        // 首次启动引导只给全新安装看：这次启动前设置文件就在、里面却还没有 onboarded 这一项
+        // （引导做出来之前的版本写的，或者文件坏了读不出来），说明是升级上来的老用户，不再打扰。
+        // 文件不存在才是全新安装，用默认的 false
+        let existing_user = text.as_deref().is_some_and(|t| {
+            serde_json::from_str::<Value>(t)
+                .ok()
+                .and_then(|v| v.pointer("/general/onboarded").cloned())
+                .is_none()
+        });
+        let parsed = text.and_then(|text| {
             match serde_json::from_str::<Settings>(&text) {
                 Ok(settings) => Some(settings),
                 Err(err) => {
-                    tracing::warn!("settings.json 解析失败，使用默认值：{err}");
-                    // 保留一份坏文件供排查
-                    let _ = std::fs::copy(path, path.with_extension("json.broken"));
+                    // 保留一份坏文件供排查。带时间戳：连着坏两次时不覆盖第一次的（那份往往才是用户的原配置，
+                    // 第二次坏的可能只是被重写成默认值后又改坏的）
+                    let backup = path.with_extension(format!(
+                        "json.broken.{}",
+                        chrono::Local::now().format("%Y%m%d%H%M%S")
+                    ));
+                    let kept = match std::fs::copy(path, &backup) {
+                        Ok(_) => format!("，原文件备份为 {}", backup.display()),
+                        Err(e) => format!("，备份原文件失败：{e}"),
+                    };
+                    load_warn(format!("settings.json 解析失败，使用默认值：{err}{kept}"));
                     None
                 }
             }
         });
-        let settings = parsed.unwrap_or_default().sanitized();
+        // 文件在、却读不出 / 解析不了（老用户的配置坏了）：退回默认值时别顺手打开存储上限，
+        // 不然一次配置损坏就可能让定时清理删掉一大批老数据
+        let broken_file = parsed.is_none() && path.exists();
+        let mut settings = parsed.unwrap_or_default().sanitized();
+        if broken_file {
+            settings.storage.max_total_gb = 0;
+        }
+        if existing_user {
+            settings.general.onboarded = true;
+        }
         if let Err(err) = settings.save(path) {
-            tracing::warn!("写入 settings.json 失败：{err}");
+            load_warn(format!("写入 settings.json 失败：{err}"));
         }
         settings
     }
@@ -1551,6 +1657,13 @@ impl Settings {
     /// 把越界值拉回合法范围（用户手改配置时可能写出任何东西）。
     pub fn sanitized(mut self) -> Self {
         self.record.sanitize();
+        // 手改出极大的天数时，自动清理里 `现在 - 天数` 会越界；十年足够当"很久以前"
+        self.storage.auto_clean_days = self.storage.auto_clean_days.min(3650);
+        self.translate.history_days = self.translate.history_days.min(3650);
+        // 换算成字节时不能溢出；100 TB 足够当"不会碰到"
+        self.storage.max_total_gb = self.storage.max_total_gb.min(100_000);
+        // AI 对话历史的保留天数同理（清理时 `现在 - 天数` 不能越界）
+        self.ai.history_days = self.ai.history_days.min(3650);
         let sp = &mut self.translate.speech;
         sp.rate = if sp.rate.is_finite() {
             sp.rate.clamp(0.5, 2.0)
@@ -1620,12 +1733,24 @@ impl Settings {
         }
         c.snap_threshold = c.snap_threshold.min(32);
         c.jpg_quality = c.jpg_quality.clamp(40, 100);
+        // 自动打码的类别：不认识的去掉、重复的去掉（全不勾也行，按钮点了就提示没找到）
+        let mut kinds: Vec<String> = Vec::new();
+        for k in c.redact_kinds.drain(..) {
+            if REDACT_KINDS.contains(&k.as_str()) && !kinds.contains(&k) {
+                kinds.push(k);
+            }
+        }
+        c.redact_kinds = kinds;
+        c.upload.sanitize();
         if !matches!(c.color_format.as_str(), "hex" | "rgb" | "hsl") {
             c.color_format = "hex".into();
         }
         let l = &mut self.longshot;
         l.scroll_debounce_ms = l.scroll_debounce_ms.clamp(80, 600);
         l.max_height = l.max_height.clamp(2_000, 32_000);
+        if !matches!(l.auto_scroll_speed.as_str(), "slow" | "medium" | "fast") {
+            l.auto_scroll_speed = "medium".into();
+        }
         migrate_translate_providers(&mut self.translate);
         let sel = &mut self.translate.selection;
         if !matches!(
@@ -1724,6 +1849,16 @@ impl Settings {
             *item = item.trim().to_lowercase();
         }
         cb.blacklist.retain(|s| !s.is_empty());
+        // 旧版的开关 `respectPrivacyFlag`（字段去掉后落在 extra 里）：开着的换成"不记"，
+        // 关着的 / 没设过的就用新的默认"隐藏保护"。换完就删掉，之后存的配置里不再有它
+        if cb.extra.remove("respectPrivacyFlag") == Some(Value::Bool(true)) {
+            cb.privacy_mode = "skip".into();
+        }
+        if !matches!(cb.privacy_mode.as_str(), "record" | "protect" | "skip") {
+            cb.privacy_mode = "protect".into();
+        }
+        // 最多一周：再长就和"不删"没区别了，手改出极大的数时算截止时间也不会越界
+        cb.privacy_expire_mins = cb.privacy_expire_mins.min(7 * 24 * 60);
         let sy = &mut self.sync;
         sy.device_name = sy.device_name.trim().chars().take(40).collect();
         if sy.lan_port < 1024 {
@@ -1882,6 +2017,8 @@ mod tests {
                 "ocr",
                 "group:recognize",
                 "translate",
+                // 新版本加的自动打码补在问 AI 前面
+                "redact",
                 "ai",
                 "longshot",
                 "record"
@@ -1955,6 +2092,21 @@ mod tests {
         assert!(ai.system_prompt.starts_with("你是 DATO OCR 里的助手"));
         assert_eq!(ai.quick_prompts[0].prompt, "解释下面这段内容：\n\n{text}");
         assert_eq!(ai.providers[0].name, "自定义服务");
+    }
+
+    #[test]
+    fn storage_cap_is_off_for_upgraded_settings_files() {
+        // 全新安装：默认 10 GB
+        assert_eq!(Settings::default().storage.max_total_gb, 10);
+        // 老文件里整个没有 storage 一节、或者有这一节但没有 maxTotalGb：都不限
+        let s: Settings = serde_json::from_str(r#"{"general":{}}"#).unwrap();
+        assert_eq!(s.storage.max_total_gb, 0);
+        let s: Settings = serde_json::from_str(r#"{"storage":{"autoCleanDays":7}}"#).unwrap();
+        assert_eq!(s.storage.max_total_gb, 0);
+        assert_eq!(s.storage.auto_clean_days, 7);
+        // 用户设过的照旧
+        let s: Settings = serde_json::from_str(r#"{"storage":{"maxTotalGb":20}}"#).unwrap();
+        assert_eq!(s.storage.max_total_gb, 20);
     }
 
     #[test]

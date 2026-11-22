@@ -562,21 +562,66 @@ pub async fn deeplx(ctx: &Ctx<'_>, url: &str, key: &str) -> AppResult<Output> {
 
 // ───────────────────────── 自己添加的：任意 HTTP 接口 ─────────────────────────
 
-/// 把模板里的 `{text}` `{from}` `{to}` `{key}` 换成实际的值。`json` = 值要放进 JSON 字符串里（转义引号、换行）。
-fn fill(template: &str, ctx: &Ctx<'_>, key: &str, json: bool) -> String {
-    let esc = |v: &str| {
-        if json {
+/// 占位符的值放在哪儿，决定怎么转义
+#[derive(Clone, Copy, PartialEq)]
+enum FillAs {
+    /// 放进 JSON 字符串里（转义引号、换行）
+    Json,
+    /// 放进地址里（百分号编码：原文里的 `&` `#` `?` 空格不会把地址拆坏）
+    Url,
+    /// 原样（请求头）
+    Raw,
+}
+
+/// RFC 3986 的非保留字符原样，其余字节一律 %XX（路径、查询参数里都安全）
+fn percent_encode(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// 把模板里的 `{text}` `{from}` `{to}` `{key}` 换成实际的值。
+/// 单趟扫描：只替换模板本身里的占位符，填进去的值不再参与替换——
+/// 否则原文里恰好有字面的 `{key}`，会被换成密钥一起发出去。
+fn fill(template: &str, ctx: &Ctx<'_>, key: &str, how: FillAs) -> String {
+    let esc = |v: &str| match how {
+        FillAs::Json => {
             let quoted = Value::String(v.to_string()).to_string();
             quoted[1..quoted.len() - 1].to_string()
-        } else {
-            v.to_string()
         }
+        FillAs::Url => percent_encode(v),
+        FillAs::Raw => v.to_string(),
     };
-    template
-        .replace("{text}", &esc(ctx.text))
-        .replace("{from}", &esc(ctx.from.unwrap_or("auto")))
-        .replace("{to}", &esc(ctx.to))
-        .replace("{key}", &esc(key))
+    let values = [
+        ("{text}", ctx.text),
+        ("{from}", ctx.from.unwrap_or("auto")),
+        ("{to}", ctx.to),
+        ("{key}", key),
+    ];
+    let mut out = String::with_capacity(template.len() + ctx.text.len());
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        match values.iter().find(|(name, _)| tail.starts_with(name)) {
+            Some((name, value)) => {
+                out.push_str(&esc(value));
+                rest = &tail[name.len()..];
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 按 `a.b.0.c` 这样的路径从返回的 JSON 里取译文。
@@ -599,11 +644,11 @@ pub async fn http_template(
     path: &str,
     key: &str,
 ) -> AppResult<Output> {
-    let url = fill(url.trim(), ctx, key, false);
+    let url = fill(url.trim(), ctx, key, FillAs::Url);
     let mut request = if body.trim().is_empty() {
         ctx.client.get(url)
     } else {
-        let filled = fill(body, ctx, key, true);
+        let filled = fill(body, ctx, key, FillAs::Json);
         let json_body = filled.trim_start().starts_with(['{', '[']);
         let request = ctx.client.post(url).body(filled);
         if json_body {
@@ -614,7 +659,7 @@ pub async fn http_template(
     };
     for line in headers.lines() {
         if let Some((name, value)) = line.split_once(':') {
-            let (name, value) = (name.trim(), fill(value.trim(), ctx, key, false));
+            let (name, value) = (name.trim(), fill(value.trim(), ctx, key, FillAs::Raw));
             if !name.is_empty() {
                 request = request.header(name, value);
             }
@@ -769,14 +814,21 @@ mod tests {
                 r#"{"q":"{text}","to":"{to}","from":"{from}","k":"{key}"}"#,
                 &c,
                 "K1",
-                true
+                FillAs::Json
             ),
             r#"{"q":"say \"hi\"\nplease","to":"zh","from":"auto","k":"K1"}"#
         );
         assert_eq!(
-            fill("https://x/?to={to}&k={key}", &c, "K1", false),
+            fill("https://x/?to={to}&k={key}", &c, "K1", FillAs::Url),
             "https://x/?to=zh&k=K1"
         );
+        // 原文里的字面占位符不会被再替换（不会把密钥带出去）；地址里的值百分号编码
+        let c = ctx(&client, "a {key} & b");
+        assert_eq!(
+            fill("https://x/?q={text}&k={key}", &c, "K1", FillAs::Url),
+            "https://x/?q=a%20%7Bkey%7D%20%26%20b&k=K1"
+        );
+        assert_eq!(fill("{x}{text}{", &c, "K1", FillAs::Raw), "{x}a {key} & b{");
         let v: Value =
             serde_json::from_str(r#"{"data":{"translations":[{"text":"你好"}]},"list":["a","b"]}"#)
                 .unwrap();

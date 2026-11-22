@@ -168,8 +168,11 @@ pub struct SystemVisuals {
 /// 长截图期间全局输入钩子上报的事件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookEvent {
-    Wheel { delta: i32, x: i32, y: i32 },
+    /// `injected`：是我们自己发的合成滚轮（长截图自动滚动），不是用户滚的
+    Wheel { delta: i32, x: i32, y: i32, injected: bool },
     MouseMove { x: i32, y: i32 },
+    /// 用户按下了鼠标键（左 / 右 / 中）：自动滚动时点了别处就停下
+    MouseDown { x: i32, y: i32 },
     Key(HookKey),
 }
 
@@ -225,6 +228,10 @@ pub enum HookKey {
     Enter,
     Escape,
     Backspace,
+    /// 空格：自动滚动时用来暂停（只在自动滚动进行中才吞掉，见 `set_longshot_space_capture`）
+    Space,
+    /// 其他任意键：只用来打断自动滚动，事件照常放行
+    Other,
 }
 
 /// 浮层的种类（见 `platform::build_floating`）。

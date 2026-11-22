@@ -48,6 +48,7 @@ extern "C" {
         values: *mut CFTypeRef,
     ) -> i32;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
+    fn AXValueGetTypeID() -> usize;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -99,6 +100,10 @@ const CHROMIUM: &[&str] = &[
 
 /// 已经打开过辅助功能树的应用（进程号）
 static ENABLED: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
+/// 其中 AXEnhancedUserInterface 是我们从"关"拨到"开"的（Chromium 系）。这个开关一直开着会拖慢对方
+/// （窗口动画、网页渲染都要顾着辅助功能），划词监听关掉时拨回去（`restore_enhanced`）；
+/// 本来就开着的（用户开着读屏软件）不记，也不去关
+static ENHANCED: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
 
 /// 自己持有的一个辅助功能对象，drop 时释放
 struct Ax(CFTypeRef);
@@ -136,10 +141,49 @@ pub(super) fn enable_tree(pid: i32, app: CFTypeRef) {
         AXUIElementSetAttributeValue(app, cf(&*manual), ffi::kCFBooleanTrue);
         if chromium {
             let enhanced = attr("AXEnhancedUserInterface");
-            AXUIElementSetAttributeValue(app, cf(&*enhanced), ffi::kCFBooleanTrue);
+            // CFBoolean 只有两个单例，比指针就行；问不到当作没开
+            let was_on = copy_attr(app, "AXEnhancedUserInterface")
+                .is_some_and(|v| std::ptr::eq(v.0, ffi::kCFBooleanTrue));
+            let err = AXUIElementSetAttributeValue(app, cf(&*enhanced), ffi::kCFBooleanTrue);
+            if !was_on && err == 0 {
+                ENHANCED.lock().get_or_insert_with(HashSet::new).insert(pid);
+            }
         }
     }
     tracing::debug!(pid, chromium, "打开了应用的辅助功能树");
+}
+
+/// 把我们拨开的 AXEnhancedUserInterface 拨回"关"（划词监听停掉时调）。这些应用同时从"已打开"里去掉，
+/// 之后截图框选元素再问到时重新打开。对方已经退出的话设置会失败，忽略
+pub(super) fn restore_enhanced() {
+    let Some(pids) = ENHANCED.lock().take() else {
+        return;
+    };
+    if let Some(set) = ENABLED.lock().as_mut() {
+        for pid in &pids {
+            set.remove(pid);
+        }
+    }
+    let enhanced = attr("AXEnhancedUserInterface");
+    for pid in pids {
+        // SAFETY: 新建的应用元素由 Ax 释放；属性名和布尔值都是常量，对方不支持、已退出就返回错误
+        unsafe {
+            let app = AXUIElementCreateApplication(pid);
+            if app.is_null() {
+                continue;
+            }
+            let app = Ax(app);
+            // 对方卡住时别跟着卡
+            ffi::AXUIElementSetMessagingTimeout(app.0, 0.25);
+            AXUIElementSetAttributeValue(app.0, cf(&*enhanced), ffi::kCFBooleanFalse);
+        }
+        tracing::debug!(pid, "关回了应用的 AXEnhancedUserInterface");
+    }
+}
+
+/// 读 AXValue 里装的值；不是 AXValue（对方程序回了别的类型）就不读
+unsafe fn ax_value_get(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool {
+    !value.is_null() && ffi::CFGetTypeID(value) == AXValueGetTypeID() && AXValueGetValue(value, kind, out)
 }
 
 /// 读一个元素的属性（拿到的要自己释放）
@@ -177,8 +221,8 @@ unsafe fn read(element: CFTypeRef, screens: &[Screen]) -> Option<(String, Physic
     let mut p = CGPoint::new(0.0, 0.0);
     let mut s = CGSize::new(0.0, 0.0);
     // 取不到的那项是一个"错误"类型的值，按位置 / 大小读会失败
-    if !AXValueGetValue(pos, AX_VALUE_CGPOINT, std::ptr::from_mut(&mut p).cast())
-        || !AXValueGetValue(size, AX_VALUE_CGSIZE, std::ptr::from_mut(&mut s).cast())
+    if !ax_value_get(pos, AX_VALUE_CGPOINT, std::ptr::from_mut(&mut p).cast())
+        || !ax_value_get(size, AX_VALUE_CGSIZE, std::ptr::from_mut(&mut s).cast())
     {
         return Some((role, PhysicalRect::default()));
     }

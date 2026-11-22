@@ -101,10 +101,14 @@ impl Capture {
                 thread: Some(thread),
             }),
             Ok(Err(e)) => Err(AppError::Msg(e)),
-            Err(_) => Err(AppError::msg(match source {
-                Source::System => "系统声音打不开（设备没有响应）",
-                Source::Microphone => "麦克风打不开（设备没有响应）",
-            })),
+            Err(_) => {
+                // 设备迟迟没响应：先让线程知道不用了，它哪天打开了设备也马上收掉、不在后台一直录
+                stop.store(true, Ordering::Release);
+                Err(AppError::msg(match source {
+                    Source::System => "系统声音打不开（设备没有响应）",
+                    Source::Microphone => "麦克风打不开（设备没有响应）",
+                }))
+            }
         }
     }
 

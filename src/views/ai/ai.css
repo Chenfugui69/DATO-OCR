@@ -763,3 +763,158 @@
   margin-left: auto;
   margin-right: auto;
 }
+
+/* ── 独立 AI 窗口的历史侧栏：宽窗口里并排放在左边，窄窗口里浮在对话上面 ── */
+.ai-win {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.ai-win__chat {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.ai-hist {
+  width: 248px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 0.5px solid var(--cn-separator);
+  background: var(--cn-mica-sidebar);
+  animation: cn-fade-in 160ms var(--cn-ease-out);
+}
+.ai-win.is-narrow .ai-hist {
+  position: absolute;
+  z-index: 20;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: min(280px, 84%);
+  background: var(--cn-bg-elevated);
+  box-shadow: var(--cn-shadow-md);
+}
+.ai-hist__scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 19;
+  background: rgba(0, 0, 0, 0.12);
+  animation: cn-fade-in 160ms var(--cn-ease-out);
+}
+.ai-hist__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: var(--cn-space-2) var(--cn-space-2) 0 var(--cn-space-3);
+  color: var(--cn-label-secondary);
+  flex: none;
+}
+.ai-hist__title {
+  font: 600 13px/1 var(--cn-font-sans);
+  color: var(--cn-label);
+}
+.ai-hist__search {
+  padding: var(--cn-space-2) var(--cn-space-2) 6px;
+  flex: none;
+}
+.ai-hist__search .cn-field {
+  width: 100%;
+}
+.ai-hist__off {
+  margin: 0 var(--cn-space-2) 6px;
+  padding: 6px 8px;
+  border-radius: var(--cn-radius-md);
+  background: var(--cn-fill-quaternary);
+  font: var(--cn-text-caption);
+  color: var(--cn-label-secondary);
+}
+.ai-hist__list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 6px;
+}
+.ai-hist__group {
+  padding: 10px 8px 4px;
+  font: 600 11px/1 var(--cn-font-sans);
+  color: var(--cn-label-tertiary);
+}
+.ai-hist__item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 8px;
+  border-radius: var(--cn-radius-md);
+  cursor: default;
+  outline: none;
+  transition: background var(--cn-duration-fast) var(--cn-ease-out);
+}
+.ai-hist__item:hover,
+.ai-hist__item:focus-visible {
+  background: var(--cn-bg-hover);
+}
+.ai-hist__item.is-active {
+  background: var(--cn-bg-selected);
+}
+.ai-hist__item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 13px/1.3 var(--cn-font-sans);
+  color: var(--cn-label);
+}
+.ai-hist__item-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  font: var(--cn-text-caption);
+  color: var(--cn-label-tertiary);
+}
+/* 改名 / 删除：鼠标移上去才出来，盖在右边 */
+.ai-hist__item-acts {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  display: none;
+  gap: 2px;
+  transform: translateY(-50%);
+}
+.ai-hist__item:hover .ai-hist__item-acts,
+.ai-hist__item:focus-within .ai-hist__item-acts {
+  display: flex;
+}
+/* 按钮出来时标题和时间让出右边，不叠在字上 */
+.ai-hist__item:hover > span:not(.ai-hist__item-acts),
+.ai-hist__item:focus-within > span:not(.ai-hist__item-acts) {
+  padding-right: 58px;
+}
+.ai-hist__empty {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 28px 12px;
+  text-align: center;
+  font: var(--cn-text-footnote);
+  color: var(--cn-label-tertiary);
+}
+.ai-hist__empty b {
+  font-weight: 600;
+  color: var(--cn-label-secondary);
+}
+.ai-hist__more {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0;
+}
+.ai-hist__foot {
+  display: flex;
+  justify-content: flex-start;
+  padding: 6px var(--cn-space-2);
+  border-top: 0.5px solid var(--cn-separator);
+  flex: none;
+}

@@ -7,6 +7,7 @@
 
 pub mod paddle;
 pub mod rapid;
+pub mod batch;
 pub mod formula;
 pub mod glyphs;
 pub mod latex;
@@ -28,7 +29,7 @@ use crate::error::{AppError, AppResult};
 use crate::state::state;
 use crate::storage::{ocr as repo, screenshots};
 use crate::{events, imaging, platform, wm};
-use rapid::RapidEngine;
+use rapid::{EngineKiller, RapidEngine};
 use reflow::{OcrBlock, Paragraph};
 
 pub const WINDOW: &str = "ocr";
@@ -36,10 +37,18 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
 #[derive(Default)]
 pub struct OcrService {
+    /// 引擎本身：识别时整段持锁（一个引擎一次只能处理一张图）
     rapid: Mutex<Option<RapidEngine>>,
     paddle: Mutex<Option<RapidEngine>>,
+    /// 同一个进程的"杀进程句柄"，放在引擎锁外：退出 / 删除引擎时不用等正在识别（最长 20 秒）
+    /// 或正在启动（最长 15 秒）的那把锁，直接杀
+    rapid_killer: Mutex<Option<EngineKiller>>,
+    paddle_killer: Mutex<Option<EngineKiller>>,
+    /// 正在退出：不再拉起新进程
+    closing: AtomicBool,
     paddle_download: Mutex<paddle::DownloadStatus>,
     last_used: Mutex<Option<Instant>>,
+    /// 连续**启动**失败的次数（单张图识别出错不算，不该让引擎整轮停用）
     failures: AtomicU32,
     paddle_failures: AtomicU32,
     reaper: AtomicBool,
@@ -95,17 +104,50 @@ pub struct EngineStatus {
 
 impl OcrService {
     pub fn shutdown(&self) {
-        for slot in [&self.rapid, &self.paddle] {
-            if let Some(mut engine) = slot.lock().take() {
+        self.closing.store(true, Ordering::SeqCst);
+        self.stop(Engine::Rapid);
+        self.stop(Engine::Paddle);
+    }
+
+    /// 删除 PaddleOCR 前停掉它的进程
+    pub(crate) fn stop_paddle(&self) {
+        self.stop(Engine::Paddle);
+    }
+
+    fn slots(&self, kind: Engine) -> (&Mutex<Option<RapidEngine>>, &Mutex<Option<EngineKiller>>) {
+        match kind {
+            Engine::Rapid => (&self.rapid, &self.rapid_killer),
+            Engine::Paddle => (&self.paddle, &self.paddle_killer),
+        }
+    }
+
+    /// 杀掉一个引擎进程：先用锁外的句柄杀（正在识别 / 启动的线程马上因为管道断开返回），
+    /// 再限时去拿引擎锁把它清掉；拿不到也没关系，那边出错返回时会自己清
+    fn stop(&self, kind: Engine) {
+        let (slot, killer) = self.slots(kind);
+        let k = killer.lock().take();
+        if let Some(k) = k {
+            k.kill();
+        }
+        if let Some(mut guard) = slot.try_lock_for(Duration::from_secs(1)) {
+            if let Some(mut engine) = guard.take() {
                 engine.kill();
             }
         }
     }
 }
 
+/// 提示条上点了"重试"：清掉连续启动失败的计数，下次识别重新拉起引擎（不用重启应用）
+pub fn reset_failures(app: &AppHandle) {
+    let st = state(app);
+    st.ocr.failures.store(0, Ordering::SeqCst);
+    st.ocr.paddle_failures.store(0, Ordering::SeqCst);
+}
+
 pub fn status(app: &AppHandle) -> EngineStatus {
     let st = state(app);
-    let rapid_running = st.ocr.rapid.lock().is_some();
+    // 锁被占着说明正在识别 / 启动，算在跑；不在这里等那把锁（设置页会卡住）
+    let rapid_running = st.ocr.rapid.try_lock().is_none_or(|g| g.is_some());
     let paddle_download = st.ocr.paddle_download.lock().clone();
     EngineStatus {
         rapid: rapid::engine_dir(&st.paths).is_some(),
@@ -153,8 +195,12 @@ fn ensure_reaper(app: &AppHandle) {
             .lock()
             .is_some_and(|t| t.elapsed() > Duration::from_secs(u64::from(minutes) * 60));
         if idle {
-            for slot in [&st.ocr.rapid, &st.ocr.paddle] {
-                if let Some(mut engine) = slot.lock().take() {
+            for kind in [Engine::Rapid, Engine::Paddle] {
+                let (slot, killer) = st.ocr.slots(kind);
+                // 拿不到锁 = 正在用，不算空闲
+                let Some(mut guard) = slot.try_lock() else { continue };
+                if let Some(mut engine) = guard.take() {
+                    *killer.lock() = None;
                     engine.kill();
                     tracing::info!("识字引擎空闲超时，已回收");
                 }
@@ -171,14 +217,13 @@ enum Engine {
 
 fn run_engine(app: &AppHandle, kind: Engine, image: &RgbaImage) -> AppResult<Vec<OcrBlock>> {
     let st = state(app);
-    let (slot, failures, dir) = match kind {
+    let (slot, killer) = st.ocr.slots(kind);
+    let (failures, dir) = match kind {
         Engine::Rapid => (
-            &st.ocr.rapid,
             &st.ocr.failures,
             rapid::engine_dir(&st.paths).ok_or_else(|| AppError::msg("没有找到 RapidOCR 引擎"))?,
         ),
         Engine::Paddle => (
-            &st.ocr.paddle,
             &st.ocr.paddle_failures,
             paddle::engine_dir(&st.paths)
                 .ok_or_else(|| AppError::msg("还没有下载 PaddleOCR 引擎"))?,
@@ -189,27 +234,47 @@ fn run_engine(app: &AppHandle, kind: Engine, image: &RgbaImage) -> AppResult<Vec
             "识字引擎连续启动失败，已停用（重启 DATO OCR 可重试）",
         ));
     }
+    let closing = || st.ocr.closing.load(Ordering::SeqCst);
+    if closing() {
+        return Err(AppError::msg("正在退出"));
+    }
     let mut guard = slot.lock();
     if guard.as_mut().is_some_and(|e| !e.alive()) {
         tracing::warn!("识字引擎进程已退出，重新启动");
         *guard = None;
+        *killer.lock() = None;
     }
     if guard.is_none() {
         let started = Instant::now();
-        let spawned = match kind {
-            Engine::Rapid => RapidEngine::spawn(&dir),
-            Engine::Paddle => RapidEngine::spawn_paddle(&dir),
+        let launched = match kind {
+            Engine::Rapid => RapidEngine::launch(&dir),
+            Engine::Paddle => RapidEngine::launch_paddle(&dir),
         };
-        match spawned {
+        let ready = launched.and_then(|mut engine| {
+            // 先把杀进程句柄登记到锁外再等初始化：等的这十几秒里退出也能杀掉它。
+            // 登记之后再看一眼是否正在退出（shutdown 先置标志再取句柄，两边总有一边看得见对方）
+            *killer.lock() = Some(engine.killer());
+            if closing() {
+                engine.kill();
+                return Err(AppError::msg("正在退出"));
+            }
+            engine.wait_ready().map(|()| engine)
+        });
+        match ready {
             Ok(engine) => {
                 tracing::info!(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "识字引擎已启动"
                 );
+                failures.store(0, Ordering::SeqCst);
                 *guard = Some(engine);
             }
             Err(err) => {
-                failures.fetch_add(1, Ordering::SeqCst);
+                *killer.lock() = None;
+                // 刚好到停用的那一次提示一下，带"重试"按钮（之后的请求直接报"已停用"，不再重复弹）
+                if !closing() && failures.fetch_add(1, Ordering::SeqCst) + 1 == MAX_CONSECUTIVE_FAILURES {
+                    crate::wm::toast_action(app, "error", "识字引擎连续启动失败，已停用", crate::wm::ToastAction::RetryOcr);
+                }
                 return Err(err);
             }
         }
@@ -218,16 +283,13 @@ fn run_engine(app: &AppHandle, kind: Engine, image: &RgbaImage) -> AppResult<Vec
         .as_mut()
         .ok_or_else(|| AppError::msg("识字引擎不可用"))?;
     match engine.recognize(image, &st.paths.temp_file("bmp")) {
-        Ok(blocks) => {
-            failures.store(0, Ordering::SeqCst);
-            Ok(blocks)
-        }
+        Ok(blocks) => Ok(blocks),
         Err(err) => {
-            // 超时或协议错乱：杀掉，下次请求自动重启
+            // 超时或协议错乱：杀掉，下次请求自动重启。这张图出错不计入启动失败次数
             if let Some(mut e) = guard.take() {
                 e.kill();
             }
-            failures.fetch_add(1, Ordering::SeqCst);
+            *killer.lock() = None;
             Err(err)
         }
     }

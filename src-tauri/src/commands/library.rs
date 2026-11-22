@@ -306,3 +306,116 @@ pub async fn ocr_from_clip(app: AppHandle, id: i64, translate: bool) -> AppResul
     })
     .await
 }
+
+/// 截图库里的一张传到图床，链接写进剪贴板。传的是库里存的原文件（GIF 还是动的），返回链接
+#[tauri::command]
+pub async fn library_upload(app: AppHandle, id: i64) -> AppResult<String> {
+    let (data, name, mime) = {
+        let app = app.clone();
+        blocking(move || {
+            let st = state(&app);
+            let shot = st.db.with(|c| repo::get(c, id))?;
+            let path = st.paths.abs(&shot.file_path);
+            let size = std::fs::metadata(&path)?.len();
+            if size > crate::upload::MAX_FILE as u64 {
+                return Err(AppError::msg(format!(
+                    "文件太大，超过 {} MB",
+                    crate::upload::MAX_FILE / 1024 / 1024
+                )));
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image.png".into());
+            Ok((std::fs::read(&path)?, name, crate::upload::mime_of(&path)))
+        })
+        .await?
+    };
+    crate::upload::upload_and_copy(&app, data, &name, mime).await
+}
+
+// ───────────────────────── 批量识字 ─────────────────────────
+
+/// 批量识字：弹原生文件对话框多选图片 / PDF，选好就开始（后台排队一个个识别，进度走 `ocr-batch` 事件）。
+/// 取消了对话框返回 None。路径不经前端传
+#[tauri::command]
+pub async fn ocr_batch_pick(app: AppHandle) -> AppResult<Option<ocr::batch::BatchProgress>> {
+    blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let tr = crate::i18n::localize;
+        let mut exts: Vec<&str> = ocr::batch::IMAGE_EXTS.to_vec();
+        exts.push(ocr::batch::PDF_EXT);
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(tr("批量识字"))
+            .add_filter(tr("图片和 PDF"), &exts)
+            .blocking_pick_files();
+        let Some(files) = picked else {
+            return Ok(None);
+        };
+        let paths: Vec<_> = files.into_iter().filter_map(|p| p.into_path().ok()).collect();
+        ocr::batch::start(&app, paths).map(Some)
+    })
+    .await
+}
+
+/// 用刚拖进主窗口的文件开始批量识字（文件路径是窗口事件在后端记下的）
+#[tauri::command]
+pub async fn ocr_batch_start_dropped(app: AppHandle) -> AppResult<ocr::batch::BatchProgress> {
+    blocking(move || ocr::batch::start_dropped(&app)).await
+}
+
+/// 现在（或刚结束）的批量识字进度；没有返回 None
+#[tauri::command]
+pub async fn ocr_batch_status() -> AppResult<Option<ocr::batch::BatchProgress>> {
+    Ok(ocr::batch::status())
+}
+
+/// 取消批量识字：手上这一页识别完就停
+#[tauri::command]
+pub async fn ocr_batch_cancel(app: AppHandle) -> AppResult<()> {
+    ocr::batch::cancel(&app);
+    Ok(())
+}
+
+/// 关掉已经结束的那一批（不再留着结果导出）
+#[tauri::command]
+pub async fn ocr_batch_dismiss() -> AppResult<()> {
+    ocr::batch::dismiss();
+    Ok(())
+}
+
+/// 把这一批的结果导出成一份 .txt / .md（`format`：txt | md）：先问存在哪，返回存好的路径（取消了返回 None）
+#[tauri::command]
+pub async fn ocr_batch_export(app: AppHandle, format: String) -> AppResult<Option<String>> {
+    blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let markdown = format == "md";
+        let ext = if markdown { "md" } else { "txt" };
+        // 先拼好再弹对话框：没有可导出的就不用让用户白选一次位置
+        let content = ocr::batch::export_content(markdown)?;
+        let settings = state(&app).settings.read().capture.clone();
+        let dir = crate::capture::save_directory(&settings);
+        let tr = crate::i18n::localize;
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(tr("导出识别结果"))
+            .set_directory(&dir)
+            .set_file_name(format!("{}.{ext}", tr("批量识字")))
+            .add_filter(if markdown { tr("Markdown 文档") } else { tr("文本文件") }, &[ext])
+            .blocking_save_file();
+        let Some(path) = picked.and_then(|p| p.into_path().ok()) else {
+            return Ok(None);
+        };
+        let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+            path
+        } else {
+            path.with_extension(ext)
+        };
+        std::fs::write(&path, content)?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+}

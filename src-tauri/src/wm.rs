@@ -15,7 +15,34 @@ use crate::state::state;
 pub const MAIN: &str = "main";
 pub const TOAST: &str = "toast";
 
-/// 新建一个无边框窗口的通用构建器（默认隐藏）。
+/// 页面只许待在应用自己的页面上：打包后 macOS 是 `tauri://localhost`、Windows 是 `http(s)://tauri.localhost`，
+/// 开发时是前端的开发服务器（`devUrl`，`http://localhost:1420`）。网页里的链接、拖进来的文件、
+/// 渲染出来的外部内容都不能把窗口导航走 —— 导航走以后那个页面同样能调我们的命令。
+/// `about:`（空白页、srcdoc）不出去，放行。外部链接要用系统浏览器打开，走 opener 插件，不靠导航。
+pub fn is_app_url(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => match url.host_str() {
+            Some("tauri.localhost") => true,
+            Some("localhost") => cfg!(debug_assertions) && url.port() == Some(1420),
+            _ => false,
+        },
+        "about" => true,
+        _ => false,
+    }
+}
+
+/// 导航拦截：不是应用自己的页面就拒绝（见 `is_app_url`）
+fn allow_navigation(url: &tauri::Url) -> bool {
+    let ok = is_app_url(url);
+    if !ok {
+        tracing::warn!(scheme = url.scheme(), host = ?url.host_str(), "拦下了一次跳出应用页面的导航");
+    }
+    ok
+}
+
+/// 新建一个无边框窗口的通用构建器（默认隐藏）。所有窗口都从这里（或 `create_main`）建，导航拦截统一挂在这。
+/// 调用方要是自己再 `on_navigation`，会**替换**掉这里的拦截，记得在自己的判断里先过一遍 `is_app_url`。
 pub fn builder<'a>(
     app: &'a AppHandle,
     label: &'a str,
@@ -24,6 +51,7 @@ pub fn builder<'a>(
         .title("DATO OCR")
         .decorations(false)
         .visible(false)
+        .on_navigation(allow_navigation)
 }
 
 /// 带标题栏的"正经窗口"（识字、编辑、AI）的构建器：外框按平台的习惯来
@@ -64,7 +92,9 @@ fn create_main(app: &AppHandle) {
         tracing::error!("配置里没有主窗口");
         return;
     };
-    match WebviewWindowBuilder::from_config(app, &config).and_then(|b| b.build()) {
+    match WebviewWindowBuilder::from_config(app, &config)
+        .and_then(|b| b.on_navigation(allow_navigation).build())
+    {
         Ok(window) => apply_window_effects(app, &window),
         Err(err) => tracing::error!("创建主窗口失败：{err}"),
     }
@@ -421,6 +451,137 @@ pub fn refresh_visuals(app: &AppHandle) {
 pub struct ToastPayload {
     pub kind: &'static str,
     pub message: String,
+    /// 提示条上的按钮（没有 = 只有文字）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<ToastAction>,
+}
+
+/// 提示条按钮能做的事。只有这几样、由后端决定：前端点了只回传枚举值，
+/// 不带任何参数（提示条窗口谁都能往里发事件，不能让它变成"任意跳转 / 打开任意路径"的口子）。
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ToastAction {
+    /// 设置 → 系统权限（辅助功能、屏幕录制）
+    OpenPermissions,
+    /// 设置 → 翻译
+    OpenTranslateSettings,
+    /// 设置 → 文字识别
+    OpenOcrSettings,
+    /// 设置 → 存储
+    OpenStorageSettings,
+    /// 同步页
+    OpenSync,
+    /// 打开日志文件夹
+    OpenLogs,
+    /// 识字引擎连续启动失败被停用：清掉失败计数，下次识别重新拉起
+    RetryOcr,
+}
+
+/// 执行提示条按钮的动作（`toast_action_run` 命令调）。
+pub fn run_toast_action(app: &AppHandle, action: ToastAction) -> AppResult<()> {
+    let page = match action {
+        ToastAction::OpenPermissions => "settings:permissions",
+        ToastAction::OpenTranslateSettings => "settings:translate",
+        ToastAction::OpenOcrSettings => "settings:ocr",
+        ToastAction::OpenStorageSettings => "settings:storage",
+        ToastAction::OpenSync => "sync",
+        ToastAction::OpenLogs => {
+            use tauri_plugin_opener::OpenerExt;
+            let dir = state(app).paths.logs();
+            return app
+                .opener()
+                .open_path(dir.to_string_lossy(), None::<&str>)
+                .map_err(|e| crate::error::AppError::msg(e.to_string()));
+        }
+        ToastAction::RetryOcr => {
+            crate::ocr::reset_failures(app);
+            toast(app, "info", "已重新启用识字引擎，请再识别一次");
+            return Ok(());
+        }
+    };
+    show_main(app, Some(page));
+    Ok(())
+}
+
+/// 带按钮的提示条：鼠标在按钮所在的那条提示上时，窗口不穿透（见 `set_toast_hit_area`）
+pub fn toast_action(
+    app: &AppHandle,
+    kind: &'static str,
+    message: impl Into<String>,
+    action: ToastAction,
+) {
+    show_toast(app, kind, message.into(), Some(action));
+}
+
+/// 启动时搬了数据位置（`paths::located_root`）：告诉用户搬完了 / 没搬成。搬的时候没有任何窗口，
+/// 用户只看到应用"过了好久才打开"，不说一声的话不知道搬成没有。等主窗口先出来再提示
+pub fn report_relocation(app: &AppHandle) {
+    let message = match &state(app).paths.relocated {
+        Some(Ok(_)) => Ok(format!("数据已搬到 {}", state(app).paths.root().display())),
+        Some(Err(err)) => Err(format!("搬数据位置失败，还在原来的位置：{err}")),
+        None => return,
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        match message {
+            Ok(m) => toast(&app, "success", m),
+            Err(m) => toast_action(&app, "error", m, ToastAction::OpenStorageSettings),
+        }
+    });
+}
+
+/// 带按钮的提示条在窗口里的位置（逻辑像素，相对窗口左上角）。提示条窗口平时整个鼠标穿透，
+/// 不挡下面的程序；有按钮时只在鼠标移到这一块上时关掉穿透，按钮才点得到，移开再穿透。
+/// 穿透着的窗口收不到鼠标事件，前端没法自己判断"鼠标进来了"，只能后端盯着光标位置。
+static TOAST_HIT: parking_lot::Mutex<Option<[f64; 4]>> = parking_lot::Mutex::new(None);
+static TOAST_WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_toast_hit_area(app: &AppHandle, rect: Option<[f64; 4]>) {
+    use std::sync::atomic::Ordering;
+    let rect = rect.filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0);
+    *TOAST_HIT.lock() = rect;
+    if rect.is_none() {
+        if let Some(w) = app.get_webview_window(TOAST) {
+            let _ = w.set_ignore_cursor_events(true);
+        }
+        return;
+    }
+    if TOAST_WATCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let mut interactive = false;
+        loop {
+            let Some([x, y, w, h]) = *TOAST_HIT.lock() else { break };
+            let Some(window) = app.get_webview_window(TOAST) else { break };
+            let inside = match (platform::cursor_position(), window.inner_position()) {
+                (Some((cx, cy)), Ok(origin)) => {
+                    let s = window.scale_factor().unwrap_or(1.0);
+                    let (lx, ly) = (
+                        f64::from(cx - origin.x) / s,
+                        f64::from(cy - origin.y) / s,
+                    );
+                    lx >= x && lx <= x + w && ly >= y && ly <= y + h
+                }
+                _ => false,
+            };
+            if inside != interactive {
+                interactive = inside;
+                let _ = window.set_ignore_cursor_events(!inside);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        TOAST_WATCHING.store(false, Ordering::SeqCst);
+        // 退出前别人可能又设了新区域：补一个盯的线程（递归一次，区域还在才会真的起线程）
+        let again = *TOAST_HIT.lock();
+        if again.is_some() {
+            set_toast_hit_area(&app, again);
+        } else if let Some(w) = app.get_webview_window(TOAST) {
+            let _ = w.set_ignore_cursor_events(true);
+        }
+    });
 }
 
 fn create_toast(app: &AppHandle) {
@@ -446,7 +607,11 @@ fn create_toast(app: &AppHandle) {
 
 /// 屏幕右下角的轻提示（规格 06 §4.7）。不是系统通知：系统通知有延迟还会进通知中心。
 pub fn toast(app: &AppHandle, kind: &'static str, message: impl Into<String>) {
-    let message = crate::i18n::text(message.into());
+    show_toast(app, kind, message.into(), None);
+}
+
+fn show_toast(app: &AppHandle, kind: &'static str, message: String, action: Option<ToastAction>) {
+    let message = crate::i18n::text(message);
     let app = app.clone();
     let ui = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -454,7 +619,7 @@ pub fn toast(app: &AppHandle, kind: &'static str, message: impl Into<String>) {
             if let Some(monitor) = monitor_under_cursor() {
                 let _ = place_on_monitor(&window, &monitor, 360.0, 220.0, Anchor::BottomRight);
             }
-            let _ = app.emit_to(TOAST, events::TOAST, ToastPayload { kind, message });
+            let _ = app.emit_to(TOAST, events::TOAST, ToastPayload { kind, message, action });
             if let Err(err) = platform::show_without_activate(&window) {
                 tracing::debug!("显示 toast 失败：{err}");
             }

@@ -38,7 +38,7 @@ impl Backend for MockHost {
             max_upload: 4 * 1024 * 1024,
         }
     }
-    fn pair_requested(&self) {}
+    fn pair_requested(&self, _: std::net::IpAddr) {}
     fn save_member(&self, peer: Peer, key: Option<SecretKey>) -> AppResult<()> {
         self.members
             .lock()
@@ -139,6 +139,7 @@ async fn desktop_pairing_and_records_both_ways() {
     .unwrap();
     let host_sas = approver.await.unwrap();
     assert_eq!(*member_sas.lock(), host_sas, "两边核对数字一致");
+    assert_eq!(host_sas.len(), 6, "新版是 6 位核对数字");
     assert_eq!(creds.host_id, "host-device-0001");
     assert_eq!(creds.host_name, "PC");
     assert_eq!(backend.member_key("member-device-01"), Some(creds.key));
@@ -190,6 +191,96 @@ async fn desktop_pairing_and_records_both_ways() {
     backend.remove_member("member-device-01");
     wait_for(|| (!m.status().online).then_some(())).await;
     drop(m);
+    drop(server);
+}
+
+/// 先承诺后揭示：揭示的公钥和承诺对不上就作废；揭示之前申请不出现在待处理里；
+/// 旧版加入方（直接交公钥）仍然能配，核对数字 4 位
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_commitment_and_legacy() {
+    use super::crypto::{self, Handshake};
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let backend = Arc::new(MockHost::default());
+    let server = Server::start(backend.clone(), LOOPBACK, 0).unwrap();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = member::http_client();
+    let host = server.host.clone();
+
+    // 承诺了 A，揭示的却是 B（中间人换了公钥）
+    let a = Handshake::new().public();
+    let b = Handshake::new().public();
+    let r: serde_json::Value = client
+        .post(format!("{base}/api/pair/request"))
+        .json(&serde_json::json!({
+            "code": CODE, "name": "Mac", "kind": "desktop", "deviceId": "member-device-02",
+            "commitment": b64.encode(crypto::pair_commitment(&a)),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(r["sas"].is_null(), "揭示之前不给核对数字");
+    assert!(r["hostPublicKey"].is_string());
+    assert!(host.pending().is_empty(), "揭示之前不拿给用户看");
+    let id = r["id"].as_str().unwrap().to_string();
+    let res = client
+        .post(format!("{base}/api/pair/reveal"))
+        .json(&serde_json::json!({ "id": id, "publicKey": b64.encode(b) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // 作废了，再用对的公钥也不行
+    let res = client
+        .post(format!("{base}/api/pair/reveal"))
+        .json(&serde_json::json!({ "id": id, "publicKey": b64.encode(a) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(host.pending().is_empty());
+
+    // 旧版加入方：直接交公钥，当场拿到 4 位核对数字
+    let old = Handshake::new();
+    let old_pub = old.public();
+    let r: serde_json::Value = client
+        .post(format!("{base}/api/pair/request"))
+        .json(&serde_json::json!({
+            "code": CODE, "name": "旧版", "kind": "desktop", "deviceId": "member-device-03",
+            "publicKey": b64.encode(old_pub),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let host_pub = b64.decode(r["hostPublicKey"].as_str().unwrap()).unwrap();
+    let session = old
+        .finish(
+            &host_pub,
+            &crypto::pair_transcript_v1(&old_pub, &host_pub, CODE),
+            crypto::SAS_DIGITS_V1,
+        )
+        .unwrap();
+    assert_eq!(r["sas"].as_str(), Some(session.sas.as_str()));
+    assert_eq!(session.sas.len(), 4);
+    let pending = host.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].sas.as_deref(), Some(session.sas.as_str()));
+
+    // 配对申请的请求体有单独的小上限
+    let res = client
+        .post(format!("{base}/api/pair/request"))
+        .header("content-type", "application/json")
+        .body(vec![b' '; 64 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     drop(server);
 }
 

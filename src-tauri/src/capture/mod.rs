@@ -43,6 +43,11 @@ const GRAB_TIMEOUT: Duration = Duration::from_secs(8);
 /// "截图中"占着、却没有会话（也不在抓屏）超过这么久，就是上一次没收干净（抓屏线程异常退出之类）
 const STUCK_BUSY_AFTER: Duration = Duration::from_secs(15);
 
+/// 录制 / 长截图的线程超过这么久没动（每一拍、每一圈都会报心跳），就是抓屏卡住不返回了：
+/// 强制收掉，不然"截图中"一直占着、之后的热键全被挡掉。比摄像头、录音设备的就绪等待（最多 8 秒）
+/// 和编码收尾排队都长得多
+const WORKER_STALLED_AFTER: Duration = Duration::from_secs(20);
+
 /// 会话还在、遮罩却一块都不在屏幕上超过这么久，就是上一次没收干净（遮罩页面被系统回收、前端异常之类）
 const ORPHAN_SESSION_AFTER: Duration = Duration::from_secs(5);
 
@@ -554,6 +559,17 @@ pub fn test_simulate(app: &AppHandle, what: &str) {
 /// 长截图、录制、录制准备期间遮罩本来就可能不在前面，不动。热键 / 托盘入口调，在 UI 线程上。
 fn recover_if_stuck(app: &AppHandle) {
     let st = state(app);
+    // 录制 / 长截图的线程卡在抓屏里（普通截图的抓屏有 GRAB_TIMEOUT，它们的循环里没有）：
+    // 当作丢掉、收回会话。收会话要排到 UI 线程上，这次热键多半还是被挡掉，下一次就好了
+    if let Some(id) = crate::gif_record::abandon_if_stalled(WORKER_STALLED_AFTER) {
+        end_session(app, id, false);
+        return;
+    }
+    if st.longshot.stalled(WORKER_STALLED_AFTER) {
+        tracing::error!("长截图的采集线程很久没动了（抓屏可能卡住），长截图丢掉、状态收回");
+        longshot::abort(app);
+        return;
+    }
     if !st.capture.is_busy() || st.longshot.is_active() || crate::gif_record::is_active() {
         return;
     }
@@ -708,6 +724,16 @@ pub fn overlay_ready(app: &AppHandle, session_id: u64, monitor: MonitorId) -> Ap
 /// 结束会话：藏遮罩、释放像素、可选地把焦点还给截图前的窗口。
 pub fn end_session(app: &AppHandle, session_id: u64, restore_focus: bool) {
     let st = state(app);
+    // 录制还在录、被收的却是录制所属的会话（遮罩卡死被收、命令行取消之类）：录制跟着丢掉，
+    // 不然遮罩都没了、录制线程还在后台录到时长上限。录制线程自己收会话前已经把 ACTIVE 清掉，
+    // 不会走到这里；录制中开的截图结束（被收的是嵌套那次）也不走这里，会话照常还给录制
+    if crate::gif_record::session_id() == Some(session_id) {
+        tracing::warn!(
+            session = session_id,
+            "录制中录制所属的会话被收掉，录制一起丢掉"
+        );
+        crate::gif_record::cancel();
+    }
     // 录制中开的截图还没结束，录制先结束了：录制的会话收掉就行，遮罩还归这次截图用
     {
         let mut outer = st.capture.outer.lock();
@@ -765,8 +791,15 @@ pub fn end_session(app: &AppHandle, session_id: u64, restore_focus: bool) {
 pub fn cancel_current(app: &AppHandle) {
     if state(app).longshot.is_active() {
         longshot::abort(app);
-    } else if let Some(session) = state(app).capture.current() {
-        end_session(app, session.id, true);
+    } else {
+        // 录制中（含录制中开的截图）：遮罩页面卡死被重载、命令行取消，录制的控制条也没了，
+        // 录制一起丢掉。录制中开的截图先照常结束、会话还给录制，录制线程停下时再把它收掉
+        if crate::gif_record::is_active() {
+            crate::gif_record::cancel();
+        }
+        if let Some(session) = state(app).capture.current() {
+            end_session(app, session.id, true);
+        }
     }
 }
 
@@ -787,6 +820,8 @@ pub enum FinishAction {
     Video,
     /// 录制选区，格式按设置（录制栏里选的 MP4 / GIF / APNG）
     Record,
+    /// 传到图床（设置 → 截图 → 上传），链接写进剪贴板
+    Upload,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -887,7 +922,11 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
         }
         return Ok(());
     }
-    let restore = matches!(meta.action, FinishAction::Copy | FinishAction::Save);
+    // 上传完是要回去粘贴链接的：和复制一样把焦点还给原来的窗口
+    let restore = matches!(
+        meta.action,
+        FinishAction::Copy | FinishAction::Save | FinishAction::Upload
+    );
     end_session(app, session.id, restore);
 
     let image = Arc::new(image);
@@ -981,6 +1020,12 @@ pub(crate) fn perform(
                 },
             );
             add_to_library();
+        }
+        FinishAction::Upload => {
+            // 先进截图库：上传失败了图还在，可以去截图库里再传
+            add_to_library();
+            // 这里是 `finish` 自己开的线程（不在异步运行时上），可以就地等上传完
+            crate::upload::upload_image_blocking(app, &image)?;
         }
         FinishAction::Longshot | FinishAction::Gif | FinishAction::Video | FinishAction::Record => {
         }

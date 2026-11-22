@@ -61,7 +61,8 @@ impl From<reqwest::Error> for AppError {
         } else if err.is_connect() {
             Self::Network("无法连接服务器".into())
         } else {
-            Self::Network(err.to_string())
+            // 不带地址：有的接口把密钥、要翻译的原文放在查询参数里，错误信息会进日志和界面
+            Self::Network(err.without_url().to_string())
         }
     }
 }

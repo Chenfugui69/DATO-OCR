@@ -2,13 +2,17 @@
 
 import { Channel, invoke } from '@tauri-apps/api/core';
 
-import type { AiContext, AppInfo, CaptureIntent, CaptureTables, ChatEvent, ChatRequest, ClipDetail, ClipGroup, ClipPage, ClipQuery, ClipSourceApp, ClipStats, DavDevice, EditorAction, EditorDoc, EngineStatus, FinishAction, FormulaRegions, HotkeyStatus, MailCodeSettings, MailCodesStatus, McpStatus, MediaAccess, MediaKind, RecordEditInfo, OcrJob, RegionStyle, SmartSuggestion, OcrPage, Permissions, PhysicalRect, PinInfo, PinText, RegionRect, ScannedCode, ProviderInfo, RegionTranslation, SecretsStatus, SessionInfo, Settings, ShotPage, SyncStatus, UpdateStatus, ShotQuery, TranslateRequest, TranslateResult, VisualCapabilities,
+import type { AiContext, AppInfo, CaptureIntent, CaptureTables, ChatEvent, ChatRequest, ClipDetail, ClipGroup, ClipPage, ClipQuery, ClipSourceApp, ClipStats, ClipStatus, DavDevice, EditorAction, EditorDoc, EngineStatus, FinishAction, FormulaRegions, HotkeyStatus, MailCodeSettings, MailCodesStatus, McpStatus, MediaAccess, MediaKind, RecordEditInfo, OcrJob, RegionStyle, SmartSuggestion, OcrPage, Permissions, PhysicalRect, PinInfo, PinText, RegionRect, ScannedCode, ProviderInfo, RegionTranslation, SecretsStatus, SessionInfo, Settings, ShotPage, SyncStatus, UpdateStatus, ShotQuery, TranslateRequest, TranslateResult, VisualCapabilities,
   PopItem,
   ClipItem,
   CleanResult,
   StorageTarget,
   StorageUsage,
+  ToastAction,
 } from './types';
+import type { AiChatDetail, AiChatPage, SaveAiChat } from './types';
+import type { GlossaryEntry, GlossaryImportResult, GlossaryInput, NewTranslateHistory, TranslateHistoryItem, TranslateHistoryPage } from './types';
+import type { OcrBatchProgress } from './types';
 
 /** Rust 侧 AppError 的结构化形态。 */
 export class AppError extends Error {
@@ -142,6 +146,8 @@ export const longshot = {
   finish: () => call<void>('longshot_finish'),
   abort: () => call<void>('longshot_abort'),
   undo: () => call<void>('longshot_undo'),
+  /** 自动滚动：开始（true）/ 暂停（false） */
+  autoScroll: (on: boolean) => call<void>('longshot_auto_scroll', { on }),
 };
 
 export const pin = {
@@ -228,7 +234,21 @@ export const clipboard = {
   copyMany: (ids: number[]) => call<void>('clipboard_copy_many', { ids }),
   /** 卡片拖出面板松手：粘贴到松手的位置（面板收起，在那儿点一下再粘贴） */
   dropPaste: (ids: number[]) => call<void>('clipboard_drop_paste', { ids }),
-  query: (query: ClipQuery) => call<ClipPage>('clipboard_query', { query }),
+  // 界面上的列表要看到隐藏内容（打码显示）：后端默认不给（MCP、智能推荐那些后台调用方拿不到），这里显式要
+  query: (query: ClipQuery) => call<ClipPage>('clipboard_query', { query: { includeConcealed: true, ...query } }),
+  /** 暂停记录、顺序粘贴队列的现状（之后听 clipboard-status） */
+  status: () => call<ClipStatus>('clipboard_status'),
+  /** 暂停记录剪贴板：minutes 为 null = 一直暂停到恢复（重启就恢复记录） */
+  pause: (minutes: number | null) => call<void>('clipboard_pause', { minutes }),
+  resume: () => call<void>('clipboard_resume'),
+  /** 顺序粘贴：按顺序排进队列（替换没粘完的），之后每按一次"粘贴队列里的下一条"粘一条 */
+  queueSet: (ids: number[]) => call<number>('clipboard_queue_set', { ids }),
+  queueClear: () => call<void>('clipboard_queue_clear'),
+  /** 常用片段：新建 / 修改（标题空着就取内容第一行）/ 历史里的一条存为片段 / 排序 */
+  snippetCreate: (title: string, text: string) => call<number>('clipboard_snippet_create', { title, text }),
+  snippetUpdate: (id: number, title: string, text: string) => call<void>('clipboard_snippet_update', { id, title, text }),
+  snippetSave: (id: number) => call<number>('clipboard_snippet_save', { id }),
+  snippetReorder: (ids: number[]) => call<void>('clipboard_snippet_reorder', { ids }),
   get: (id: number) => call<ClipDetail>('clipboard_get', { id }),
   stats: () => call<ClipStats>('clipboard_stats'),
   paste: (id: number, plain = false) => call<void>('clipboard_paste', { id, plain }),
@@ -320,6 +340,20 @@ export const ocr = {
   fromClip: (id: number, translate = false) => call<void>('ocr_from_clip', { id, translate }),
 };
 
+/** 批量识字：后端弹文件对话框、排队一个个识别，进度走 `ocr-batch` 事件 */
+export const ocrBatch = {
+  /** 弹原生对话框多选图片 / PDF 并开始；取消了对话框返回 null */
+  pick: () => call<OcrBatchProgress | null>('ocr_batch_pick'),
+  /** 用刚拖进主窗口的文件开始（路径在后端，见 `ocr-batch-drag` 事件） */
+  startDropped: () => call<OcrBatchProgress>('ocr_batch_start_dropped'),
+  status: () => call<OcrBatchProgress | null>('ocr_batch_status'),
+  cancel: () => call<void>('ocr_batch_cancel'),
+  /** 关掉已经结束的那一批 */
+  dismiss: () => call<void>('ocr_batch_dismiss'),
+  /** 导出成一份 .txt / .md（先问存哪），返回存好的路径；取消返回 null */
+  exportAs: (format: 'txt' | 'md') => call<string | null>('ocr_batch_export', { format }),
+};
+
 export const translate = {
   text: (request: TranslateRequest) => call<TranslateResult>('translate_text', { request }),
   providers: () => call<ProviderInfo[]>('translate_providers'),
@@ -337,6 +371,27 @@ export const translate = {
   popupReserve: () => call<number>('translate_popup_reserve'),
   /** 设置页调面板外观时的预览：在主窗口旁边亮出真的面板 / 收起 */
   popupPreview: (show: boolean) => call<void>('translate_popup_preview', { show }),
+};
+
+/** 翻译记录（划词翻译、输入翻译看到的结果）。设置里关了"保存翻译记录"时 save 什么都不存、返回 null */
+export const translateHistory = {
+  save: (record: NewTranslateHistory) => call<number | null>('translate_history_save', { record }),
+  query: (query: { keyword?: string; favoriteOnly?: boolean; offset: number; limit: number }) => call<TranslateHistoryPage>('translate_history_query', { query }),
+  /** 一条的全文（列表里只有预览） */
+  get: (id: number) => call<TranslateHistoryItem>('translate_history_get', { id }),
+  favorite: (id: number, favorite: boolean) => call<void>('translate_history_favorite', { id, favorite }),
+  remove: (ids: number[]) => call<number>('translate_history_delete', { ids }),
+  /** 清空（收藏的留着） */
+  clear: () => call<number>('translate_history_clear'),
+};
+
+/** 术语表：原词 → 固定译法，翻译时对所有翻译源生效 */
+export const glossary = {
+  list: () => call<GlossaryEntry[]>('glossary_list'),
+  save: (entry: GlossaryInput) => call<number>('glossary_save', { entry }),
+  remove: (ids: number[]) => call<number>('glossary_delete', { ids }),
+  /** 粘贴的多行 `原词=译法` 批量导入 */
+  import: (text: string, lang: string, caseSensitive: boolean) => call<GlossaryImportResult>('glossary_import', { text, lang, caseSensitive }),
 };
 
 // ───────────────────────── 系统 ─────────────────────────
@@ -358,6 +413,13 @@ export const ai = {
   setKey: (providerId: string, key: string | null) => call<void>('ai_set_key', { providerId, key }),
   open: (context: Omit<AiContext, 'seq'>) => call<void>('ai_open', { context: { ...context, seq: 0 } }),
   context: () => call<AiContext | null>('ai_context'),
+  /** 对话历史：存一段（整段，每答完一轮一次；设置里关了保存时返回 false）、列表 / 搜索、取一段、改名、删、清空 */
+  historySave: (chat: SaveAiChat) => call<boolean>('ai_history_save', { chat }),
+  historyList: (query: { keyword?: string | null; offset?: number; limit?: number }) => call<AiChatPage>('ai_history_list', { query }),
+  historyGet: (id: string) => call<AiChatDetail>('ai_history_get', { id }),
+  historyRename: (id: string, title: string) => call<void>('ai_history_rename', { id, title }),
+  historyDelete: (ids: string[]) => call<void>('ai_history_delete', { ids }),
+  historyClear: () => call<void>('ai_history_clear'),
 };
 
 export const system = {
@@ -374,6 +436,10 @@ export const system = {
   settings: () => call<Settings>('settings_get'),
   setSettings: (settings: Settings) => call<Settings>('settings_set', { settings }),
   resetSettings: () => call<Settings>('settings_reset'),
+  /** 导出设置（后端弹保存对话框）：返回存好的路径，取消了返回 null */
+  exportSettings: () => call<string | null>('settings_export'),
+  /** 导入设置（后端弹打开对话框、解析校验后应用）：返回应用后的设置，取消了返回 null */
+  importSettings: () => call<Settings | null>('settings_import'),
   visuals: () => call<VisualCapabilities>('visuals_get'),
   hotkeys: () => call<HotkeyStatus[]>('hotkeys_status'),
   suspendHotkeys: () => call<void>('hotkeys_suspend'),
@@ -396,6 +462,10 @@ export const system = {
   mcpRegenerateToken: () => call<McpStatus>('mcp_regenerate_token'),
   quit: () => call<void>('quit_app'),
   hideToast: () => call<void>('toast_hide'),
+  /** 提示条上的按钮：只传动作枚举，做什么由后端决定 */
+  runToastAction: (action: ToastAction) => call<void>('toast_action_run', { action }),
+  /** 带按钮的提示条占的那块（逻辑像素 [x, y, 宽, 高]，相对窗口；null = 没有了），鼠标移进来时窗口才不穿透 */
+  toastHitArea: (rect: [number, number, number, number] | null) => call<void>('toast_hit_area', { rect }),
   /** 右下角的 toast（截图遮罩关掉之后还要提示一句时用） */
   toast: (kind: 'success' | 'info' | 'error', message: string) => call<void>('toast_show', { kind, message }),
   /** 朗读（macOS 系统语音）；平台没做时报 "unsupported" */
@@ -422,4 +492,25 @@ export const system = {
   backdropFade: (visible: boolean, ms: number) => call<void>('window_backdrop_fade', { visible, ms }),
   /** 截图前换好实心底、画完了一帧（见 `useGlassSnapshot`） */
   glassSnapshotReady: () => call<void>('window_glass_snapshot_ready'),
+};
+
+// ───────────────────────── 自动打码 / 截图上传 ─────────────────────────
+
+export const redact = {
+  /** 截图选区里的文字和位置（本屏局部物理坐标） */
+  captureBlocks: (sessionId: number, monitorId: number, rect: PhysicalRect) =>
+    call<import('./types').OcrTextBlock[]>('capture_text_blocks', { sessionId, monitorId, rect }),
+  /** 编辑窗口里那张图的文字和位置（图片像素坐标，认的是不带标注的原图） */
+  editorBlocks: (docId: string) => call<import('./types').OcrTextBlock[]>('editor_text_blocks', { docId }),
+};
+
+export const upload = {
+  /** 上传令牌存了没有：存了给打码后的样子，没存是 null */
+  tokenStatus: () => call<string | null>('upload_token_status'),
+  /** 存 / 清掉上传令牌（进密钥表） */
+  setToken: (value: string | null) => call<void>('upload_token_set', { value }),
+  /** 按已保存的设置传一张小图，返回链接（也复制到了剪贴板） */
+  test: () => call<string>('upload_test'),
+  /** 截图库里的一张传到图床，返回链接（也复制到了剪贴板） */
+  shot: (id: number) => call<string>('library_upload', { id }),
 };

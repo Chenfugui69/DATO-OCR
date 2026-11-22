@@ -1,6 +1,7 @@
 // Rust → 前端事件（名称与 src-tauri/src/events.rs 一致）。
 
-import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { emit, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { useEffect, useRef } from 'react';
 
 import type {
@@ -9,10 +10,13 @@ import type {
   EditorDoc,
   GifProgress,
   GifStateEvent,
+  LongshotAuto,
   LongshotLive,
   LongshotProgress,
   LongshotStateEvent,
   OcrJob,
+  OcrBatchDrag,
+  OcrBatchProgress,
   PaddleDownload,
   PopItem,
   Settings,
@@ -33,6 +37,8 @@ export interface EventMap {
   'longshot-progress': LongshotProgress;
   /** 逐帧：视口伸出长图多少（还没并入的部分） */
   'longshot-live': LongshotLive;
+  /** 长截图自动滚动开了 / 停了 */
+  'longshot-auto': LongshotAuto;
   'gif-state': GifStateEvent;
   'gif-progress': GifProgress;
   /** 录制时按下了一个键（按键显示用）：⌘C、⏎…… */
@@ -54,6 +60,8 @@ export interface EventMap {
   'pin-click-through': boolean;
   'clipboard-changed': ClipChanged;
   'clipboard-panel-show': { style: 'bottom' | 'vertical'; reserve: number };
+  /** 剪贴板暂停 / 恢复记录了、顺序粘贴的队列变了 */
+  'clipboard-status': import('./types').ClipStatus;
   /** 大预览窗口要显示哪一条 */
   'clip-preview': number;
   /** 按住 Shift 的悬浮预览看哪一条（null = 收起） */
@@ -79,14 +87,24 @@ export interface EventMap {
   /** 本地公式识别模型的下载进度 */
   'ocr-latex-download': PaddleDownload;
   'ocr-history-changed': null;
+  /** 批量识字的进度 */
+  'ocr-batch': OcrBatchProgress;
+  /** 往主窗口拖文件：进来 / 离开 / 松手，带能识别的文件个数 */
+  'ocr-batch-drag': OcrBatchDrag;
   toast: ToastPayload;
   navigate: string;
   'translate-request': { text: string; reserve?: number; preview?: boolean; input?: boolean };
   /** 在翻译面板外面按了鼠标；按在面板窗口上时是按下的点（相对窗口，CSS 像素），页面自己看是不是按在面板上 */
   'translate-outside': [number, number] | null;
   'translate-preview-closed': null;
+  /** 翻译记录变了（存了一条、删了、清了） */
+  'translate-history-changed': null;
+  /** 术语表变了 */
+  'glossary-changed': null;
   'selection-button-show': { generation: number; dark: boolean | null; backdrop: string | null };
   'ai-context': AiContext;
+  /** AI 对话历史变了（存了一轮、改名、删除、清理） */
+  'ai-history-changed': null;
   'editor-open': EditorDoc;
   /** 剪辑窗口：又录完一段要剪（这段的 id） */
   'record-edit': number;
@@ -94,8 +112,14 @@ export interface EventMap {
 
 export type EventName = keyof EventMap;
 
+/**
+ * 订阅事件，只收两种：广播的（后端 `emit`、页面 `broadcast`）和点名发给本窗口的（后端 `emit_to(本窗口标签, …)`）。
+ * 不用全局的 `listen`：它的目标是 Any，tauri 投递时 Any 的监听器不看目标（`event/listener.rs` 的
+ * `match_any_or_filter`），发给别的窗口的 `emit_to` 也会收到——几张贴图同时开着时，一张的右键菜单
+ * 选了哪项，别的贴图也跟着执行。挂在本窗口上之后，广播的照样收得到（广播不带过滤条件，所有监听器都算）。
+ */
 export function on<K extends EventName>(name: K, handler: (payload: EventMap[K]) => void): Promise<UnlistenFn> {
-  return listen<EventMap[K]>(name, (e) => handler(e.payload));
+  return getCurrentWebviewWindow().listen<EventMap[K]>(name, (e) => handler(e.payload));
 }
 
 export function broadcast<K extends EventName>(name: K, payload: EventMap[K]): Promise<void> {

@@ -9,6 +9,7 @@
 // 箭头是两头，文字是四个角、按比例缩放字号），Delete 删掉，选中时改颜色 / 粗细直接作用在它身上。
 // 撤销按"操作"回退（加、挪、改、删都算一步），每步前存一份快照。
 
+import { canvasToBlob, context2d, createCanvas } from '@/lib/canvas';
 import {
   constrainAngle,
   constrainSquare,
@@ -1090,8 +1091,8 @@ export class AnnotationEngine {
   async exportLayer(): Promise<{ png: Uint8Array; at: [number, number] } | null> {
     const b = this.contentBounds();
     if (!b) return null;
-    const canvas = new OffscreenCanvas(b.width, b.height);
-    const ctx = canvas.getContext('2d');
+    const canvas = createCanvas(b.width, b.height);
+    const ctx = context2d(canvas);
     if (!ctx) return null;
     ctx.translate(-b.x, -b.y);
     if (this.clip) {
@@ -1100,7 +1101,7 @@ export class AnnotationEngine {
       ctx.clip();
     }
     this.drawAll(ctx, this.visible, false);
-    const blob = await canvas.convertToBlob({ type: 'image/png' });
+    const blob = await canvasToBlob(canvas, 'image/png');
     return { png: new Uint8Array(await blob.arrayBuffer()), at: [b.x, b.y] };
   }
 }

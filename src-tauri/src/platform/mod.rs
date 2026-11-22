@@ -305,6 +305,30 @@ pub fn route_scroll_to(window: WindowHandle) -> AppResult<()> {
     sys::input::route_scroll_to(window)
 }
 
+/// 长截图自动滚动：在屏幕物理坐标 `at` 处发合成滚轮，`delta` 负数 = 往下看（单位见
+/// `SCROLL_UNIT`）。指针在 `region` 里就原地滚；不在时 macOS 只改事件位置、指针不动，
+/// Windows 指针会瞬间挪过去再挪回来（SendInput 只能发给指针下的窗口）。
+pub fn synthesize_scroll(at: (i32, i32), region: PhysicalRect, delta: i32) -> AppResult<()> {
+    sys::input::synthesize_scroll(at, region, delta)
+}
+
+/// 能不能发合成滚轮（macOS 要「辅助功能」权限；`prompt` 为真且没有权限时弹系统授权引导）
+pub fn can_synthesize_scroll(prompt: bool) -> bool {
+    sys::input::can_synthesize_scroll(prompt)
+}
+
+/// 合成滚轮的单位：(一格的量, 一个单位大约滚多少逻辑像素)。Windows 是 WHEEL_DELTA（120 = 一格，
+/// 浏览器里一格约 100 逻辑像素，老程序是三行、更少）；macOS 发的是像素单位（1 = 1 点）
+#[cfg(windows)]
+pub const SCROLL_UNIT: (i32, f64) = (120, 100.0 / 120.0);
+#[cfg(target_os = "macos")]
+pub const SCROLL_UNIT: (i32, f64) = (1, 1.0);
+
+/// 长截图的输入钩子要不要吞掉空格（自动滚动进行中拿它当暂停键）。钩子卸载时自动复位
+pub fn set_longshot_space_capture(on: bool) {
+    sys::hook::set_swallow_space(on);
+}
+
 pub fn cursor_position() -> Option<(i32, i32)> {
     sys::input::cursor_position()
 }
@@ -439,7 +463,11 @@ pub fn build_floating(
     builder: WebviewWindowBuilder<'_, tauri::Wry, AppHandle>,
     kind: FloatingKind,
 ) -> AppResult<WebviewWindow> {
-    sys::effects::build_floating(builder, kind)
+    let window = sys::effects::build_floating(builder, kind)?;
+    // Windows 的背板、留边、窗口区域按窗口句柄记着，窗口销毁时要清掉（毛玻璃面板都是浮层，从这里建）
+    #[cfg(windows)]
+    sys::effects::forget_on_destroy(&window);
+    Ok(window)
 }
 
 /// 这个窗口现在是不是用户正在用的那个（收键盘的那个）。
@@ -678,7 +706,8 @@ pub fn send_copy() -> AppResult<()> {
     sys::input::send_copy()
 }
 
-/// 安装全局鼠标/键盘钩子（长截图用）。Enter/Esc/Backspace 会被吞掉，其余放行。
+/// 安装全局鼠标/键盘钩子（长截图用）。Enter/Esc/Backspace 会被吞掉，空格只在自动滚动时吞
+/// （`set_longshot_space_capture`），其余放行。
 /// 返回的守卫 drop 时卸载钩子。
 pub fn install_input_hook(tx: Sender<HookEvent>) -> AppResult<InputHookGuard> {
     sys::hook::install(tx).map(InputHookGuard)
@@ -781,6 +810,28 @@ pub fn paddle_ocr_supported() -> bool {
 
 pub fn system_ocr(image: &RgbaImage) -> AppResult<Vec<SysOcrLine>> {
     sys::ocr::recognize(image)
+}
+
+/// 打开的 PDF（批量识字用；macOS 是 CoreGraphics，Windows 是 Windows.Data.Pdf）。只在一个线程里用
+pub use sys::pdf::PdfDocument;
+
+/// 打开 PDF。设了打开密码、文件坏了都报错
+pub fn open_pdf(path: &Path) -> AppResult<PdfDocument> {
+    PdfDocument::open(path)
+}
+
+pub fn pdf_page_count(doc: &PdfDocument) -> usize {
+    doc.page_count()
+}
+
+/// 第 `index` 页（从 0 起）显示出来的大小，单位是点（1/72 英寸），页面自带的旋转已经算进去了
+pub fn pdf_page_size(doc: &PdfDocument, index: usize) -> AppResult<(f64, f64)> {
+    doc.page_size(index)
+}
+
+/// 把第 `index` 页（从 0 起）画成 `width`×`height` 的位图（白底）
+pub fn render_pdf_page(doc: &PdfDocument, index: usize, width: u32, height: u32) -> AppResult<RgbaImage> {
+    doc.render_page(index, width, height)
 }
 
 /// 识别图里的二维码 / 条码。macOS 用系统的 Vision（二维码和各种条码都认），Windows 只认二维码。

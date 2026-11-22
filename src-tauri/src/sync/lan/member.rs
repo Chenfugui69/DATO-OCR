@@ -58,6 +58,11 @@ struct PairResponse {
 }
 
 #[derive(Deserialize)]
+struct RevealResponse {
+    sas: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WaitResponse {
     status: String,
@@ -87,8 +92,8 @@ pub async fn find_host(code: &str, port: u16) -> AppResult<(SocketAddr, String)>
     ))
 }
 
-/// 按设备 ID 重新找主机的地址：先 mDNS，找不到再按 `port` 扫本机网段。
-async fn rediscover(host_id: &str, port: u16) -> Option<SocketAddr> {
+/// 按设备 ID 重新找主机的地址：先 mDNS，找不到（且 `scan`）再按 `port` 扫本机网段。
+async fn rediscover(host_id: &str, port: u16, scan_subnet: bool) -> Option<SocketAddr> {
     let id = host_id.to_string();
     let found = tokio::task::spawn_blocking(move || {
         discovery::browse(Duration::from_secs(4), |f| f.device_id == id)
@@ -101,6 +106,9 @@ async fn rediscover(host_id: &str, port: u16) -> Option<SocketAddr> {
         if let Some(addr) = reachable(&client, &f).await {
             return Some(addr);
         }
+    }
+    if !scan_subnet {
+        return None;
     }
     scan(port, |i| i.device_id == host_id).await.map(|(a, _)| a)
 }
@@ -207,6 +215,8 @@ pub async fn pair(
     let code = super::host::normalize_code(code);
     let hs = Handshake::new();
     let my_pub = hs.public();
+    // 先只交公钥的承诺：主机（或冒充主机的人）得先亮出自己的公钥，才看得到本机的。
+    // 不交公钥本体、也不退回旧版的直接交公钥：那样冒充主机的人能看着本机公钥在本地反复换密钥凑核对数字
     let res = client
         .post(format!("http://{addr}/api/pair/request"))
         .timeout(Duration::from_secs(10))
@@ -216,6 +226,47 @@ pub async fn pair(
             "platform": platform,
             "kind": "desktop",
             "deviceId": my_id,
+            "commitment": B64.encode(crypto::pair_commitment(&my_pub)),
+        }))
+        .send()
+        .await?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        // 旧版主机不认承诺，只会说缺少公钥
+        if status == reqwest::StatusCode::BAD_REQUEST && text == "缺少公钥" {
+            return Err(AppError::msg(
+                "主机上的 DATO OCR 版本太旧，先把主机更新到最新版再加入",
+            ));
+        }
+        return Err(AppError::msg(if text.is_empty() {
+            "主机拒绝了申请".to_string()
+        } else {
+            text
+        }));
+    }
+    let resp: PairResponse = res.json().await?;
+    let host_pub = resp
+        .host_public_key
+        .and_then(|k| B64.decode(k).ok())
+        .ok_or_else(|| AppError::msg("主机没有返回公钥"))?;
+    // 这一步就给出核对数字的，是不认承诺的主机（或者有人在冒充）
+    if resp.sas.is_some() {
+        return Err(AppError::msg(
+            "主机的配对方式不对，可能有人在冒充主机，已停止",
+        ));
+    }
+    let session = hs.finish(
+        &host_pub,
+        &crypto::pair_transcript(&my_pub, &host_pub, &code),
+        crypto::SAS_DIGITS,
+    )?;
+    // 拿到了主机公钥，再交出自己的公钥本体
+    let res = client
+        .post(format!("http://{addr}/api/pair/reveal"))
+        .timeout(Duration::from_secs(10))
+        .json(&serde_json::json!({
+            "id": resp.id,
             "publicKey": B64.encode(my_pub),
         }))
         .send()
@@ -228,16 +279,8 @@ pub async fn pair(
             text
         }));
     }
-    let resp: PairResponse = res.json().await?;
-    let host_pub = resp
-        .host_public_key
-        .and_then(|k| B64.decode(k).ok())
-        .ok_or_else(|| AppError::msg("主机没有返回公钥"))?;
-    let session = hs.finish(
-        &host_pub,
-        &crypto::pair_transcript(&my_pub, &host_pub, &code),
-    )?;
-    if resp.sas.as_deref() != Some(session.sas.as_str()) {
+    let revealed: RevealResponse = res.json().await?;
+    if revealed.sas != session.sas {
         return Err(AppError::msg(
             "两边的核对数字对不上，可能有人在冒充主机，已停止",
         ));
@@ -286,22 +329,33 @@ pub struct Member {
     status: Arc<Mutex<MemberStatus>>,
     outbox: Arc<Mutex<VecDeque<SyncRecord>>>,
     wake: Arc<Notify>,
+    kick: Arc<Notify>,
     stop: watch::Sender<bool>,
 }
 
 const OUTBOX_MAX: usize = 20;
+/// 主机推来的一个 SSE 事件最大多少：同步的图片最多 50MB，base64 之后大约 ×1.37，再留点余量。
+/// 超过这个还没凑出一个完整事件，说明对面不对劲，断开重连，别让缓冲无限涨
+const MAX_EVENT_BYTES: usize = 50 * 1024 * 1024 * 14 / 10 + 1024 * 1024;
+/// 主机不在线时，第一次重新找之前等多久；之后每次没找到翻倍，最多 `DISCOVER_MAX`
+const DISCOVER_FIRST: Duration = Duration::from_secs(40);
+const DISCOVER_MAX: Duration = Duration::from_secs(20 * 60);
+/// 前几轮重新找时连本机网段一起扫（254 个地址的并发请求），之后只用 mDNS，除非被叫醒（唤醒 / 用户重连）
+const SCAN_ROUNDS: u32 = 3;
 
 impl Member {
     pub fn start(creds: Credentials, on_record: OnRecord, on_address: OnAddress) -> Self {
         let status = Arc::new(Mutex::new(MemberStatus::default()));
         let outbox = Arc::new(Mutex::new(VecDeque::new()));
         let wake = Arc::new(Notify::new());
+        let kick = Arc::new(Notify::new());
         let (stop, stop_rx) = watch::channel(false);
         let ctx = Ctx {
             creds,
             status: status.clone(),
             outbox: outbox.clone(),
             wake: wake.clone(),
+            kick: kick.clone(),
             on_record,
             on_address,
             client: http_client(),
@@ -311,8 +365,14 @@ impl Member {
             status,
             outbox,
             wake,
+            kick,
             stop,
         }
+    }
+
+    /// 睡眠唤醒、用户手动重连：别等退避了，马上重新找主机（连网段一起扫）
+    pub fn kick(&self) {
+        self.kick.notify_one();
     }
 
     pub fn status(&self) -> MemberStatus {
@@ -342,6 +402,7 @@ struct Ctx {
     status: Arc<Mutex<MemberStatus>>,
     outbox: Arc<Mutex<VecDeque<SyncRecord>>>,
     wake: Arc<Notify>,
+    kick: Arc<Notify>,
     on_record: OnRecord,
     on_address: OnAddress,
     client: reqwest::Client,
@@ -409,21 +470,40 @@ impl Ctx {
 async fn run(ctx: Ctx, mut stop: watch::Receiver<bool>) {
     let mut addr = ctx.creds.address;
     let mut failures = 0u32;
+    // 重新找主机的退避：主机关机 / 不在这个网络时，别每半分钟就 mDNS + 扫一遍网段，一直扫下去
+    let mut lost_rounds = 0u32;
+    let mut next_discover = tokio::time::Instant::now();
+    // 这一轮找的时候要不要扫网段（刚启动、被叫醒时要）
+    let mut thorough = true;
     loop {
         if *stop.borrow() {
             break;
         }
-        if addr.is_none() || failures >= 2 {
-            if let Some(found) = rediscover(
+        if (addr.is_none() || failures >= 2) && tokio::time::Instant::now() >= next_discover {
+            let scan_subnet = thorough || lost_rounds < SCAN_ROUNDS;
+            thorough = false;
+            match rediscover(
                 &ctx.creds.host_id,
                 ctx.creds.address.map_or(discovery::DEFAULT_PORT, |a| a.port()),
+                scan_subnet,
             )
-            .await {
-                if addr != Some(found) {
-                    (ctx.on_address)(found);
+            .await
+            {
+                Some(found) => {
+                    if addr != Some(found) {
+                        (ctx.on_address)(found);
+                    }
+                    addr = Some(found);
+                    failures = 0;
+                    lost_rounds = 0;
                 }
-                addr = Some(found);
-                failures = 0;
+                None => {
+                    lost_rounds = lost_rounds.saturating_add(1);
+                    let delay = DISCOVER_FIRST
+                        .saturating_mul(1u32 << (lost_rounds - 1).min(10))
+                        .min(DISCOVER_MAX);
+                    next_discover = tokio::time::Instant::now() + delay;
+                }
             }
         }
         let result = match addr {
@@ -434,7 +514,12 @@ async fn run(ctx: Ctx, mut stop: watch::Receiver<bool>) {
             break;
         }
         let (error, wait) = match result {
-            Ok(()) => (None, 1),
+            // 连上过（长连接正常结束）：主机在，退避都复位
+            Ok(()) => {
+                failures = 0;
+                lost_rounds = 0;
+                (None, 1)
+            }
             Err(AppError::Msg(m)) if m == "unauthorized" => {
                 (Some("主机已经移除了本机，请重新加入".to_string()), 60)
             }
@@ -447,6 +532,13 @@ async fn run(ctx: Ctx, mut stop: watch::Receiver<bool>) {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
             _ = stop.changed() => {}
+            _ = ctx.kick.notified() => {
+                // 唤醒 / 手动重连：马上重新找，连网段一起扫
+                lost_rounds = 0;
+                next_discover = tokio::time::Instant::now();
+                thorough = true;
+                failures = failures.max(2);
+            }
         }
     }
     ctx.set_status(false, None, None);
@@ -471,16 +563,28 @@ async fn session(ctx: &Ctx, addr: SocketAddr, stop: &mut watch::Receiver<bool>) 
     }
     let mut stream = res.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
+    // `buf` 前面这么多字节已经找过、里面没有事件分隔：大图一块块来时不用每块都从头扫
+    let mut scanned = 0usize;
     loop {
         tokio::select! {
             chunk = stream.next() => {
                 let Some(chunk) = chunk else { return Ok(()) };
                 buf.extend_from_slice(&chunk?);
-                while let Some(end) = find_event_end(&buf) {
+                loop {
+                    // 往回让 3 个字节：分隔符（最长 \r\n\r\n）可能被切在两块中间
+                    let from = scanned.saturating_sub(3);
+                    let Some(end) = find_event_end(&buf[from..]).map(|e| from + e) else {
+                        scanned = buf.len();
+                        break;
+                    };
                     let raw: Vec<u8> = buf.drain(..end).collect();
+                    scanned = 0;
                     let text = String::from_utf8_lossy(&raw);
                     let (event, data) = parse_event(&text);
                     ctx.handle_event(&event, &data);
+                }
+                if buf.len() > MAX_EVENT_BYTES {
+                    return Err(AppError::Network("主机推来的数据大得不正常，断开重连".into()));
                 }
             }
             _ = ctx.wake.notified() => {

@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -29,6 +31,8 @@ pub enum HotkeyAction {
     PinClipboard,
     /// 输入翻译：弹出空的翻译面板，自己打字
     InputTranslate,
+    /// 顺序粘贴：粘贴队列里的下一条
+    PasteNext,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -53,6 +57,7 @@ impl HotkeyAction {
             "ai" => Self::Ai,
             "pinClipboard" => Self::PinClipboard,
             "inputTranslate" => Self::InputTranslate,
+            "pasteNext" => Self::PasteNext,
             _ => return None,
         })
     }
@@ -102,6 +107,7 @@ pub fn dispatch(app: &AppHandle, action: HotkeyAction) {
         ),
         HotkeyAction::PinClipboard => pin_clipboard(app),
         HotkeyAction::InputTranslate => translate::selection::show_input(app),
+        HotkeyAction::PasteNext => clipboard::status::paste_next(app),
     }
 }
 
@@ -117,6 +123,8 @@ pub fn pin_clipboard(app: &AppHandle) {
 
 /// 按当前设置重新注册全部热键。
 pub fn register_all(app: &AppHandle) -> Vec<HotkeyStatus> {
+    // 重新注册了就不再算"暂停中"，暂停时排好的自动恢复作废
+    SUSPENDED.store(0, Ordering::SeqCst);
     let st = state(app);
     let hk = st.settings.read().hotkeys.clone();
     let gs = app.global_shortcut();
@@ -134,6 +142,7 @@ pub fn register_all(app: &AppHandle) -> Vec<HotkeyStatus> {
         (HotkeyAction::Ai, hk.ai),
         (HotkeyAction::PinClipboard, hk.pin_clipboard),
         (HotkeyAction::InputTranslate, hk.input_translate),
+        (HotkeyAction::PasteNext, hk.paste_next),
     ];
     for (action, accel) in wanted {
         let accel = accel.trim().to_string();
@@ -184,7 +193,36 @@ pub fn validate(accel: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// 正在暂停的那一次的编号（0 = 没暂停）。每次暂停换一个新编号，自动恢复只认自己那一次
+static SUSPENDED: AtomicU64 = AtomicU64::new(0);
+static SUSPEND_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 暂停后最多等这么久：录入快捷键的页面没来得及恢复就没了（窗口关了、页面崩了、刷新了），
+/// 不自动恢复的话全部热键一直是注销的，只有重启才好
+const SUSPEND_MAX: Duration = Duration::from_secs(60);
+
 /// 暂停全部热键（录入新快捷键时，避免按下的组合直接触发功能）。
+/// 页面录完会调 `register_all` 恢复；过了 `SUSPEND_MAX` 还没恢复就自己恢复。
 pub fn suspend(app: &AppHandle) {
     let _ = app.global_shortcut().unregister_all();
+    let id = SUSPEND_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    SUSPENDED.store(id, Ordering::SeqCst);
+    let app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("hotkey-resume".into())
+        .spawn(move || {
+            std::thread::sleep(SUSPEND_MAX);
+            // 期间恢复过（编号清零）或者又暂停了一次（编号换了）：不归这次管
+            if SUSPENDED.load(Ordering::SeqCst) != id {
+                return;
+            }
+            // 和设置页恢复时一样在主线程上注册；到了主线程再看一次，排队期间可能已经恢复了
+            let ui = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if SUSPENDED.load(Ordering::SeqCst) == id {
+                    tracing::warn!("热键暂停太久没恢复（录入快捷键的页面可能没了），自动重新注册");
+                    register_all(&ui);
+                }
+            });
+        });
 }

@@ -79,6 +79,14 @@ pub const kVK_Return: i64 = 0x24;
 pub const kVK_Delete: i64 = 0x33;
 pub const kVK_Escape: i64 = 0x35;
 pub const kVK_ANSI_KeypadEnter: i64 = 0x4C;
+pub const kVK_Space: i64 = 0x31;
+/// CGScrollEventUnit：像素（触控板那种，滚多少就是多少点，不按行换算）
+pub const kCGScrollEventUnitPixel: u32 = 0;
+/// 滚轮事件的「滚动阶段」字段（kCGScrollWheelEventScrollPhase）和它的取值
+pub const kCGScrollWheelEventScrollPhase: u32 = 99;
+pub const kCGScrollPhaseBegan: i64 = 1;
+pub const kCGScrollPhaseChanged: i64 = 2;
+pub const kCGScrollPhaseEnded: i64 = 4;
 
 pub type CGEventTapCallBack = unsafe extern "C" fn(
     proxy: CGEventTapProxy,
@@ -194,7 +202,13 @@ extern "C" {
         wheel3: i32,
     ) -> CGEventRef;
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    /// 改事件的位置。滚轮事件按这个位置找窗口，鼠标指针不动
+    pub fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
     pub fn CGEventPost(tap: u32, event: CGEventRef);
+    /// 把鼠标指针挪到某处（不产生鼠标事件）；之后要 `CGAssociateMouseAndMouseCursorPosition(1)`，
+    /// 不然系统会把真鼠标的移动压住一小会儿
+    pub fn CGWarpMouseCursorPosition(position: CGPoint) -> i32;
+    pub fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     pub fn CGEventTapCreate(
         tap: u32,
@@ -212,6 +226,7 @@ extern "C" {
     pub static kCFRunLoopCommonModes: CFStringRef;
     pub static kCFRunLoopDefaultMode: CFStringRef;
     pub static kCFBooleanTrue: CFTypeRef;
+    pub static kCFBooleanFalse: CFTypeRef;
 
     pub fn CFRelease(cf: CFTypeRef);
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;

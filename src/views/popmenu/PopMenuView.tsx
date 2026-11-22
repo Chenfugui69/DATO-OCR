@@ -5,6 +5,12 @@
 import clsx from 'clsx';
 import {
   AppWindow,
+  ArrowDown,
+  ArrowUp,
+  ListOrdered,
+  Pause,
+  Play,
+  TextQuote,
   Bot,
   Camera,
   Check,
@@ -100,6 +106,13 @@ const ICONS: Record<string, LucideIcon> = {
   reveal: FolderOpen,
   link: ExternalLink,
   trash: Trash2,
+  // 剪贴板：常用片段、暂停记录、顺序粘贴（卡片右键菜单、Windows 托盘菜单）
+  snippet: TextQuote,
+  moveUp: ArrowUp,
+  moveDown: ArrowDown,
+  pause: Pause,
+  resume: Play,
+  queue: ListOrdered,
 };
 
 /**

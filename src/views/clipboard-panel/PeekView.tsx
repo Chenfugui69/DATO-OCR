@@ -10,6 +10,7 @@ import { clipboard } from '@/lib/ipc';
 import { assetUrl } from '@/lib/platform';
 
 import { isGifItem } from './ClipCard';
+import { clipDetailPreview, PEEK_MAX_CHARS } from './detail';
 import { OtpBody } from './OtpBody';
 import './peek.css';
 
@@ -20,7 +21,7 @@ export default function PeekView() {
     void clipboard.peekCurrent().then((cur) => cur !== null && setId(cur));
   }, []);
   useEvent('clip-peek', (next) => setId(next));
-  const q = useQuery({ queryKey: ['clip-peek', id], queryFn: () => clipboard.get(id!), enabled: id !== null, staleTime: 30_000 });
+  const q = useQuery({ queryKey: ['clip-peek', id], queryFn: () => clipDetailPreview(id!, PEEK_MAX_CHARS), enabled: id !== null, staleTime: 30_000 });
   const d = id !== null ? q.data : undefined;
   if (!d) return <div className="peek" />;
 

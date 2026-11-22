@@ -549,14 +549,16 @@ fn language_name(code: &str) -> &str {
 
 /// `prompt`：用户自己添加的 AI 翻译可以写自己的提示词（`{to}` `{from}` 换成语言的英文名）；空 = 用内置的。
 /// `key` 为空就不带鉴权头（本机跑的模型服务不要密钥）。
+/// `glossary`：这段原文用到的术语（见 `glossary::prompt_hint`），接在提示词后面；没有就是空的。
 pub async fn openai(
     ctx: &Ctx<'_>,
     base_url: &str,
     model: &str,
     key: &str,
     prompt: &str,
+    glossary: &str,
 ) -> AppResult<Output> {
-    let system = if prompt.trim().is_empty() {
+    let mut system = if prompt.trim().is_empty() {
         format!(
             "You are a translation engine. Translate the user's text into {}.\n\
              Output ONLY the translation, no explanations, no quotes, no markdown.\n\
@@ -571,6 +573,8 @@ pub async fn openai(
             ctx.from.map_or("the source language", language_name),
         )
     };
+    // 用户自己写的提示词也接上：术语表对所有翻译源都生效
+    system.push_str(glossary);
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut request = ctx.client.post(url);
     if !key.is_empty() {

@@ -125,9 +125,11 @@ impl<S: Write> Write for Wire<S> {
 
 impl imap::extensions::idle::SetReadTimeout for Wire<TlsStream<TcpStream>> {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> imap::Result<()> {
+        // 库在 IDLE 等完之后把读超时清成"不限"，紧接着才发 DONE、读收尾的那一行。服务器那时候
+        // 不回（连接半死），这一读就永远卡住，线程连"被叫停"都看不到。所以"不限"一律换成平常的超时
         self.inner
             .get_ref()
-            .set_read_timeout(timeout)
+            .set_read_timeout(Some(timeout.unwrap_or(IO_TIMEOUT)))
             .map_err(imap::Error::Io)
     }
 }
@@ -266,6 +268,8 @@ pub fn reconfigure(app: &AppHandle) {
             let app = app.clone();
             let _ = std::thread::Builder::new()
                 .name("otp-mail".into())
+                // 解析邮件（mailparse 递归拆多段）和 TLS 都吃栈，默认 2MB 不够稳，给足
+                .stack_size(8 * 1024 * 1024)
                 .spawn(move || run(&app, generation, &endpoint, &cfg.address, &password));
         }
     }
@@ -299,9 +303,20 @@ pub fn test(
         .ok_or_else(|| AppError::msg("还没填邮箱密码"))?;
     let endpoint = endpoint(cfg)?;
     let (mut session, _socket) = connect(&endpoint, cfg.address.trim(), &password)?;
-    let opened = session.examine("INBOX").map_err(|e| explain(&e, &endpoint));
-    let _ = session.logout();
-    opened.map(|_| ())
+    match session.examine("INBOX") {
+        Ok(_) => {
+            let _ = session.logout();
+            Ok(())
+        }
+        Err(e) => {
+            // 服务器正常回了 NO / BAD：会话还是好的，可以礼貌地登出。别的错（超时、断线、回应读了一半）
+            // 之后连接上还留着没读走的旧回应，再发 LOGOUT 会读到旧标签、撞上库里的断言，直接丢掉连接
+            if server_refused(&e) {
+                let _ = session.logout();
+            }
+            Err(explain(&e, &endpoint))
+        }
+    }
 }
 
 fn run(app: &AppHandle, generation: u64, endpoint: &Endpoint, user: &str, password: &str) {
@@ -364,10 +379,13 @@ fn watch(
         Some(_) => check_new(app, &mut session, seen).map_err(fail)?,
         None => *seen = Some(newest),
     }
-    let idle = session
-        .capabilities()
-        .map(|caps| caps.has_str("IDLE"))
-        .unwrap_or(false);
+    // 服务器回 NO / BAD 就当不支持 IDLE；别的错说明连接已经不可靠（可能有回应没读完），
+    // 不能再在这条会话上发命令，交给外面重连
+    let idle = match session.capabilities() {
+        Ok(caps) => caps.has_str("IDLE"),
+        Err(e) if server_refused(&e) => false,
+        Err(e) => return Err(fail(e)),
+    };
     tracing::info!(host = %endpoint.host, idle, "邮箱已连上，等新邮件");
     set_status(generation, Status::Connected);
 
@@ -447,10 +465,12 @@ fn connect(endpoint: &Endpoint, user: &str, password: &str) -> AppResult<(Sessio
         other => explain(&other, endpoint),
     })?;
     // 网易的邮箱要求客户端先报上名字（ID 命令），不报的话打开收件箱时会被当成"不安全的登录"拒绝
-    let wants_id = session
-        .capabilities()
-        .map(|caps| caps.has_str("ID"))
-        .unwrap_or(false);
+    // 同 `watch` 里问 IDLE：NO / BAD 之外的错不能接着用这条会话，否则下一条命令读到旧标签会崩
+    let wants_id = match session.capabilities() {
+        Ok(caps) => caps.has_str("ID"),
+        Err(e) if server_refused(&e) => false,
+        Err(e) => return Err(explain(&e, endpoint)),
+    };
     if wants_id {
         let id = format!(
             "ID (\"name\" \"DATO OCR\" \"version\" \"{}\")",
@@ -459,11 +479,22 @@ fn connect(endpoint: &Endpoint, user: &str, password: &str) -> AppResult<(Sessio
         filter.store(true, Ordering::SeqCst);
         let sent = session.run_command_and_read_response(id);
         filter.store(false, Ordering::SeqCst);
-        if let Err(err) = sent {
-            tracing::debug!("邮箱 ID 命令没成功（不影响收信）：{err}");
+        match sent {
+            Ok(_) => {}
+            Err(err) if server_refused(&err) => {
+                tracing::debug!("邮箱 ID 命令没成功（不影响收信）：{err}");
+            }
+            // 回应没读完就出错了，连接上残留的回应会让下一条命令对不上标签：这条会话不要了
+            Err(err) => return Err(explain(&err, endpoint)),
         }
     }
     Ok((session, socket))
+}
+
+/// 服务器正常拒绝（回了带标签的 NO / BAD）：这条命令的回应已经完整读走，会话还能接着用。
+/// 其余的错（超时、断线、解析失败）都可能把回应留了一半在连接里
+fn server_refused(err: &imap::Error) -> bool {
+    matches!(err, imap::Error::No(_) | imap::Error::Bad(_))
 }
 
 /// STARTTLS 明文的那一小段自己说：读问候、发 STARTTLS、等它回 OK。一个字节一个字节地读，

@@ -16,6 +16,7 @@ import { Tooltip } from '@/ui/overlays';
 import type { ClipItem } from '@/lib/types';
 
 import { highlightCode, looksLikeCode } from './codeText';
+import { ConcealedBody, RevealButton } from './Concealed';
 import { DeviceIcon, isDeviceKind } from './DeviceIcon';
 import { OtpBody } from './OtpBody';
 import { tableOf } from './tablePreview';
@@ -315,6 +316,8 @@ export const ClipCard = memo(function ClipCard({
   const text = item.preview ?? '';
   const gif = isGifItem(item);
   const [hover, setHover] = useState(false);
+  /** 隐藏内容：按住眼睛按钮的这一会儿显示原文 */
+  const [revealed, setRevealed] = useState(false);
   let body: React.ReactNode;
   let detail: string | null = null;
   let colorStyle: React.CSSProperties | undefined;
@@ -400,6 +403,14 @@ export const ClipCard = memo(function ClipCard({
     }
   }
 
+  // 隐藏内容（密码管理器复制的）：没按住眼睛时内容一律换成圆点，字数、尺寸也不露
+  const masked = item.concealed && !revealed;
+  if (masked) {
+    body = <ConcealedBody variant={layout} />;
+    detail = null;
+    colorStyle = undefined;
+  }
+
   const app = (
     <>
       {item.sourceIcon ? <img className="clip-card__app" src={assetUrl(item.sourceIcon)} alt="" draggable={false} /> : <span className="clip-card__app clip-card__app--blank" />}
@@ -428,7 +439,9 @@ export const ClipCard = memo(function ClipCard({
   // 从别的设备同步来的：右上角是设备图标，底栏的来源是那台设备的名字
   const TypeIcon = item.remote ? MonitorSmartphone : gif ? GifIcon : (TYPE_ICON[item.type] ?? Type);
   const headTint = board?.color ?? tint;
-  const typeLabel = gif ? t('clip.gif') : t(`clip.type.${item.type}`);
+  const typeLabel = item.concealed ? t('clip.concealed') : gif ? t('clip.gif') : t(`clip.type.${item.type}`);
+  // 片段的标题栏写片段的标题；分组里写卡片的名字（备注）
+  const headTitle = item.snippet ? item.snippetTitle || typeLabel : board ? item.note || typeLabel : typeLabel;
 
   return (
     <div
@@ -439,17 +452,18 @@ export const ClipCard = memo(function ClipCard({
         selected && 'clip-card--selected',
         flashing && 'clip-card--flash',
         suggested && 'clip-card--suggested',
-        fullBleed && 'clip-card--bleed',
-        fit?.cover && 'clip-card--fill',
-        fit?.underLabel && 'clip-card--onimage',
-        code && 'clip-card--code',
+        !masked && fullBleed && 'clip-card--bleed',
+        !masked && fit?.cover && 'clip-card--fill',
+        !masked && fit?.underLabel && 'clip-card--onimage',
+        item.concealed && 'clip-card--concealed',
+        !masked && code && 'clip-card--code',
         pickMode && 'clip-card--pickmode',
         picked && 'clip-card--picked',
         dragging && 'clip-card--dragging',
         // 文字、代码一直排到卡片底，字数浮在渐隐的最后几行上（Paste 的做法），不单独占一条底栏
-        layout === 'card' && item.type === 'text' && 'clip-card--flow',
+        layout === 'card' && item.type === 'text' && !masked && 'clip-card--flow',
       )}
-      style={headTint && item.type !== 'color' ? ({ ...colorStyle, '--clip-tint': headTint } as React.CSSProperties) : colorStyle}
+      style={headTint && (item.type !== 'color' || masked) ? ({ ...colorStyle, '--clip-tint': headTint } as React.CSSProperties) : colorStyle}
       data-clip-id={item.id}
       onMouseEnter={() => {
         if (gif) setHover(true);
@@ -489,7 +503,7 @@ export const ClipCard = memo(function ClipCard({
           <div className={clsx('clip-card__head', board && 'clip-card__head--board')}>
             <div className="clip-card__title">
               <span className="clip-card__type cn-truncate">
-                {board ? item.note || typeLabel : typeLabel}
+                {headTitle}
                 {marks}
               </span>
               {!board && time}
@@ -514,8 +528,9 @@ export const ClipCard = memo(function ClipCard({
             )}
           </div>
           <div className="clip-card__body">{body}</div>
-          {/* 快捷操作：标题栏底边正中，悬停才出来（不盖在图片、文字上） */}
-          {onAction && actionsFor(item).length > 0 && (
+          {item.concealed && <RevealButton className="clip-card__reveal" onReveal={setRevealed} />}
+          {/* 快捷操作：标题栏底边正中，悬停才出来（不盖在图片、文字上）。隐藏内容不给（翻译、问 AI 会把密码发出去） */}
+          {onAction && !item.concealed && actionsFor(item).length > 0 && (
             // 按钮自己处理点击：不能冒到卡片上变成"选中 / 粘贴"
             <div className="clip-card__actions" onMouseDown={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
               {actionsFor(item).map((a) => {
@@ -555,6 +570,7 @@ export const ClipCard = memo(function ClipCard({
       ) : (
         <>
           <div className="clip-card__body">{body}</div>
+          {item.concealed && <RevealButton className="clip-card__reveal" onReveal={setRevealed} />}
           <div className="clip-card__foot">
             {app}
             {marks}

@@ -21,11 +21,18 @@ import { ProviderLogo } from './ProviderLogo';
 
 export const LANGS = ['zh', 'zh-TW', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'ru', 'pt', 'it', 'ar', 'th', 'vi'];
 
-type State = { loading: boolean; result: TranslateResult | null; error: string | null };
+/** `source`：这个结果是哪段原文翻出来的（打字时结果可能比原文晚一拍，存翻译记录要配对） */
+type State = { loading: boolean; result: TranslateResult | null; error: string | null; source: string };
+
+/**
+ * 看到了 / 复制了一个翻译结果（划词面板、输入翻译拿来存翻译记录）。多源时报的是排得最靠前、已经出来的那个。
+ * 识字窗口里的翻译不传，不存记录
+ */
+export type ResultListener = (source: string, result: TranslateResult, event: 'shown' | 'copied') => void;
 
 /** 发一次翻译请求，文字或语言变了自动重翻（等用户停手 350ms，识字结果可能正在被编辑）。 */
 function useTranslate(text: string, from: string, to: string, provider: string) {
-  const [state, setState] = useState<State>({ loading: false, result: null, error: null });
+  const [state, setState] = useState<State>({ loading: false, result: null, error: null, source: '' });
   const seq = useRef(0);
   const run = useCallback(async () => {
     if (!text.trim()) return;
@@ -33,9 +40,9 @@ function useTranslate(text: string, from: string, to: string, provider: string) 
     setState((s) => ({ ...s, loading: true, error: null }));
     try {
       const result = await translate.text({ text, from, to, provider });
-      if (id === seq.current) setState({ loading: false, result, error: null });
+      if (id === seq.current) setState({ loading: false, result, error: null, source: text });
     } catch (err) {
-      if (id === seq.current) setState({ loading: false, result: null, error: err instanceof Error ? err.message : String(err) });
+      if (id === seq.current) setState({ loading: false, result: null, error: err instanceof Error ? err.message : String(err), source: text });
     }
   }, [text, from, to, provider]);
   useEffect(() => {
@@ -77,15 +84,35 @@ export function TranslateBox({
   compact = false,
   actions,
   fontSize,
+  onResult,
 }: {
   text: string;
   compact?: boolean;
   /** 语言那一行右侧的按钮（划词面板放"问 AI"和关闭） */
   actions?: ReactNode;
   fontSize?: number;
+  onResult?: ResultListener;
 }) {
   const { t } = useTranslation();
   const settings = useSettings();
+  // 各张卡片的结果（第几张 → 哪段原文、结果），挑当前原文里排得最靠前的那张报出去
+  const listener = useRef(onResult);
+  listener.current = onResult;
+  const textRef = useRef(text);
+  textRef.current = text;
+  const results = useRef(new Map<number, { source: string; result: TranslateResult }>());
+  const lastBest = useRef<TranslateResult | null>(null);
+  const report = useCallback((index: number, source: string, result: TranslateResult) => {
+    results.current.set(index, { source, result });
+    if (!listener.current || source !== textRef.current) return;
+    let best: [number, TranslateResult] | null = null;
+    for (const [i, r] of results.current) if (r.source === source && (!best || i < best[0])) best = [i, r.result];
+    if (best && best[1] !== lastBest.current) {
+      lastBest.current = best[1];
+      listener.current(source, best[1], 'shown');
+    }
+  }, []);
+  const reportCopy = useCallback((source: string, result: TranslateResult) => listener.current?.(source, result, 'copied'), []);
   const [from, setFrom] = useState('auto');
   const [to, setTo] = useState('auto');
   const [detected, setDetected] = useState<{ from: string; to: string } | null>(null);
@@ -115,11 +142,22 @@ export function TranslateBox({
       {multi ? (
         <div className="tr-box__cards">
           {active.map((p, i) => (
-            <ProviderCard key={p.id} index={i} text={text} from={from} to={to} provider={p} primary={i === 0} onDetected={i === 0 ? setDetected : undefined} />
+            <ProviderCard
+              key={p.id}
+              index={i}
+              text={text}
+              from={from}
+              to={to}
+              provider={p}
+              primary={i === 0}
+              onDetected={i === 0 ? setDetected : undefined}
+              onReport={report}
+              onCopied={reportCopy}
+            />
           ))}
         </div>
       ) : (
-        <SingleResult text={text} from={from} to={to} providers={active} compact={compact} onDetected={setDetected} />
+        <SingleResult text={text} from={from} to={to} providers={active} compact={compact} onDetected={setDetected} onReport={report} onCopied={reportCopy} />
       )}
     </div>
   );
@@ -133,6 +171,8 @@ function ProviderCard({
   provider,
   primary,
   onDetected,
+  onReport,
+  onCopied,
 }: {
   /** 第几张：入场时一张接一张地出来 */
   index: number;
@@ -142,9 +182,14 @@ function ProviderCard({
   provider: ProviderInfo;
   primary: boolean;
   onDetected?: (d: { from: string; to: string }) => void;
+  onReport: (index: number, source: string, result: TranslateResult) => void;
+  onCopied: (source: string, result: TranslateResult) => void;
 }) {
   const { t } = useTranslation();
-  const { loading, result, error, run } = useTranslate(text, from, to, provider.id);
+  const { loading, result, error, run, source } = useTranslate(text, from, to, provider.id);
+  useEffect(() => {
+    if (result) onReport(index, source, result);
+  }, [result, source, index, onReport]);
   const [collapsed, setCollapsed] = useState(() => loadCollapsed().has(provider.id));
   useEffect(() => {
     if (result) onDetected?.({ from: result.from, to: result.to });
@@ -195,6 +240,7 @@ function ProviderCard({
               if (!result) return;
               copyText(result.text, t('translate.copied'));
               setCopied(true);
+              onCopied(source, result);
             }}
           />
         </span>
@@ -225,6 +271,8 @@ function SingleResult({
   providers,
   compact,
   onDetected,
+  onReport,
+  onCopied,
 }: {
   text: string;
   from: string;
@@ -232,10 +280,15 @@ function SingleResult({
   providers: ProviderInfo[];
   compact: boolean;
   onDetected: (d: { from: string; to: string }) => void;
+  onReport: (index: number, source: string, result: TranslateResult) => void;
+  onCopied: (source: string, result: TranslateResult) => void;
 }) {
   const { t } = useTranslation();
   const [provider, setProvider] = useState('auto');
-  const { loading, result, error, run } = useTranslate(text, from, to, provider);
+  const { loading, result, error, run, source } = useTranslate(text, from, to, provider);
+  useEffect(() => {
+    if (result) onReport(0, source, result);
+  }, [result, source, onReport]);
   useEffect(() => {
     if (result) onDetected({ from: result.from, to: result.to });
   }, [result, onDetected]);
@@ -275,7 +328,16 @@ function SingleResult({
           />
         )}
         <SpeakButton text={result?.text ?? ''} lang={result?.to} />
-        <Button size="sm" icon={Copy} disabled={!result} onClick={() => result && copyText(result.text, t('translate.copied'))}>
+        <Button
+          size="sm"
+          icon={Copy}
+          disabled={!result}
+          onClick={() => {
+            if (!result) return;
+            copyText(result.text, t('translate.copied'));
+            onCopied(source, result);
+          }}
+        >
           {t('translate.copy')}
         </Button>
       </div>

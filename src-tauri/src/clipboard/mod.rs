@@ -3,7 +3,8 @@
 //! 采集链路：平台监听线程（同步取来源应用 + 读全部格式）→ channel → 本模块的入库线程
 //! （分类、去重、存图、缩略图、来源图标）→ 数据库 → `clipboard-changed` 事件。
 //!
-//! 默认**全量记录**（铁律 6）：隐私标记、黑名单两道开关都默认关闭。
+//! 默认**全量记录**（铁律 6）：黑名单默认关闭；应用标了"别记"的（密码管理器）默认也记，
+//! 但记成"隐藏内容"（打码、不同步、不给 MCP / AI、不进搜索、到时自动删，见 `privacy_mode`）。
 
 mod app_colors;
 pub mod ghost;
@@ -12,10 +13,13 @@ pub mod peek;
 pub mod preview;
 pub mod smart;
 mod smart_words;
+pub mod snippets;
+pub mod status;
 
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -49,9 +53,12 @@ pub struct ClipboardService {
 #[derive(Default)]
 struct IgnoreState {
     ranges: VecDeque<IgnoreRange>,
+    /// 给每段区间发的编号（收尾时按编号找自己那段）
+    next_token: u64,
 }
 
 struct IgnoreRange {
+    token: u64,
     start: u32,
     /// None：正在写，终点还没拿到，入库线程遇到这段之后的变化要等
     end: Option<u32>,
@@ -107,9 +114,8 @@ fn swallow_echo(app: &AppHandle, snap: &ClipboardSnapshot) -> bool {
     drop(echo);
     tracing::debug!("划词翻译的剪贴板回声，不记录并恢复原内容");
     if let Some(backup) = backup {
-        begin_ignore(app);
+        let _ignore = IgnoreGuard::begin(app);
         platform::clipboard_restore(backup);
-        end_ignore(app);
     }
     true
 }
@@ -121,60 +127,204 @@ pub struct ClipChanged {
     pub is_new: bool,
 }
 
+/// 监听线程读剪贴板时要问设置（`want_images`），它拿不到 AppHandle，启动时存一份
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// 剪贴板图片的像素上限（8000 万像素，解成 RGBA 约 320MB）。超过的不解码、不记：
+/// 一张超大图解码、算哈希、编码、缩略图要好几份整图内存，release 下分配失败就是直接崩
+pub(crate) const MAX_IMAGE_PIXELS: u64 = 80_000_000;
+
+/// 宽高在像素上限以内
+pub(crate) fn image_size_ok(width: u64, height: u64) -> bool {
+    let ok = width.saturating_mul(height) <= MAX_IMAGE_PIXELS;
+    if !ok {
+        tracing::info!(width, height, "剪贴板图片太大，不解码");
+    }
+    ok
+}
+
+/// 编码过的图片（PNG / JPEG / BMP）只读文件头里的宽高，看能不能解。读不出宽高的交给解码器自己判断
+pub(crate) fn encoded_image_ok(bytes: &[u8]) -> bool {
+    match image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+    {
+        Some((w, h)) => image_size_ok(u64::from(w), u64::from(h)),
+        None => true,
+    }
+}
+
+/// 监听线程读到一次变化时先问这里：图片格式要不要读、要不要解码。
+/// 剪贴板历史关着、暂停着、或者应用标记了"别记"且设置是"不记"时，反正不会记，不读图片
+/// （读图片是监听线程最费内存、最费时的一步）。文字照读：划词翻译的回声判断要用。
+pub(crate) fn want_images(privacy_flagged: bool) -> bool {
+    if status::is_paused() {
+        return false;
+    }
+    let Some(app) = APP.get() else {
+        return true;
+    };
+    let st = state(app);
+    let settings = st.settings.read();
+    let c = &settings.clipboard;
+    c.enabled && !(privacy_flagged && c.privacy_mode == "skip")
+}
+
+/// 监听线程 → 入库线程的快照队列。平台监听给的是无界 channel，入库线程慢下来（等忽略区间、
+/// 写盘）时快照会一直堆着，每份可能带一整张解好的图。这里转一道：转发线程只管收，立刻放进
+/// 这个有上限的队列；排队的图片超过 `QUEUE_MAX_IMAGES` 张就丢掉最老的那张，总数超过
+/// `QUEUE_MAX` 就丢最老的。
+static QUEUE: Mutex<VecDeque<ClipboardSnapshot>> = Mutex::new(VecDeque::new());
+static QUEUE_READY: parking_lot::Condvar = parking_lot::Condvar::new();
+const QUEUE_MAX: usize = 32;
+const QUEUE_MAX_IMAGES: usize = 2;
+
+fn enqueue(snap: ClipboardSnapshot) {
+    let mut q = QUEUE.lock();
+    if snap.image.is_some() && q.iter().filter(|s| s.image.is_some()).count() >= QUEUE_MAX_IMAGES {
+        if let Some(pos) = q.iter().position(|s| s.image.is_some()) {
+            tracing::info!("剪贴板图片来得太快，丢掉排队中最老的一张");
+            q.remove(pos);
+        }
+    }
+    if q.len() >= QUEUE_MAX {
+        tracing::info!("剪贴板变化来得太快，丢掉排队中最老的一次");
+        q.pop_front();
+    }
+    q.push_back(snap);
+    QUEUE_READY.notify_one();
+}
+
+fn dequeue() -> ClipboardSnapshot {
+    let mut q = QUEUE.lock();
+    loop {
+        if let Some(snap) = q.pop_front() {
+            return snap;
+        }
+        QUEUE_READY.wait(&mut q);
+    }
+}
+
 pub fn start(app: &AppHandle) {
     let st = state(app);
     if st.clipboard.started.swap(true, Ordering::SeqCst) {
         return;
     }
+    let _ = APP.set(app.clone());
     let (tx, rx) = std::sync::mpsc::channel::<ClipboardSnapshot>();
     if let Err(err) = platform::start_clipboard_listener(tx) {
         tracing::error!("剪贴板监听启动失败：{err}");
         return;
     }
+    let _ = std::thread::Builder::new()
+        .name("clipboard-forward".into())
+        .spawn(move || {
+            for snapshot in rx {
+                enqueue(snapshot);
+            }
+        });
+    // 隐藏内容（密码）到时间自动删：低频地扫一下（走 idx_clip_concealed 部分索引，没有隐藏内容时几乎不花时间）。
+    // 一启动先扫一次：上次退出前留下的、已经过期的不等下一轮
+    let sweeper = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("clipboard-conceal-expire".into())
+        .spawn(move || loop {
+            sweep_concealed(&sweeper);
+            std::thread::sleep(CONCEAL_CHECK);
+        });
     let app = app.clone();
     let _ = std::thread::Builder::new()
         .name("clipboard-ingest".into())
-        .spawn(move || {
-            for snapshot in rx {
-                if let Err(err) = ingest(&app, snapshot) {
-                    tracing::warn!("剪贴板入库失败：{err}");
-                }
+        .spawn(move || loop {
+            let snapshot = dequeue();
+            if let Err(err) = ingest(&app, snapshot) {
+                tracing::warn!("剪贴板入库失败：{err}");
             }
         });
+}
+
+/// 多久扫一次到期的隐藏内容：最短的档是 1 分钟，晚个十几秒删不碍事
+const CONCEAL_CHECK: Duration = Duration::from_secs(20);
+
+fn sweep_concealed(app: &AppHandle) {
+    let mins = state(app).settings.read().clipboard.privacy_expire_mins;
+    if mins == 0 {
+        return;
+    }
+    let before = crate::storage::now_ms() - i64::from(mins) * 60_000;
+    match state(app).db.with(|c| repo::expired_concealed_ids(c, before)) {
+        Ok(ids) if !ids.is_empty() => {
+            tracing::debug!(count = ids.len(), "删除到期的隐藏内容");
+            if let Err(err) = delete(app, &ids) {
+                tracing::warn!("删除到期的隐藏内容失败：{err}");
+            }
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!("查到期的隐藏内容失败：{err}"),
+    }
 }
 
 /// DATO OCR 自己写剪贴板（粘贴回填、划词翻译恢复…）。这次变化不进历史；
 /// `touch` 给了的话让那条已有记录冒泡到最前（规格 05 §3.4 决定）。
 pub fn write_own(app: &AppHandle, payload: &ClipboardPayload, touch: Option<i64>) -> AppResult<()> {
-    begin_ignore(app);
+    let token = begin_range(app);
     let result = platform::clipboard_write(payload);
-    finish_ignore(app, touch);
+    finish_ignore(app, token, touch);
     result
 }
 
-/// 模拟 Ctrl+C / 恢复备份这类"拿不到确切写入时机"的操作：先 begin（入库线程遇到新
-/// 变化会等待），操作完成后 end（把当前序列号记为这段的终点）。两者成对、不嵌套。
-pub fn begin_ignore(app: &AppHandle) {
+/// 模拟 Ctrl+C / 恢复备份这类"拿不到确切写入时机"的操作：开始前 `begin`（入库线程遇到新
+/// 变化会等待），操作完成后守卫丢掉时把当前序列号记为这段的终点。
+///
+/// 用守卫而不是成对的 begin / end：中间 `?` 提前返回（比如模拟按键失败）也一定收尾，
+/// 不然这段区间一直开着，之后每次复制入库线程都要白等一秒。每段按自己的编号收尾，
+/// 几段同时开着（划词翻译晚到的复制还在盯、又有一次粘贴回填）也不会收错。
+pub struct IgnoreGuard {
+    app: AppHandle,
+    token: u64,
+}
+
+impl IgnoreGuard {
+    pub fn begin(app: &AppHandle) -> Self {
+        Self {
+            app: app.clone(),
+            token: begin_range(app),
+        }
+    }
+}
+
+impl Drop for IgnoreGuard {
+    fn drop(&mut self) {
+        finish_ignore(&self.app, self.token, None);
+    }
+}
+
+fn begin_range(app: &AppHandle) -> u64 {
     let st = state(app);
     let mut ig = st.clipboard.ignore.lock();
-    ig.ranges
-        .retain(|r| r.end.is_none() || r.at.elapsed() < IGNORE_TTL);
+    // 开着的区间也按 TTL 过期（兜底）：万一哪条路径没收尾，不至于让入库线程永远对它等待
+    ig.ranges.retain(|r| r.at.elapsed() < IGNORE_TTL);
+    ig.next_token = ig.next_token.wrapping_add(1);
+    let token = ig.next_token;
     ig.ranges.push_back(IgnoreRange {
+        token,
         start: platform::clipboard_sequence(),
         end: None,
         touch: None,
         at: Instant::now(),
     });
+    token
 }
 
-pub fn end_ignore(app: &AppHandle) {
-    finish_ignore(app, None);
-}
-
-fn finish_ignore(app: &AppHandle, touch: Option<i64>) {
+fn finish_ignore(app: &AppHandle, token: u64, touch: Option<i64>) {
     let st = state(app);
     let mut ig = st.clipboard.ignore.lock();
-    if let Some(range) = ig.ranges.iter_mut().rev().find(|r| r.end.is_none()) {
+    if let Some(range) = ig
+        .ranges
+        .iter_mut()
+        .find(|r| r.token == token && r.end.is_none())
+    {
         range.end = Some(platform::clipboard_sequence());
         range.touch = touch;
     }
@@ -187,20 +337,22 @@ fn should_ignore(app: &AppHandle, sequence: u32) -> Option<Option<i64>> {
     for _ in 0..200 {
         {
             let ig = st.clipboard.ignore.lock();
-            // 有一段还没拿到终点、而这次变化在它起点之后：可能就是它，等它写完再判断
-            let waiting = ig
-                .ranges
-                .iter()
-                .any(|r| r.end.is_none() && sequence > r.start);
+            // 已经收尾的某一段正好包含它：就是自己造成的，不用再等别的还开着的段
+            // （划词翻译盯晚到的复制时会开着一段一秒多，这期间的粘贴回填不该跟着干等）
+            let closed = ig.ranges.iter().find(|r| {
+                r.end
+                    .is_some_and(|end| sequence > r.start && sequence <= end)
+            });
+            if let Some(r) = closed {
+                return Some(r.touch);
+            }
+            // 有一段还没拿到终点、而这次变化在它起点之后：可能就是它，等它写完再判断。
+            // 开了太久的不算（没收尾的兜底，见 begin_range）
+            let waiting = ig.ranges.iter().any(|r| {
+                r.end.is_none() && sequence > r.start && r.at.elapsed() < IGNORE_TTL
+            });
             if !waiting {
-                return ig
-                    .ranges
-                    .iter()
-                    .find(|r| {
-                        r.end
-                            .is_some_and(|end| sequence > r.start && sequence <= end)
-                    })
-                    .map(|r| r.touch);
+                return None;
             }
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -254,7 +406,7 @@ fn blacklisted(settings: &ClipboardSettings, snapshot: &ClipboardSnapshot) -> bo
     settings.blacklist.contains(&exe)
 }
 
-fn ingest(app: &AppHandle, snap: ClipboardSnapshot) -> AppResult<()> {
+fn ingest(app: &AppHandle, mut snap: ClipboardSnapshot) -> AppResult<()> {
     if let Some(touch) = should_ignore(app, snap.sequence) {
         if let Some(id) = touch {
             let st = state(app);
@@ -266,12 +418,19 @@ fn ingest(app: &AppHandle, snap: ClipboardSnapshot) -> AppResult<()> {
     if swallow_echo(app, &snap) {
         return Ok(());
     }
+    // 暂停记录中（托盘菜单 / 面板里点的）：这次复制直接丢掉，不入库、不同步
+    if status::is_paused() {
+        tracing::debug!("剪贴板记录暂停中，跳过");
+        return Ok(());
+    }
     let st = state(app);
     let settings = st.settings.read().clipboard.clone();
     if !settings.enabled || snap.is_empty() {
         return Ok(());
     }
-    if settings.respect_privacy_flag && snap.privacy_flagged {
+    // 应用标了"别记"（密码管理器）：按设置不记 / 记成隐藏内容 / 照常记
+    let concealed = snap.privacy_flagged && settings.privacy_mode == "protect";
+    if snap.privacy_flagged && settings.privacy_mode == "skip" {
         tracing::debug!("应用标记了不记录，跳过");
         return Ok(());
     }
@@ -280,12 +439,24 @@ fn ingest(app: &AppHandle, snap: ClipboardSnapshot) -> AppResult<()> {
         return Ok(());
     }
 
-    let Some(mut item) = classify(app, &snap, &settings)? else {
+    let Some(mut item) = classify(app, &mut snap, &settings)? else {
         return Ok(());
     };
+    item.concealed = concealed;
+    if concealed {
+        // 密码的 HTML / RTF 格式用不上，少存一份明文
+        item.content_html = None;
+        item.content_rtf = None;
+    }
     if let Some(id) = st.db.with(|c| repo::find_duplicate(c, &item.hash))? {
-        // 去重：不新增，只让已有那条冒到最前（不改 created_at）
-        st.db.with(|c| repo::touch(c, id))?;
+        // 去重：不新增，只让已有那条冒到最前（不改 created_at）。密码管理器又复制了之前普通复制过的
+        // 同一段字：那条也改成隐藏内容（打码、从搜索索引里拿掉，之后不再同步）
+        st.db.with(|c| {
+            if concealed {
+                repo::mark_concealed(c, id)?;
+            }
+            repo::touch(c, id)
+        })?;
         let _ = app.emit(events::CLIPBOARD_CHANGED, ClipChanged { id, is_new: false });
         cleanup_unused_files(app, &item);
         // 用户又复制了一遍：其他设备的剪贴板也跟上
@@ -367,7 +538,11 @@ pub(crate) fn store_remote(
             .image
             .as_deref()
             .ok_or_else(|| crate::error::AppError::msg("图片是空的"))?;
-        let img = image::load_from_memory(bytes)?.to_rgba8();
+        // 先看文件头里的宽高，太大的不解码（解码要整图内存，见 MAX_IMAGE_PIXELS）
+        if !encoded_image_ok(bytes) {
+            return Err(crate::error::AppError::msg("图片尺寸太大"));
+        }
+        let img = image::load_from_memory(bytes)?.into_rgba8();
         let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
         let payload = ClipboardPayload::Image {
             png: is_png.then(|| bytes.to_vec()),
@@ -472,7 +647,8 @@ fn otp_clip(code: &str, sms: Option<&str>) -> NewClip {
     hasher.update(sms.unwrap_or_default().as_bytes());
     NewClip {
         kind: "otp".into(),
-        preview: Some(code.to_string()),
+        // 同步来的验证码记录里 code 是对方给的整段文字，可能很长：预览照普通文字截断
+        preview: Some(preview(code)),
         hash: hasher
             .finalize()
             .iter()
@@ -610,7 +786,7 @@ fn cleanup_unused_files(app: &AppHandle, item: &NewClip) {
 
 fn classify(
     app: &AppHandle,
-    snap: &ClipboardSnapshot,
+    snap: &mut ClipboardSnapshot,
     settings: &ClipboardSettings,
 ) -> AppResult<Option<NewClip>> {
     let st = state(app);
@@ -666,9 +842,10 @@ fn classify(
             }));
         }
         let limit = u64::from(settings.max_image_mb) * 1024 * 1024;
-        let (mut bytes, mut ext) = match (&snap.image_png, &snap.image_jpeg) {
-            (Some(png), _) => (png.clone(), "png"),
-            (None, Some(jpeg)) => (jpeg.clone(), "jpg"),
+        // 原样的 PNG / JPEG 字节直接拿走，不再整块拷一份（快照之后用不到它们）
+        let (mut bytes, mut ext) = match (snap.image_png.take(), snap.image_jpeg.take()) {
+            (Some(png), _) => (png, "png"),
+            (None, Some(jpeg)) => (jpeg, "jpg"),
             (None, None) => (imaging::encode_png(img)?, "png"),
         };
         // 照片转成 PNG 会大好几倍（1200 万像素 60MB 以上）：没有透明的改存 JPEG。截图压得动，照旧是 PNG
@@ -999,6 +1176,25 @@ mod tests {
         assert!(is_color("rgb(1, 2, 3)"));
         assert!(!is_color("#GGGGGG"));
         assert!(!is_color("FF5733"));
+    }
+
+    /// 旧配置的 respectPrivacyFlag：true → 不记，false / 没有 → 隐藏保护（新默认）；换完旧键不再留着
+    #[test]
+    fn old_privacy_flag_maps_to_mode() {
+        let parse = |json: &str| {
+            serde_json::from_str::<crate::settings::Settings>(json)
+                .unwrap()
+                .sanitized()
+                .clipboard
+        };
+        let on = parse(r#"{"clipboard":{"respectPrivacyFlag":true}}"#);
+        assert_eq!(on.privacy_mode, "skip");
+        assert!(!on.extra.contains_key("respectPrivacyFlag"));
+        assert_eq!(parse(r#"{"clipboard":{"respectPrivacyFlag":false}}"#).privacy_mode, "protect");
+        assert_eq!(parse("{}").privacy_mode, "protect");
+        assert_eq!(parse(r#"{"clipboard":{"privacyMode":"record"}}"#).privacy_mode, "record");
+        assert_eq!(parse(r#"{"clipboard":{"privacyMode":"bogus"}}"#).privacy_mode, "protect");
+        assert_eq!(parse("{}").privacy_expire_mins, 10);
     }
 
     #[test]

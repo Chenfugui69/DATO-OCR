@@ -359,7 +359,8 @@ pub fn edit(app: &AppHandle, label: &str) -> AppResult<()> {
         .pins
         .image(label)
         .ok_or_else(|| AppError::NotFound("贴图".into()))?;
-    crate::editor::open(app, (*image).clone(), None)?;
+    // 贴图和编辑器都只读这张图，共用一份，不用整张复制
+    crate::editor::open_shared(app, image, None)?;
     Ok(())
 }
 

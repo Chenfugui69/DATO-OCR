@@ -36,6 +36,8 @@ export interface Settings {
     autoStart: boolean;
     closeToTray: boolean;
     offlineMode: boolean;
+    /** 看过（或跳过了）首次启动引导；false 时主窗口盖一层引导 */
+    onboarded: boolean;
   };
   appearance: {
     theme: 'system' | 'light' | 'dark';
@@ -51,12 +53,17 @@ export interface Settings {
     ai: string;
     pinClipboard: string;
     inputTranslate: string;
+    /** 顺序粘贴：粘贴队列里的下一条（默认不设） */
+    pasteNext: string;
   };
   capture: CaptureSettings;
   longshot: {
     scrollDebounceMs: number;
     maxHeight: number;
     detectFixedHeader: boolean;
+    /** 进入长截图后自动往下滚（默认关；关着时提示条上的按钮仍可临时开） */
+    autoScroll: boolean;
+    autoScrollSpeed: LongshotAutoSpeed;
   };
   ocr: {
     engine: 'rapid' | 'paddle' | 'system';
@@ -80,6 +87,12 @@ export interface Settings {
     customModel: string;
     popup: PopupStyle;
     speech: { rate: number; pitch: number; voices: Record<string, string> };
+    /** 保存翻译记录（划词翻译、输入翻译） */
+    saveHistory: boolean;
+    /** 翻译记录保留天数，0 = 永久；收藏的不清 */
+    historyDays: number;
+    /** 翻译时套用术语表 */
+    glossaryEnabled: boolean;
     selection: {
       showButton: boolean;
       buttonPosition: 'bottomRight' | 'topRight' | 'bottomLeft' | 'topLeft';
@@ -125,7 +138,10 @@ export interface Settings {
     singleClickPaste: boolean;
     maxTextMb: number;
     maxImageMb: number;
-    respectPrivacyFlag: boolean;
+    /** 密码管理器标了"别记录"的内容：record = 照常记，protect = 记下但打码、不同步、不给 AI、搜不到、到时自动删，skip = 不记 */
+    privacyMode: 'record' | 'protect' | 'skip';
+    /** 隐藏内容留多久（分钟），0 = 不自动删 */
+    privacyExpireMins: number;
     useBlacklist: boolean;
     blacklist: string[];
     retentionDays: number;
@@ -161,11 +177,13 @@ export interface Settings {
     /** 自动清理多少天以前的：0 = 不自动清理 */
     autoCleanDays: number;
     autoCleanTargets: StorageTarget[];
+    /** 存储总量上限（GB）：0 = 不限。超过时自动删最旧的、没被用户留下的，删到上限的九成以下 */
+    maxTotalGb?: number;
   };
 }
 
 /** 设置 → 存储里能清理的几类 */
-export type StorageTarget = 'clipboard' | 'screenshots' | 'ocr' | 'logs';
+export type StorageTarget = 'clipboard' | 'screenshots' | 'ocr' | 'ai' | 'logs';
 export interface StorageUsage {
   key: StorageTarget;
   bytes: number;
@@ -283,12 +301,13 @@ export interface PopupStyle {
 }
 
 /** 截图工具条最右边那一组里的按钮 */
-export type TailAction = 'undo' | 'save' | 'pin' | 'cancel' | 'done';
-export const TAIL_ACTIONS: TailAction[] = ['undo', 'save', 'pin', 'cancel', 'done'];
+/** upload：上传到图床并复制链接（没设置上传接口时不显示） */
+export type TailAction = 'undo' | 'save' | 'upload' | 'pin' | 'cancel' | 'done';
+export const TAIL_ACTIONS: TailAction[] = ['undo', 'save', 'upload', 'pin', 'cancel', 'done'];
 /** 中间那一组 */
-export type MidAction = 'ocr' | 'translate' | 'qr' | 'table' | 'formula' | 'ai' | 'longshot' | 'gif' | 'video';
+export type MidAction = 'ocr' | 'translate' | 'qr' | 'table' | 'formula' | 'redact' | 'ai' | 'longshot' | 'gif' | 'video';
 /** 中间那一组新装时的顺序（二维码、表格、公式在「识别」组里） */
-export const MID_ACTIONS: string[] = ['ocr', 'translate', 'group:recognize', 'ai', 'longshot', 'record'];
+export const MID_ACTIONS: string[] = ['ocr', 'translate', 'group:recognize', 'redact', 'ai', 'longshot', 'record'];
 /** 新装时的按钮组 */
 export const DEFAULT_GROUPS = [{ id: 'recognize', name: '', items: ['qr', 'table', 'formula'] }];
 /** 绘制工具 */
@@ -349,6 +368,10 @@ export interface CaptureSettings {
   fileNameTemplate: string;
   imageFormat: 'png' | 'jpg';
   jpgQuality: number;
+  /** 自动打码识别哪几类（phone | email | idCard | bankCard | ipv4 | secret），默认全开 */
+  redactKinds: string[];
+  /** 截图上传（自定义 HTTP 图床）；令牌不在这里，在密钥表里 */
+  upload: UploadSettings;
 }
 
 export interface VisualCapabilities {
@@ -362,7 +385,7 @@ export interface VisualCapabilities {
   powerSaver: boolean;
 }
 
-export type HotkeyAction = 'capture' | 'longshot' | 'ocr' | 'clipboard' | 'translate' | 'instant' | 'ai' | 'pinClipboard' | 'inputTranslate';
+export type HotkeyAction = 'capture' | 'longshot' | 'ocr' | 'clipboard' | 'translate' | 'instant' | 'ai' | 'pinClipboard' | 'inputTranslate' | 'pasteNext';
 
 export interface HotkeyStatus {
   action: HotkeyAction;
@@ -422,7 +445,7 @@ export interface AppInfo {
 // ───────────────────────── 截图 ─────────────────────────
 
 export type CaptureIntent = 'normal' | 'ocr' | 'longshot' | 'translate';
-export type FinishAction = 'copy' | 'save' | 'pin' | 'ocr' | 'translate' | 'longshot' | 'ai' | 'gif' | 'video' | 'record';
+export type FinishAction = 'copy' | 'save' | 'pin' | 'ocr' | 'translate' | 'longshot' | 'ai' | 'gif' | 'video' | 'record' | 'upload';
 
 export interface SessionInfo {
   sessionId: number;
@@ -483,6 +506,19 @@ export interface LongshotLive {
   down: number;
 }
 
+export type LongshotAutoSpeed = 'slow' | 'medium' | 'fast';
+
+/** 长截图自动滚动停下的原因 */
+export type LongshotAutoReason = 'user' | 'bottom' | 'noeffect' | 'lost' | 'full' | 'permission' | 'error';
+
+/** 长截图自动滚动开了 / 停了 */
+export interface LongshotAuto {
+  running: boolean;
+  /** 开了但还要等这么久才滚第一步（毫秒） */
+  delayMs: number;
+  reason: LongshotAutoReason | null;
+}
+
 /** 识别出来的一个二维码 / 条码，位置按物理像素 */
 export interface ScannedCode {
   kind: string;
@@ -518,7 +554,7 @@ export interface EditorDoc {
   screenshotId: number | null;
 }
 
-export type EditorAction = 'copy' | 'save' | 'pin' | 'ocr' | 'translate' | 'ai';
+export type EditorAction = 'copy' | 'save' | 'pin' | 'ocr' | 'translate' | 'ai' | 'upload';
 
 // ───────────────────────── 剪贴板 ─────────────────────────
 
@@ -551,6 +587,12 @@ export interface ClipItem {
   originText: string | null;
   /** 来自哪种设备：iphone | ipad | android | mac | macbook | pc | laptop | apple（通用剪贴板） */
   deviceKind: string | null;
+  /** 隐藏内容（密码管理器复制的）：打码显示，按住眼睛才显示 */
+  concealed: boolean;
+  /** 常用片段（不在历史里） */
+  snippet: boolean;
+  /** 片段的标题 */
+  snippetTitle: string | null;
 }
 
 export interface ClipDetail extends ClipItem {
@@ -573,6 +615,10 @@ export interface ClipQuery {
   until?: number | null;
   cursor?: string | null;
   limit: number;
+  /** 只要常用片段（按用户排的顺序，不分页） */
+  snippets?: boolean;
+  /** 隐藏内容也要（`clipboard.query` 默认带上；后台调用方默认不要） */
+  includeConcealed?: boolean;
 }
 
 export interface ClipPage {
@@ -584,6 +630,17 @@ export interface ClipStats {
   total: number;
   pinned: number;
   favorite: number;
+  /** 常用片段有几条（不算在 total 里） */
+  snippets: number;
+}
+
+/** 剪贴板的临时状态：暂停记录、顺序粘贴的队列（事件 clipboard-status） */
+export interface ClipStatus {
+  paused: boolean;
+  /** 暂停到什么时候（毫秒）；一直暂停到恢复是 null */
+  pausedUntil: number | null;
+  /** 顺序粘贴的队列里还剩几条 */
+  queue: number;
 }
 
 /** 历史里出现过的来源应用（筛选面板"应用"一节） */
@@ -700,6 +757,42 @@ export interface OcrPage {
   total: number;
 }
 
+/** 批量识字没识别成功的一项（第几页 / 共几页，从 1 起；图片、整个文件打不开时为空） */
+export interface OcrBatchError {
+  file: string;
+  page: number | null;
+  pages: number | null;
+  message: string;
+}
+
+/** 批量识字的进度（对应 `ocr::batch::BatchProgress`） */
+export interface OcrBatchProgress {
+  id: string;
+  status: 'preparing' | 'running' | 'done' | 'cancelled';
+  cancelling: boolean;
+  fileCount: number;
+  /** 正在处理第几个文件（从 1 起，还没开始是 0） */
+  fileIndex: number;
+  currentFile: string | null;
+  currentPage: number | null;
+  currentPages: number | null;
+  /** 一共几项（图片一张算一项、PDF 一页算一项）、处理了几项 */
+  total: number;
+  done: number;
+  succeeded: number;
+  failed: number;
+  chars: number;
+  errors: OcrBatchError[];
+  notices: string[];
+  exportable: boolean;
+}
+
+/** 往主窗口拖文件（只给能识别的文件个数，路径留在后端） */
+export interface OcrBatchDrag {
+  kind: 'enter' | 'leave' | 'drop';
+  count: number;
+}
+
 export interface TranslateRequest {
   text: string;
   from?: string | null;
@@ -747,6 +840,10 @@ export interface AiSettings {
   maxTokens: number;
   thinking: ThinkingLevel;
   quickPrompts: QuickPrompt[];
+  /** 对话自动存进历史；关掉只是不再存，已有的不删 */
+  saveHistory: boolean;
+  /** 历史对话留多少天（按最后聊的时间），0 = 一直留着 */
+  historyDays: number;
   panel: { fontSize: number; width: number; height: number; layout: 'bubble' | 'plain' };
 }
 
@@ -783,6 +880,8 @@ export interface AiContext {
   source: 'selection' | 'ocr' | 'capture' | 'free';
   /** 已有的对话（挪到独立窗口时带过去） */
   history?: ChatTurn[];
+  /** 带过来的对话在历史里是哪一段（接着存进同一段） */
+  chatId?: string | null;
   seq: number;
 }
 
@@ -801,6 +900,55 @@ export interface ChatTurn {
   notice?: string;
   error?: string;
   streaming?: boolean;
+  /** 这一条是什么时候说的（毫秒），存历史用 */
+  at?: number;
+}
+
+/** 对话在哪里聊的：独立窗口 / 划词面板 / 识字窗口 */
+export type AiChatSource = 'window' | 'selection' | 'ocr';
+
+/** 历史里存的一条消息（和 ChatTurn 对得上，图片都已是数据目录下的文件） */
+export interface AiChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  sent?: string | null;
+  reasoning?: string | null;
+  images: ChatImage[];
+  model?: string | null;
+  error?: string | null;
+  template?: string | null;
+  at?: number | null;
+}
+
+export interface AiChatSummary {
+  id: string;
+  title: string;
+  /** `服务商id/模型名` */
+  model?: string | null;
+  source: AiChatSource;
+  messageCount: number;
+  /** 最后一条的开头几个字 */
+  preview: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AiChatDetail extends AiChatSummary {
+  context?: { text?: string | null; images?: ChatImage[]; source?: AiContext['source'] } | null;
+  messages: AiChatMessage[];
+}
+
+export interface AiChatPage {
+  items: AiChatSummary[];
+  total: number;
+}
+
+export interface SaveAiChat {
+  id: string;
+  model?: string | null;
+  source: AiChatSource;
+  context?: AiChatDetail['context'];
+  messages: AiChatMessage[];
 }
 
 /** 翻译源的标识：内置的是固定的几个名字，用户自己添加的以 custom- 开头 */
@@ -849,7 +997,18 @@ export interface ProviderInfo {
 export interface ToastPayload {
   kind: 'success' | 'error' | 'info';
   message: string;
+  /** 提示条上的按钮（后端 `wm::ToastAction`） */
+  action?: ToastAction;
 }
+
+export type ToastAction =
+  | 'openPermissions'
+  | 'openTranslateSettings'
+  | 'openOcrSettings'
+  | 'openStorageSettings'
+  | 'openSync'
+  | 'openLogs'
+  | 'retryOcr';
 
 export interface ClipChanged {
   id: number;
@@ -1089,3 +1248,93 @@ export type PopItem =
   | { kind: 'separator' }
   /** 一排小按钮（旋转、翻转这种一组小操作）：有 `text` 的显示文字（比如 50%），否则显示图标；`on` 是当前选中的那个 */
   | { kind: 'row'; label: string; items: { id: string; icon?: string; label: string; text?: string; on?: boolean }[] };
+
+// ───────────────────────── 截图上传 / 自动打码 ─────────────────────────
+
+export interface UploadKeyValue {
+  key: string;
+  value: string;
+}
+
+/** 设置 → 截图 → 上传：通用的 POST multipart 上传 */
+export interface UploadSettings {
+  /** 接口地址；空 = 没设置 */
+  endpoint: string;
+  /** 文件放在哪个表单字段里，默认 file */
+  fileField: string;
+  /** 额外的表单字段（值里可以写 {token}） */
+  form: UploadKeyValue[];
+  /** 请求头（值里可以写 {token}） */
+  headers: UploadKeyValue[];
+  /** 链接在返回 JSON 里的点号路径（data.url）；空 = 返回的整段文字就是链接 */
+  urlPath: string;
+}
+
+/** 识字出来的一块字和外接框（自动打码用） */
+export interface OcrTextBlock {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+// ───────────────────────── 翻译记录 / 术语表 ─────────────────────────
+
+/** 一条翻译记录。列表里的 source / result 是前 400 字的预览，`translateHistory.get` 拿全文 */
+export interface TranslateHistoryItem {
+  id: number;
+  source: string;
+  result: string;
+  sourceChars: number;
+  resultChars: number;
+  from: string;
+  to: string;
+  provider: string;
+  origin: 'selection' | 'input';
+  /** 原文太长，只存了前两万字 */
+  truncated: boolean;
+  favorite: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TranslateHistoryPage {
+  items: TranslateHistoryItem[];
+  total: number;
+}
+
+export interface NewTranslateHistory {
+  source: string;
+  result: string;
+  from: string;
+  to: string;
+  provider: string;
+  origin: 'selection' | 'input';
+}
+
+/** 术语表的一条：原词 → 固定译法。lang 空 = 翻成什么语言都用；target 空 = 保持原词不翻 */
+export interface GlossaryEntry {
+  id: number;
+  source: string;
+  target: string;
+  lang: string;
+  caseSensitive: boolean;
+  enabled: boolean;
+  updatedAt: number;
+}
+
+export interface GlossaryInput {
+  id?: number | null;
+  source: string;
+  target: string;
+  lang: string;
+  caseSensitive: boolean;
+  enabled: boolean;
+}
+
+export interface GlossaryImportResult {
+  added: number;
+  updated: number;
+  skipped: number;
+}

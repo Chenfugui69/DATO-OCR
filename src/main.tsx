@@ -9,7 +9,7 @@ import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 
 import { setLanguage } from '@/i18n';
-import { reportError } from '@/lib/ipc';
+import { capture, reportError } from '@/lib/ipc';
 import { isMac, loadDataDir, modKey, windowLabel } from '@/lib/platform';
 import { initSettingsSync, useSettingsStore } from '@/lib/settings';
 import { initTheme } from '@/lib/theme';
@@ -37,13 +37,62 @@ const views: [match: (label: string) => boolean, name: string, load: () => Promi
   [() => true, 'main', () => import('@/views/main/MainView')],
 ];
 
-class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+/**
+ * 截图遮罩是盖满屏幕的置顶窗口，渲染出错后整棵树换成错误提示，Esc 监听也跟着卸掉了，用户就被关在遮罩里。
+ * 这里直接让后端结束这次截图，再补一下"没会话的遮罩收起来"（会话已经没了的话靠它收）。
+ */
+function bailOutOverlay() {
+  const monitorId = Number(windowLabel().replace('capture-', ''));
+  void capture
+    .sessionInfo(monitorId)
+    .then((info) => (info ? capture.cancel(info.sessionId) : undefined))
+    .catch(() => undefined)
+    .finally(() => void capture.strayOverlay().catch(() => undefined));
+}
+
+/** 遮罩出错后重新加载页面的最短间隔：遮罩是复用的，不重载的话下次截图还是这张错误页；出错就崩的话也不至于一直重载 */
+const OVERLAY_RELOAD_GAP_MS = 10_000;
+const OVERLAY_RELOAD_KEY = 'capture-crash-reload-at';
+
+function reloadOverlaySoon() {
+  let last = 0;
+  try {
+    last = Number(sessionStorage.getItem(OVERLAY_RELOAD_KEY)) || 0;
+  } catch {
+    // 存不了就当没重载过
+  }
+  if (Date.now() - last < OVERLAY_RELOAD_GAP_MS) return;
+  try {
+    sessionStorage.setItem(OVERLAY_RELOAD_KEY, String(Date.now()));
+  } catch {
+    // 同上
+  }
+  // 等结束截图的请求先发出去
+  window.setTimeout(() => window.location.reload(), 400);
+}
+
+class ErrorBoundary extends Component<{ children: ReactNode; overlay?: boolean }, { error: Error | null }> {
   state = { error: null as Error | null };
   static getDerivedStateFromError(error: Error) {
     return { error };
   }
+  /** 遮罩出错后的兜底：按 Esc 或点一下就收起遮罩 */
+  private onOverlayKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') bailOutOverlay();
+  };
+  private onOverlayPointer = () => bailOutOverlay();
   componentDidCatch(error: Error, info: ErrorInfo) {
     reportError('render', `${error.message}\n${info.componentStack ?? ''}`);
+    if (this.props.overlay) {
+      bailOutOverlay();
+      window.addEventListener('keydown', this.onOverlayKey, true);
+      window.addEventListener('pointerdown', this.onOverlayPointer, true);
+      reloadOverlaySoon();
+    }
+  }
+  componentWillUnmount() {
+    window.removeEventListener('keydown', this.onOverlayKey, true);
+    window.removeEventListener('pointerdown', this.onOverlayPointer, true);
   }
   render() {
     if (this.state.error) {
@@ -121,7 +170,7 @@ async function boot() {
   if (!container) throw new Error('missing #root');
 
   const tree = (
-    <ErrorBoundary>
+    <ErrorBoundary overlay={name === 'capture'}>
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
           <View />

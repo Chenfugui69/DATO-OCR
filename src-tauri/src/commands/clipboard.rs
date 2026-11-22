@@ -16,9 +16,26 @@ pub async fn clipboard_query(app: AppHandle, query: ClipQuery) -> AppResult<Clip
     state(&app).db.with(|c| repo::query(c, &query))
 }
 
+/// `max_chars`：只要前这么多个字（面板里的预览、悬浮预览用）。一条文字可能有几 MB，整段过 IPC
+/// 再整段渲染很慢；截断了末尾带"…"，HTML / RTF 这时也不给（预览用不到）。不给就是完整内容
 #[tauri::command]
-pub async fn clipboard_get(app: AppHandle, id: i64) -> AppResult<ClipDetail> {
-    state(&app).db.with(|c| repo::get_detail(c, id))
+pub async fn clipboard_get(
+    app: AppHandle,
+    id: i64,
+    max_chars: Option<usize>,
+) -> AppResult<ClipDetail> {
+    let mut detail = state(&app).db.with(|c| repo::get_detail(c, id))?;
+    if let Some(max) = max_chars {
+        detail.content_html = None;
+        detail.content_rtf = None;
+        if let Some(text) = detail.content_text.as_mut() {
+            if let Some((cut, _)) = text.char_indices().nth(max) {
+                text.truncate(cut);
+                text.push('…');
+            }
+        }
+    }
+    Ok(detail)
 }
 
 /// GIF 卡片的预览：返回数据目录里那份副本的相对路径，早先的记录没有就现在补一份。
@@ -103,10 +120,12 @@ pub async fn clipboard_preview_current() -> AppResult<Option<i64>> {
 /// 按住 Shift 的悬浮预览：在面板里那张卡片正上方显示（`card` 是卡片在面板页面里的位置，CSS 像素）
 #[tauri::command]
 pub async fn clipboard_peek_show(app: AppHandle, id: i64, card: clipboard::peek::CardRect) -> AppResult<()> {
+    // 查库在这里（命令的后台线程）做完再交给主线程摆窗口：主线程上等数据库锁，入库线程正写着时界面会卡
+    let item = state(&app).db.with(|c| repo::get_item(c, id))?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let ui = app.clone();
     app.run_on_main_thread(move || {
-        let _ = tx.send(clipboard::peek::show(&ui, id, card));
+        let _ = tx.send(clipboard::peek::show(&ui, &item, card));
     })?;
     rx.await.map_err(|e| AppError::msg(e.to_string()))?
 }
@@ -379,4 +398,66 @@ pub async fn clipboard_open(app: AppHandle, id: i64) -> AppResult<()> {
         }
         _ => Ok(()),
     }
+}
+
+// ───────────────────────── 暂停记录 / 顺序粘贴 ─────────────────────────
+
+/// 暂停记录、顺序粘贴队列的现状（面板、主窗口打开时问一次，之后听 `clipboard-status`）
+#[tauri::command]
+pub async fn clipboard_status() -> AppResult<clipboard::status::Status> {
+    Ok(clipboard::status::status())
+}
+
+/// 暂停记录剪贴板：`minutes` 为 null = 一直暂停到恢复（只在内存里，重启就恢复记录）
+#[tauri::command]
+pub async fn clipboard_pause(app: AppHandle, minutes: Option<u32>) -> AppResult<()> {
+    clipboard::status::pause(&app, minutes);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clipboard_resume(app: AppHandle) -> AppResult<()> {
+    clipboard::status::resume(&app);
+    Ok(())
+}
+
+/// 顺序粘贴：把这几条按顺序排进队列（替换掉没粘完的），之后每按一次"粘贴队列里的下一条"粘一条
+#[tauri::command]
+pub async fn clipboard_queue_set(app: AppHandle, ids: Vec<i64>) -> AppResult<usize> {
+    clipboard::status::queue_set(&app, ids)
+}
+
+#[tauri::command]
+pub async fn clipboard_queue_clear(app: AppHandle) -> AppResult<()> {
+    clipboard::status::queue_clear(&app);
+    Ok(())
+}
+
+// ───────────────────────── 常用片段 ─────────────────────────
+
+#[tauri::command]
+pub async fn clipboard_snippet_create(app: AppHandle, title: String, text: String) -> AppResult<i64> {
+    blocking(move || clipboard::snippets::create(&app, &title, &text)).await
+}
+
+#[tauri::command]
+pub async fn clipboard_snippet_update(
+    app: AppHandle,
+    id: i64,
+    title: String,
+    text: String,
+) -> AppResult<()> {
+    blocking(move || clipboard::snippets::update(&app, id, &title, &text)).await
+}
+
+/// 历史里的一条存为片段（复制一份文字），返回新片段的 ID
+#[tauri::command]
+pub async fn clipboard_snippet_save(app: AppHandle, id: i64) -> AppResult<i64> {
+    blocking(move || clipboard::snippets::save_from(&app, id)).await
+}
+
+/// 片段按 `ids` 的顺序排
+#[tauri::command]
+pub async fn clipboard_snippet_reorder(app: AppHandle, ids: Vec<i64>) -> AppResult<()> {
+    blocking(move || clipboard::snippets::reorder(&app, &ids)).await
 }

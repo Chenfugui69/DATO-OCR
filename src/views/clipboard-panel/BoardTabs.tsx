@@ -2,7 +2,7 @@
 // 最后一个"+"新建分组。卡片拖到标签上就归进那个分组（拖到"剪贴板"上 = 移出分组）；右键分组标签改名、换颜色、删除。
 
 import clsx from 'clsx';
-import { History, Plus } from 'lucide-react';
+import { History, Plus, TextQuote } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { clipboard } from '@/lib/ipc';
@@ -44,8 +44,17 @@ export function BoardTabs({
   onSelect,
   onMenuClosed,
   compact = false,
+  snippets = false,
+  onSnippets,
+  onAddSnippet,
   children,
 }: {
+  /** 正在看常用片段（分组标签后面固定的一个入口） */
+  snippets?: boolean;
+  /** 点"片段"标签；不给就不显示这个标签 */
+  onSnippets?: () => void;
+  /** 看片段时"+"是新建片段 */
+  onAddSnippet?: () => void;
   /** 跟在"+"后面的东西（多选时的"已选 N 项 · 复制"） */
   children?: React.ReactNode;
   groups: ClipGroup[];
@@ -114,7 +123,7 @@ export function BoardTabs({
     <nav className={clsx('boards', compact && 'boards--compact')}>
       <button
         type="button"
-        className={clsx('boards__tab', board === null && 'boards__tab--active')}
+        className={clsx('boards__tab', board === null && !snippets && 'boards__tab--active')}
         title={compact ? t('clip.board.clipboard') : undefined}
         onClick={() => onSelect(null)}
         {...dropProps(null)}
@@ -122,6 +131,18 @@ export function BoardTabs({
         <History size={16} strokeWidth={2} />
         {!compact && t('clip.board.clipboard')}
       </button>
+      {/* 常用片段：固定在"剪贴板"后面（不是分组，卡片拖上来不归进去） */}
+      {onSnippets && (
+        <button
+          type="button"
+          className={clsx('boards__tab', 'boards__tab--snippets', snippets && 'boards__tab--active')}
+          title={compact ? t('clip.snippet.tab') : t('clip.snippet.hint')}
+          onClick={onSnippets}
+        >
+          <TextQuote size={16} strokeWidth={2} />
+          {!compact && t('clip.snippet.tab')}
+        </button>
+      )}
       {groups.map((g) => (
         <button
           key={g.id}
@@ -140,7 +161,12 @@ export function BoardTabs({
         </button>
       ))}
       {!compact && (
-        <button type="button" className="boards__add" title={t('clip.board.new')} onClick={() => void create()}>
+        <button
+          type="button"
+          className="boards__add"
+          title={snippets && onAddSnippet ? t('clip.snippet.new') : t('clip.board.new')}
+          onClick={() => (snippets && onAddSnippet ? onAddSnippet() : void create())}
+        >
           <Plus size={17} strokeWidth={2} />
         </button>
       )}

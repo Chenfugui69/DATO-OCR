@@ -1,0 +1,137 @@
+/* 首次启动引导：铺满主窗口的一层，中间一张卡片。
+   z-index 低于对话框（1500）：引导里点"去授权"弹的确认框、报错提示都要在它上面 */
+.onboarding {
+  position: fixed;
+  inset: 0;
+  z-index: 1400;
+  display: flex;
+  flex-direction: column;
+  background: var(--cn-bg-window);
+  animation: cn-fade-in 160ms var(--cn-ease-out);
+}
+.onboarding__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--cn-space-6);
+  overflow: auto;
+}
+.onboarding__card {
+  width: min(460px, 100%);
+  padding: var(--cn-space-8) var(--cn-space-6) var(--cn-space-5);
+  border-radius: var(--cn-radius-2xl);
+  background: var(--cn-bg-elevated);
+  box-shadow: var(--cn-shadow-xl), 0 0 0 0.5px var(--cn-separator);
+}
+.onboarding__dots {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  margin-bottom: var(--cn-space-6);
+}
+.onboarding__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-fill);
+  transition: width 200ms var(--cn-ease-out), background 200ms var(--cn-ease-out);
+}
+.onboarding__dot[data-active='true'] {
+  width: 18px;
+  background: var(--cn-accent);
+}
+.onboarding__step {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  min-height: 260px;
+}
+.onboarding__logo {
+  display: inline-flex;
+  margin-bottom: var(--cn-space-4);
+}
+/* 和设置页左边栏一样：彩色圆角方块里一个白色图标 */
+.onboarding__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  margin-bottom: var(--cn-space-4);
+  border-radius: 12px;
+  background: var(--tile);
+  color: #fff;
+}
+.onboarding__title {
+  margin: 0 0 var(--cn-space-2);
+  font: var(--cn-text-title-1);
+  color: var(--cn-label);
+}
+.onboarding__text {
+  margin: 0 0 var(--cn-space-5);
+  font: var(--cn-text-body);
+  color: var(--cn-label-secondary);
+}
+.onboarding__list {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--cn-radius-lg);
+  background: var(--cn-fill-quaternary);
+  text-align: left;
+}
+.onboarding__row {
+  display: flex;
+  align-items: center;
+  gap: var(--cn-space-3);
+  justify-content: space-between;
+  padding: var(--cn-space-3) var(--cn-space-4);
+}
+.onboarding__row + .onboarding__row {
+  border-top: 0.5px solid var(--cn-separator);
+}
+.onboarding__row-text {
+  min-width: 0;
+}
+.onboarding__row-title {
+  font: var(--cn-text-body);
+  color: var(--cn-label);
+}
+.onboarding__row-desc {
+  font: var(--cn-text-footnote);
+  color: var(--cn-label-secondary);
+}
+.onboarding__ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  font: var(--cn-text-footnote);
+  color: var(--cn-green);
+}
+.onboarding__kbd {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--cn-radius-sm);
+  background: var(--cn-fill-secondary);
+  font: var(--cn-text-callout);
+  font-family: inherit;
+  color: var(--cn-label);
+}
+.onboarding__hint {
+  margin: var(--cn-space-3) 0 0;
+  font: var(--cn-text-caption);
+  color: var(--cn-label-tertiary);
+}
+.onboarding__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--cn-space-2);
+  margin-top: var(--cn-space-6);
+}
+.onboarding__spacer {
+  flex: 1;
+}

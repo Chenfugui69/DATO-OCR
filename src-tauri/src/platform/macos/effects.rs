@@ -522,8 +522,10 @@ fn find_backdrop(content: &NSView) -> Option<Retained<NSView>> {
         .find(|view| view.identifier().is_some_and(|i| i.isEqualToString(&id)))
 }
 
+/// 先问系统有没有这个类：objc2 的 `downcast_ref` 会先取 `NSGlassEffectView::class()`，类不存在（macOS 26
+/// 以前）时直接 panic，release 是 abort，老系统上一挂毛玻璃就崩
 fn is_liquid(view: &NSView) -> bool {
-    view.downcast_ref::<NSGlassEffectView>().is_some()
+    liquid_glass_available() && view.downcast_ref::<NSGlassEffectView>().is_some()
 }
 
 fn fill_mask() -> NSAutoresizingMaskOptions {
@@ -575,7 +577,11 @@ pub fn set_backdrop(window: &WebviewWindow, radius: Option<u32>) -> bool {
                 view
             }
         };
-        if let Some(glass) = view.downcast_ref::<NSGlassEffectView>() {
+        // 同 `is_liquid`：老系统上不能碰 NSGlassEffectView 的类
+        if let Some(glass) = liquid_glass_available()
+            .then(|| view.downcast_ref::<NSGlassEffectView>())
+            .flatten()
+        {
             // 液态玻璃自己按半径画圆角、边缘折射和高光，不用蒙版
             glass.setCornerRadius(points);
             // 但它背后的模糊仍按整块矩形取，圆角外面那一小块会被糊上一层浅灰（浅色背景上看得出一个方角的影子，

@@ -216,9 +216,44 @@ fn laid_tables(app: &AppHandle, image: image::RgbaImage, prefix: &str) -> AppRes
             }
         })
         .collect();
-    let source = format!("{prefix}table{n}-src");
-    st.images.put(source.clone(), std::sync::Arc::new(image));
+    let source = put_source(app, prefix, "table", n, image);
     Ok(CaptureTables { tables, source })
+}
+
+/// 识别表格 / 公式时把选区原图放进图片仓库（左边给用户对照），返回编号。
+/// 每点一次识别就放一整张：同一前缀（同一次截图 / 同一张贴图）下同一种（`kind`）的原图只留最新一份，
+/// 旧的删掉。按种类分开留：重新认失败时页面会留着上一次的结果（可能是另一种），它的原图还得在
+fn put_source(
+    app: &AppHandle,
+    prefix: &str,
+    kind: &'static str,
+    n: u64,
+    image: image::RgbaImage,
+) -> String {
+    /// (前缀 + 种类, 现在那份原图的编号)；最多记这么多条（截图会话、贴图收掉时原图已经跟着清了，
+    /// 记录忘掉也只是少删一次）
+    static LAST: parking_lot::Mutex<Vec<(String, String)>> = parking_lot::Mutex::new(Vec::new());
+    const MAX_LAST: usize = 64;
+    let source = format!("{prefix}{kind}{n}-src");
+    let key = format!("{prefix}{kind}");
+    let st = state(app);
+    st.images.put(source.clone(), std::sync::Arc::new(image));
+    let old = {
+        let mut last = LAST.lock();
+        let old = last
+            .iter()
+            .position(|(k, _)| *k == key)
+            .map(|i| last.remove(i).1);
+        last.push((key, source.clone()));
+        if last.len() > MAX_LAST {
+            last.remove(0);
+        }
+        old
+    };
+    if let Some(old) = old.filter(|o| *o != source) {
+        st.images.remove(&old);
+    }
+    source
 }
 
 /// 「识别公式」要交给 AI 的一块：范围和它的底色、字色（原位显示时铺底、上字）
@@ -278,10 +313,7 @@ fn formula_regions(
         })
         .collect();
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let source = format!("{prefix}formula{n}-src");
-    state(app)
-        .images
-        .put(source.clone(), std::sync::Arc::new(image));
+    let source = put_source(app, prefix, "formula", n, image);
     Ok(FormulaRegions { regions, source })
 }
 
@@ -313,8 +345,7 @@ fn region_style(app: &AppHandle, image: image::RgbaImage, prefix: &str) -> Regio
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (background, color) = ocr::table::region_colors(&image);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let source = format!("{prefix}region{n}-src");
-    state(app).images.put(source.clone(), std::sync::Arc::new(image));
+    let source = put_source(app, prefix, "region", n, image);
     RegionStyle {
         background,
         color,
@@ -514,6 +545,8 @@ pub async fn record_glyphs(
         .zip(xs)
         .zip(widths)
         .map(|((c, x), w)| (c, x, w))
+        // 超出图集的字形丢掉：画的时候按它取像素，越界会直接崩（release 是 abort）
+        .filter(|&(_, x, w)| x.checked_add(w).is_some_and(|end| end <= atlas.width()))
         .collect();
     crate::record_fx::set_glyphs(crate::record_fx::Glyphs { atlas, chars });
     Ok(())
@@ -549,6 +582,13 @@ pub async fn longshot_abort(app: AppHandle) -> AppResult<()> {
 #[tauri::command]
 pub async fn longshot_undo(app: AppHandle) -> AppResult<()> {
     longshot::undo(&app);
+    Ok(())
+}
+
+/// 长截图提示条上的"自动滚动"按钮：开始 / 暂停。真正的滚动在采集线程里做
+#[tauri::command]
+pub async fn longshot_auto_scroll(app: AppHandle, on: bool) -> AppResult<()> {
+    longshot::set_auto(&app, on);
     Ok(())
 }
 
@@ -848,4 +888,94 @@ pub async fn popmenu_pick(app: AppHandle, id: String) -> AppResult<()> {
 pub async fn popmenu_close(app: AppHandle) -> AppResult<()> {
     crate::popmenu::close(&app);
     Ok(())
+}
+
+// ───────────────────────── 自动打码 ─────────────────────────
+
+/// 识字出来的一块字和它的外接框（自动打码在前端按这些找手机号、邮箱……再算要盖的位置）。
+/// 识字引擎只给整行的框，没有逐字框：前端按字宽比例估
+#[derive(serde::Serialize)]
+pub struct TextBlock {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// 识一张图，框挪到 (dx, dy) 起的坐标里
+fn text_blocks(app: &AppHandle, image: &image::RgbaImage, dx: f64, dy: f64) -> AppResult<Vec<TextBlock>> {
+    // 小图放大两倍再认：截图里的小字（表单里的手机号）认得更准，漏认一位就打不上码了
+    let small = image.width() * image.height() < 400_000;
+    let result = ocr::recognize(app, image, None, small)?;
+    Ok(result
+        .blocks
+        .into_iter()
+        .filter(|b| !b.text.trim().is_empty())
+        .map(|b| {
+            let xs = b.quad.iter().map(|p| p[0]);
+            let ys = b.quad.iter().map(|p| p[1]);
+            let (x0, x1) = xs.fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            let (y0, y1) = ys.fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            TextBlock {
+                text: b.text,
+                x: x0 + dx,
+                y: y0 + dy,
+                width: (x1 - x0).max(0.0),
+                height: (y1 - y0).max(0.0),
+            }
+        })
+        .collect())
+}
+
+/// 截图选区里的文字和位置（本屏局部物理坐标，和选区、标注一样）
+#[tauri::command]
+pub async fn capture_text_blocks(
+    app: AppHandle,
+    session_id: u64,
+    monitor_id: u64,
+    rect: PhysicalRect,
+) -> AppResult<Vec<TextBlock>> {
+    blocking(move || {
+        let image = selection_image(&app, session_id, monitor_id, rect)?;
+        text_blocks(&app, &image, f64::from(rect.x), f64::from(rect.y))
+    })
+    .await
+}
+
+/// 编辑窗口里那张图的文字和位置（图片像素坐标）。认的是原图，不含已经画上去的标注
+#[tauri::command]
+pub async fn editor_text_blocks(app: AppHandle, doc_id: String) -> AppResult<Vec<TextBlock>> {
+    blocking(move || {
+        let doc = editor::current()
+            .filter(|d| d.id == doc_id)
+            .ok_or_else(|| AppError::msg("图片已关闭"))?;
+        let image = state(&app)
+            .images
+            .get(&doc.image_id)
+            .ok_or_else(|| AppError::msg("图片已释放"))?;
+        text_blocks(&app, &image, 0.0, 0.0)
+    })
+    .await
+}
+
+// ───────────────────────── 上传 ─────────────────────────
+
+/// 上传令牌存了没有（打码显示，不把明文交给页面）
+#[tauri::command]
+pub async fn upload_token_status(app: AppHandle) -> AppResult<Option<String>> {
+    Ok(crate::upload::token_masked(&app))
+}
+
+/// 存 / 清掉上传令牌（进密钥表，不进 settings.json）
+#[tauri::command]
+pub async fn upload_token_set(app: AppHandle, value: Option<String>) -> AppResult<()> {
+    crate::upload::set_token(&app, value.as_deref())
+}
+
+/// 设置页的「测试上传」：按已保存的设置传一张 16×16 的小图，成功返回链接（也会复制到剪贴板）
+#[tauri::command]
+pub async fn upload_test(app: AppHandle) -> AppResult<String> {
+    let png = crate::upload::test_png()?;
+    crate::upload::upload_and_copy(&app, png, "dato-ocr-test.png", "image/png").await
 }

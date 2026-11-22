@@ -251,6 +251,10 @@ fn cols_variance(g: &Gray, y0: usize, rows: usize, cols: Cols) -> f64 {
     (sq / n - mean * mean).max(0.0)
 }
 
+/// 撤销历史最多留几步。每步存着整份切片表和一帧灰度缩略图，滚上几百轮会一直涨；
+/// 再早的撤销点丢掉（撤销最多退回这么多轮）
+const MAX_HISTORY: usize = 100;
+
 struct Snapshot {
     header: usize,
     footer: usize,
@@ -281,6 +285,8 @@ pub struct Stitcher {
     /// 上一次是不是向下滚：下一帧先按这个方向找
     down: bool,
     history: Vec<Snapshot>,
+    /// 超过 `MAX_HISTORY` 被丢掉的撤销点个数（`frame_count` 照样算上它们）
+    dropped: usize,
     /// `checkpoint` 记下的状态，长图真的变了才进 `history`
     checkpoint: Option<Snapshot>,
     /// 最近一次并入的接缝位置（长图坐标），预览条上画一条线方便发现拼歪
@@ -313,6 +319,7 @@ impl Stitcher {
             last_frame: None,
             down: true,
             history: Vec::new(),
+            dropped: 0,
             checkpoint: None,
             last_seam: None,
             grew_up: false,
@@ -322,7 +329,20 @@ impl Stitcher {
 
     /// 第一帧算 1，之后每个带来了新内容的撤销点（`checkpoint`）加 1。
     pub fn frame_count(&self) -> usize {
-        self.history.len()
+        self.history.len() + self.dropped
+    }
+
+    /// 还能不能撤销：第一帧那个撤销点不退（退了就什么都没了）；早的撤销点被丢掉后，剩下的都能退
+    pub fn can_undo(&self) -> bool {
+        self.history.len() > usize::from(self.dropped == 0)
+    }
+
+    fn push_history(&mut self, s: Snapshot) {
+        self.history.push(s);
+        if self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+            self.dropped += 1;
+        }
     }
 
     pub fn total_height(&self) -> u32 {
@@ -334,6 +354,16 @@ impl Stitcher {
 
     pub fn width(&self) -> u32 {
         self.width
+    }
+
+    /// 当前视口顶在长图内容里的位置（自动滚动拿前后两次的差算一步滚了多少）
+    pub fn view_top(&self) -> i64 {
+        self.view_top
+    }
+
+    /// 可滚动内容区的高（固定头尾测出来之前就是整帧高）
+    pub fn content_height(&self) -> u32 {
+        self.content() as u32
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -360,7 +390,7 @@ impl Stitcher {
     /// 长图要变了：把撤销点落进历史。
     fn touch(&mut self) {
         if let Some(s) = self.checkpoint.take() {
-            self.history.push(s);
+            self.push_history(s);
         }
     }
 
@@ -380,7 +410,7 @@ impl Stitcher {
             self.down = s.down;
             self.last_seam = None;
         }
-        !self.history.is_empty()
+        !self.history.is_empty() || self.dropped > 0
     }
 
     /// 每一帧都当场并入、各算一个撤销点（单元测试用；真正采集走 `checkpoint` + `feed`）。
@@ -446,7 +476,8 @@ impl Stitcher {
             self.width = frame.width();
             self.height = frame.height();
             self.checkpoint = None;
-            self.history.push(self.snapshot());
+            let first = self.snapshot();
+            self.push_history(first);
             self.slices.push_back(Slice {
                 frame: index,
                 src_y: 0,

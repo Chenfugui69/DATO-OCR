@@ -11,7 +11,7 @@
 //! 网盘只看得到密文。各设备定时列 `items/`，没处理过的文件下载下来解密入库；
 //! 自己发的文件只留最近 24 小时 / 100 个，删掉更早的，免得目录越来越大、列一次越来越慢。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +39,18 @@ const FIRST_IMPORT: usize = 10;
 const FIRST_IMPORT_MS: i64 = 24 * 3600 * 1000;
 /// 发出时间和本机时间差多少以内算"刚复制的"（各设备时钟可能有偏差）
 const FRESH_MS: i64 = 5 * 60 * 1000;
+/// 下载的上限：一条记录（同步的图片最多 50MB，加密只多几十字节，留点余量）
+const MAX_ITEM_BYTES: u64 = 64 * 1024 * 1024;
+/// group.json、设备信息这类小文件
+const MAX_SMALL_BYTES: u64 = 256 * 1024;
+/// 列目录的回应（几百个文件名的 XML）
+const MAX_LIST_BYTES: u64 = 8 * 1024 * 1024;
+/// 同一条记录发了这么多次都没发出去（不是账号 / 限流这类该等的错），就不要了，免得堵住后面的
+const SEND_TRIES: u32 = 5;
+/// 同一个文件下载这么多次都失败，就当处理过了，不再每轮去碰它
+const FETCH_TRIES: u32 = 5;
+/// 连续失败时同步间隔逐次翻倍，最多拉长到这么久
+const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 
 /// 网盘连接参数。
 #[derive(Clone, Debug, PartialEq)]
@@ -170,7 +182,7 @@ impl Dav {
             return Ok(None);
         }
         Self::check(res.status(), "列目录")?;
-        let xml = res.text().await?;
+        let xml = String::from_utf8_lossy(&read_capped(res, MAX_LIST_BYTES).await?).into_owned();
         let own = self.url(path);
         let own = own.path().trim_end_matches('/');
         Ok(Some(
@@ -198,17 +210,22 @@ impl Dav {
     }
 
     pub async fn put(&self, path: &str, body: Vec<u8>) -> AppResult<()> {
-        let res = self.req(Method::PUT, path).body(body).send().await?;
-        Self::check(res.status(), "上传")
+        Self::check(self.put_status(path, body).await?, "上传")
     }
 
-    pub async fn get(&self, path: &str) -> AppResult<Option<Vec<u8>>> {
+    /// 上传，返回服务器回的状态码；连不上 / 没回应才是 Err。发记录时要按状态码决定重试还是丢掉
+    async fn put_status(&self, path: &str, body: Vec<u8>) -> AppResult<StatusCode> {
+        Ok(self.req(Method::PUT, path).body(body).send().await?.status())
+    }
+
+    /// 下载，最多收 `cap` 字节：网盘（或冒充网盘的服务器）回一个无穷大的文件也不会把内存吃光
+    pub async fn get(&self, path: &str, cap: u64) -> AppResult<Option<Vec<u8>>> {
         let res = self.req(Method::GET, path).send().await?;
         if res.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         Self::check(res.status(), "下载")?;
-        Ok(Some(res.bytes().await?.to_vec()))
+        Ok(Some(read_capped(res, cap).await?))
     }
 
     pub async fn delete(&self, path: &str) -> AppResult<()> {
@@ -243,7 +260,7 @@ impl Dav {
         }
         self.mkcol("items").await?;
         self.mkcol("devices").await?;
-        if let Some(bytes) = self.get("group.json").await? {
+        if let Some(bytes) = self.get("group.json", MAX_SMALL_BYTES).await? {
             let group: Group = serde_json::from_slice(&bytes)
                 .map_err(|_| AppError::msg("网盘上的 group.json 格式不对"))?;
             let salt = b64()
@@ -278,6 +295,43 @@ impl Dav {
             .await?;
         Ok(key)
     }
+}
+
+/// 收完回应体，超过 `cap` 字节就放弃：先看 Content-Length，没写或写少了的边收边数
+async fn read_capped(mut res: reqwest::Response, cap: u64) -> AppResult<Vec<u8>> {
+    let too_big = || AppError::Network("网盘上的文件大得不正常，跳过".into());
+    if res.content_length().is_some_and(|n| n > cap) {
+        return Err(too_big());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        if out.len() as u64 + chunk.len() as u64 > cap {
+            return Err(too_big());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// 发记录时服务器回的错：这条记录本身不受欢迎（4xx 里除了账号、权限、限流这类过会儿可能就好的；
+/// 507 空间不够也算——塞不进去的记录留着只会一直堵在队首）。这类直接丢掉，别的留着重试
+fn drop_on(status: StatusCode) -> bool {
+    status == StatusCode::INSUFFICIENT_STORAGE
+        || status.is_client_error()
+            && !matches!(
+                status,
+                StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::TOO_MANY_REQUESTS
+            )
+}
+
+/// 连续失败 `fails` 次后，下一轮等多久：平常就是设定的间隔，失败一次翻一倍，最多 `BACKOFF_MAX`
+/// （设定的间隔本来就更长的照旧）
+fn backoff(interval: Duration, fails: u32) -> Duration {
+    let grown = interval.saturating_mul(1u32 << fails.min(16));
+    grown.min(BACKOFF_MAX).max(interval)
 }
 
 fn dav_method(name: &'static [u8]) -> AppResult<Method> {
@@ -562,6 +616,18 @@ impl Drop for Runner {
     }
 }
 
+/// 跨轮次记着的东西
+#[derive(Default)]
+struct Progress {
+    /// 已处理过的文件名；None = 这台设备还没同步过
+    seen: Option<HashSet<String>>,
+    last_note: i64,
+    /// 队首那条记录（按记录 ID）已经发失败了几次
+    send_fail: Option<(String, u32)>,
+    /// 下载失败过的文件各失败了几次（只记还在网盘上的）
+    fetch_fail: HashMap<String, u32>,
+}
+
 struct Worker {
     dav: Dav,
     config: Config,
@@ -574,28 +640,34 @@ struct Worker {
 
 impl Worker {
     async fn run(self, mut stop: watch::Receiver<bool>) {
-        let mut seen = (self.seen_store)(None);
-        let mut last_device_note = 0i64;
+        let mut progress = Progress {
+            seen: (self.seen_store)(None),
+            ..Default::default()
+        };
+        // 连续失败了几轮：网盘出问题时别还按原来的频率去撞（坚果云之类会因此限流）
+        let mut fails = 0u32;
         loop {
             if *stop.borrow() {
                 break;
             }
-            let result = self.tick(&mut seen, &mut last_device_note).await;
+            let result = self.tick(&mut progress).await;
             {
                 let mut s = self.status.lock();
                 match result {
                     Ok(()) => {
                         s.last_sync = Some(now_ms());
                         s.error = None;
+                        fails = 0;
                     }
                     Err(err) => {
                         tracing::warn!("WebDAV 同步失败：{err}");
                         s.error = Some(crate::i18n::text(&err));
+                        fails = fails.saturating_add(1);
                     }
                 }
             }
             tokio::select! {
-                _ = tokio::time::sleep(self.config.interval) => {}
+                _ = tokio::time::sleep(backoff(self.config.interval, fails)) => {}
                 _ = self.wake.notified() => {}
                 _ = stop.changed() => {}
             }
@@ -603,21 +675,12 @@ impl Worker {
         self.status.lock().running = false;
     }
 
-    async fn tick(&self, seen: &mut Option<HashSet<String>>, last_note: &mut i64) -> AppResult<()> {
-        // 先把本机的发出去
-        loop {
-            let Some(record) = self.outbox.lock().front().cloned() else {
-                break;
-            };
-            let name = item_name(&record, &self.config.my_id);
-            let body = crypto::seal(&self.config.key, &record.encode(), AAD_RECORD);
-            self.dav.put(&format!("items/{name}"), body).await?;
-            self.outbox.lock().pop_front();
-            seen.get_or_insert_with(HashSet::new).insert(name);
-        }
+    async fn tick(&self, p: &mut Progress) -> AppResult<()> {
+        // 先把本机的发出去。发不出去也接着收：别因为一条记录卡住，别的设备发来的也收不到
+        let mut send_err = self.send_outbox(p).await.err();
 
         let now = now_ms();
-        if now - *last_note > 3600 * 1000 {
+        if now - p.last_note > 3600 * 1000 {
             let note = DavDevice {
                 device_id: self.config.my_id.clone(),
                 name: self.config.my_name.clone(),
@@ -625,13 +688,20 @@ impl Worker {
                 last_seen: now,
             };
             let body = crypto::seal(&self.config.key, &serde_json::to_vec(&note)?, AAD_DEVICE);
-            self.dav
+            // 登记失败也不耽误收：下一轮再登记
+            match self
+                .dav
                 .put(
                     &format!("devices/{}.dcr", short_id(&self.config.my_id)),
                     body,
                 )
-                .await?;
-            *last_note = now;
+                .await
+            {
+                Ok(()) => p.last_note = now,
+                Err(err) => {
+                    send_err.get_or_insert(err);
+                }
+            }
         }
 
         let names: Vec<String> = self
@@ -643,16 +713,34 @@ impl Worker {
             .filter(|e| !e.is_dir)
             .map(|e| e.name)
             .collect();
-        let first = seen.is_none();
-        let known = seen.clone().unwrap_or_default();
+        let first = p.seen.is_none();
+        let known = p.seen.clone().unwrap_or_default();
         let plan = plan(&names, &known, &self.config.my_id, now, first);
         let mut next: HashSet<String> = known;
         let last = plan.fetch.last().cloned();
+        let mut fetch_err = None;
         for name in &plan.fetch {
-            next.insert(name.clone());
-            let Some(bytes) = self.dav.get(&format!("items/{name}")).await? else {
-                continue;
+            let bytes = match self.dav.get(&format!("items/{name}"), MAX_ITEM_BYTES).await {
+                Ok(Some(bytes)) => bytes,
+                // 已经被删了（发的那台清理了旧文件）：当处理过
+                Ok(None) => {
+                    next.insert(name.clone());
+                    continue;
+                }
+                // 这一个没下下来：跳过它接着处理后面的，下一轮再试；老是失败的（太大、坏文件）几次后就不管了
+                Err(err) => {
+                    tracing::warn!(name, "下载网盘上的记录失败：{err}");
+                    let tries = p.fetch_fail.entry(name.clone()).or_insert(0);
+                    *tries += 1;
+                    if *tries >= FETCH_TRIES {
+                        next.insert(name.clone());
+                    }
+                    fetch_err.get_or_insert(err);
+                    continue;
+                }
             };
+            next.insert(name.clone());
+            p.fetch_fail.remove(name);
             let record = match crypto::open(&self.config.key, &bytes, AAD_RECORD)
                 .and_then(|b| SyncRecord::decode(&b))
             {
@@ -675,11 +763,80 @@ impl Worker {
         // 只记还在网盘上的，集合不会越长越大
         let present: HashSet<&String> = names.iter().collect();
         next.retain(|n| present.contains(n));
-        if first || next != *seen.as_ref().unwrap_or(&HashSet::new()) {
+        p.fetch_fail.retain(|n, _| present.contains(n) && !next.contains(n));
+        if first || next != *p.seen.as_ref().unwrap_or(&HashSet::new()) {
             (self.seen_store)(Some(&next));
         }
-        *seen = Some(next);
-        Ok(())
+        p.seen = Some(next);
+        match send_err.or(fetch_err) {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// 把发件箱里的记录按顺序发出去，遇到发不出去的就停下（Err），留着下一轮再发。
+    async fn send_outbox(&self, p: &mut Progress) -> AppResult<()> {
+        loop {
+            let Some(record) = self.outbox.lock().front().cloned() else {
+                return Ok(());
+            };
+            let name = item_name(&record, &self.config.my_id);
+            let body = crypto::seal(&self.config.key, &record.encode(), AAD_RECORD);
+            let sent = self
+                .dav
+                .put_status(&format!("items/{name}"), body)
+                .await
+                .and_then(|status| {
+                    if drop_on(status) {
+                        Ok(Some(status))
+                    } else {
+                        Dav::check(status, "上传").map(|()| None)
+                    }
+                });
+            match sent {
+                // 发出去了
+                Ok(None) => {
+                    p.seen.get_or_insert_with(HashSet::new).insert(name);
+                    p.send_fail = None;
+                    self.pop_front(&record.id);
+                }
+                // 服务器明确不收这一条：丢掉，后面的接着发
+                Ok(Some(status)) => {
+                    tracing::warn!(
+                        status = status.as_u16(),
+                        "网盘不收这条记录，丢掉不再重发"
+                    );
+                    p.send_fail = None;
+                    self.pop_front(&record.id);
+                }
+                Err(err) => {
+                    let tries = match &mut p.send_fail {
+                        Some((id, n)) if *id == record.id => {
+                            *n += 1;
+                            *n
+                        }
+                        other => {
+                            *other = Some((record.id.clone(), 1));
+                            1
+                        }
+                    };
+                    if tries >= SEND_TRIES {
+                        tracing::warn!("一条记录连发 {tries} 次都没发出去，丢掉：{err}");
+                        p.send_fail = None;
+                        self.pop_front(&record.id);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// 发完（或放弃）队首那条：上传期间队列满了可能已经把它挤掉，所以按 ID 认，不是它就不动
+    fn pop_front(&self, id: &str) {
+        let mut q = self.outbox.lock();
+        if q.front().is_some_and(|r| r.id == id) {
+            q.pop_front();
+        }
     }
 }
 
@@ -695,7 +852,10 @@ pub async fn devices(
         if entry.is_dir || !entry.name.ends_with(".dcr") {
             continue;
         }
-        let Some(bytes) = dav.get(&format!("devices/{}", entry.name)).await? else {
+        let Some(bytes) = dav
+            .get(&format!("devices/{}", entry.name), MAX_SMALL_BYTES)
+            .await?
+        else {
             continue;
         };
         if let Ok(plain) = crypto::open(key, &bytes, AAD_DEVICE) {

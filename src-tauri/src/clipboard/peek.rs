@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::error::{AppError, AppResult};
 use crate::platform::{self, FloatingKind, PhysicalRect};
 use crate::state::state;
-use crate::storage::clipboard as repo;
+use crate::storage::clipboard::ClipItem;
 use crate::wm;
 
 pub const LABEL: &str = "clip-peek";
@@ -54,12 +54,13 @@ fn window(app: &AppHandle) -> AppResult<tauri::WebviewWindow> {
     Ok(w)
 }
 
-/// 在面板里那张卡片的正上方显示第 `id` 条的预览。主线程上调用
-pub fn show(app: &AppHandle, id: i64, card: CardRect) -> AppResult<()> {
+/// 在面板里那张卡片的正上方显示 `item` 这条的预览。主线程上调用；`item` 由调用方在后台线程查好
+/// （主线程上不碰数据库）
+pub fn show(app: &AppHandle, item: &ClipItem, card: CardRect) -> AppResult<()> {
+    let id = item.id;
     let panel = app
         .get_webview_window(super::panel::LABEL)
         .ok_or_else(|| AppError::msg("剪贴板面板不在"))?;
-    let item = state(app).db.with(|c| repo::get_detail(c, id))?.item;
     let origin = panel.inner_position()?;
     let ps = panel.scale_factor().unwrap_or(1.0);
     // 卡片在屏幕上的位置（物理像素）

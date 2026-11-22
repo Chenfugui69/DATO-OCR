@@ -17,13 +17,16 @@ import {
   LayoutGrid,
   Link2,
   ListFilter,
+  ListOrdered,
   type LucideIcon,
   MoreHorizontal,
+  Pause,
   Pin,
   Search,
   Settings,
   Sparkles,
   Star,
+  TextQuote,
   Type,
   X,
 } from 'lucide-react';
@@ -34,21 +37,25 @@ import { useEvent } from '@/lib/events';
 import { useGlassSnapshot } from '@/lib/glassSnapshot';
 import { ai, clipboard, ocr, system, translate } from '@/lib/ipc';
 import { useSettings, useSettingsStore } from '@/lib/settings';
-import { assetUrl, isMac, modKey } from '@/lib/platform';
-import { useClipItems, useLiveInvalidation } from '@/lib/queries';
+import { accelLabel, assetUrl, isMac, modKey } from '@/lib/platform';
+import { refetchClipsFirstPage, useClipItems, useLiveInvalidation } from '@/lib/queries';
 import type { ClipDetail, ClipItem, ClipType, SmartSuggestion } from '@/lib/types';
 import { EmptyState, SearchField, Skeleton } from '@/ui/controls';
 import { appMenuClosed, isAppMenuOpen, isNativeMenuOpen, popupAppMenu, runAppMenuPick } from '@/ui/nativeMenu';
 import { DropdownMenu, notify } from '@/ui/overlays';
 
-import { clipMenu } from './actions';
+import { clipMenu, moveSnippet, snippetMenu } from './actions';
 import { BoardTabs, boardColor, moveToBoard } from './BoardTabs';
 import { useCardDrag, useKeyHeld, useMultiPick } from './cardGestures';
 import { type CardAction, ClipCard, isGifItem, preloadCard } from './ClipCard';
+import { pausedUntilLabel, useClipStatus } from './clipStatus';
+import { MaybeConcealed } from './Concealed';
+import { clipDetailPreview, PREVIEW_MAX_CHARS } from './detail';
 import { type DateRange, FilterPanel, rangeBounds } from './FilterPanel';
 import { HScrollbar } from './HScrollbar';
 import { OtpBody } from './OtpBody';
 import { PickBar } from './PickBar';
+import { type SnippetDraft, SnippetSheet } from './SnippetEditor';
 import { type OrbColor, ORB_COLORS, WaterOrb } from './WaterOrb';
 import { ZoomImage } from './ZoomImage';
 
@@ -84,7 +91,12 @@ const FILTER_ICONS: Partial<Record<Filter, LucideIcon>> = {
   favorite: Star,
 };
 
-function queryOf(filter: Filter, keyword: string, board: number | null, app: string | null, range: DateRange | null) {
+/** 片段卡片标题栏的颜色（片段没有来源应用，统一一个靛蓝） */
+const SNIPPET_COLOR = '#5856d6';
+
+function queryOf(filter: Filter, keyword: string, board: number | null, app: string | null, range: DateRange | null, snippets: boolean) {
+  // 常用片段：只认关键词，按用户排的顺序一次给全（历史的类型 / 应用 / 日期筛选不管片段）
+  if (snippets) return { keyword: keyword || undefined, snippets: true };
   return {
     keyword: keyword || undefined,
     groupId: board,
@@ -106,7 +118,6 @@ export default function PanelView() {
   useGlassSnapshot();
   const { t } = useTranslation();
   const qc = useQueryClient();
-  useLiveInvalidation();
   const [style, setStyle] = useState<'bottom' | 'vertical'>('bottom');
   const settings = useSettings();
   const blur = !!settings?.clipboard.panelBlur;
@@ -187,6 +198,12 @@ export default function PanelView() {
   const showGen = useRef(0);
   /** 当前看的分组（Paste 的图钉板）；null = 剪贴板（全部历史） */
   const [board, setBoard] = useState<number | null>(null);
+  /** 正在看常用片段（分组标签栏里固定的那个入口） */
+  const [snippetView, setSnippetView] = useState(false);
+  /** 正在新建 / 编辑的片段（盖在面板上的编辑框） */
+  const [snippetDraft, setSnippetDraft] = useState<SnippetDraft | null>(null);
+  /** 暂停记录、顺序粘贴的队列（顶栏的小提示） */
+  const clipStatus = useClipStatus();
   const [selected, setSelected] = useState(0);
   // 选中框只在用户自己挑过之后才画（方向键、点卡片）：刚打开时第一张就带着框，看着像点过它。
   // 回车粘贴的照样是第一张
@@ -201,6 +218,10 @@ export default function PanelView() {
   const hiding = useRef(false);
   const visibleRef = useRef(false);
   visibleRef.current = visible;
+  /** 面板最近一次弹出的时间：弹出后 visible 要过一帧才变 true，这段时间里来的变化也算有人看 */
+  const shownAt = useRef(0);
+  // 面板常驻、平时藏着：藏着时剪贴板变了只标记过期，不立即重查已经加载的那些页（弹出时 refetchClipsFirstPage 再拉）
+  useLiveInvalidation(() => document.visibilityState !== 'hidden' && (visibleRef.current || Date.now() - shownAt.current < 1000));
   /** 右键菜单关掉之后盯一下焦点（见 watchFocus） */
   const focusWatch = useRef<number | undefined>(undefined);
 
@@ -209,7 +230,10 @@ export default function PanelView() {
     return () => window.clearTimeout(id);
   }, [keyword]);
 
-  const query = useClipItems(useMemo(() => queryOf(filter, debounced, board, app, range), [filter, debounced, board, app, range]), 50);
+  const query = useClipItems(
+    useMemo(() => queryOf(filter, debounced, board, app, range, snippetView), [filter, debounced, board, app, range, snippetView]),
+    50,
+  );
   const fetched = useMemo(() => query.data?.pages.flatMap((p) => p.items) ?? [], [query.data]);
   // 卡片标题栏跟着来源应用图标的主色走（像 Paste）。后端按图标缓存；这里也记着问过的，只问新出现的图标
   const colorCache = useRef<Record<string, string>>({});
@@ -243,7 +267,10 @@ export default function PanelView() {
   );
   const groups = useQuery({ queryKey: ['clip-groups'], queryFn: clipboard.groups });
   const boardGroup = board === null ? undefined : groups.data?.find((g) => g.id === board);
-  const boardStyle = useMemo(() => (boardGroup ? { color: boardColor(boardGroup), name: boardGroup.name } : undefined), [boardGroup]);
+  const boardStyle = useMemo(
+    () => (snippetView ? { color: SNIPPET_COLOR, name: t('clip.snippet.tab') } : boardGroup ? { color: boardColor(boardGroup), name: boardGroup.name } : undefined),
+    [boardGroup, snippetView, t],
+  );
   // 分组被删了（别的窗口里删的）：回到剪贴板
   useEffect(() => {
     if (board !== null && groups.data && !groups.data.some((g) => g.id === board)) setBoard(null);
@@ -286,7 +313,7 @@ export default function PanelView() {
   /** 勾上的按列表里的顺序排（复制、粘贴时就是这个顺序） */
   const pickedInOrder = useCallback(() => items.filter((i) => picked.has(i.id)).map((i) => i.id), [items, picked]);
   // 换了筛选 / 分组 / 搜索词，勾的那些多半不在眼前了：清掉
-  useEffect(() => clearPicks(), [filter, app, range, board, debounced, clearPicks]);
+  useEffect(() => clearPicks(), [filter, app, range, board, snippetView, debounced, clearPicks]);
   // 筛选面板开着：点它和筛选按钮以外的地方就收起
   useEffect(() => {
     if (!filterOpen) return;
@@ -384,6 +411,25 @@ export default function PanelView() {
       .then(() => notify.success(t('clip.copiedMany', { count: ids.length })))
       .catch(notify.error);
   }, [pickedInOrder, t]);
+  /**
+   * 顺序粘贴：勾上的按列表顺序排进队列，面板收起；之后在要粘的地方每按一次"粘贴队列里的下一条"粘一条。
+   * 面板收起后面板里的提示就看不到了，用右下角的系统提示说一声（没设快捷键的提醒去设）
+   */
+  const startQueue = useCallback(() => {
+    const ids = pickedInOrder();
+    if (ids.length < 2) return;
+    const key = useSettingsStore.getState().settings?.hotkeys.pasteNext ?? '';
+    clipboard
+      .queueSet(ids)
+      .then((n) => {
+        void system
+          .toast(key ? 'success' : 'info', key ? t('clip.queue.started', { count: n, key: accelLabel(key) }) : t('clip.queue.noHotkey', { count: n }))
+          .catch(() => undefined);
+        clearPicks();
+        hideRef.current();
+      })
+      .catch(notify.error);
+  }, [pickedInOrder, clearPicks, t]);
   const { dragging, onPointerDown: onCardPointerDown } = useCardDrag({
     idsFor: (id) => (picked.has(id) ? pickedInOrder() : [id]),
     // 拖着的那张放最上面
@@ -409,7 +455,11 @@ export default function PanelView() {
           resetAway();
         });
     },
-    onDropOnBoard: (ids, target) => moveToBoard(ids, target, groups.data ?? [], t),
+    // 片段不进分组（它不在历史里，进了分组也看不到）
+    onDropOnBoard: (ids, target) => {
+      const keep = ids.filter((id) => !items.find((i) => i.id === id)?.snippet);
+      if (keep.length) moveToBoard(keep, target, groups.data ?? [], t);
+    },
     // macOS：系统原生拖拽（跟手、目标程序自己收）。被别的程序收下时 Rust 已经藏好了面板，这里只复原状态
     native: isMac
       ? {
@@ -452,7 +502,8 @@ export default function PanelView() {
   const shiftHeld = useKeyHeld('Shift', visible);
   const [hoverId, setHoverId] = useState<number | null>(null);
   useEffect(() => {
-    if (!shiftHeld || hoverId === null || dragging) {
+    // 隐藏内容不放大预览（悬浮预览不打码）
+    if (!shiftHeld || hoverId === null || dragging || items.find((i) => i.id === hoverId)?.concealed) {
       void clipboard.peekHide().catch(() => undefined);
       return;
     }
@@ -460,6 +511,8 @@ export default function PanelView() {
     if (!card) return;
     const r = card.getBoundingClientRect();
     void clipboard.peekShow(hoverId, { x: r.left, y: r.top, width: r.width, height: r.height }).catch(() => undefined);
+    // items 只用来看这张是不是隐藏内容，不跟着它重跑（列表一变就重新弹预览）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shiftHeld, hoverId, dragging]);
 
   // 横向卡片条：鼠标滚轮竖着滚 = 横着走，带一点缓动，不是一格一格地跳。
@@ -547,6 +600,7 @@ export default function PanelView() {
     };
   }, [horizontal, scrollFeel]);
 
+  const hideRef = useRef<() => void>(() => undefined);
   const hide = useCallback(() => {
     window.clearInterval(focusWatch.current);
     if (hiding.current) return;
@@ -561,9 +615,11 @@ export default function PanelView() {
       blurRef.current || stillRef.current ? 0 : 200,
     );
   }, []);
+  hideRef.current = hide;
 
   useEvent('clipboard-panel-show', (p) => {
     showGen.current += 1;
+    shownAt.current = Date.now();
     setRaised(null);
     setReserve(p.reserve);
     hiding.current = false;
@@ -579,6 +635,8 @@ export default function PanelView() {
     setShowSel(false);
     setPreview(null);
     setBoard(null);
+    setSnippetView(false);
+    setSnippetDraft(null);
     clearPicks();
     // 拖卡片的影子窗口先建好，第一次拖不用等（macOS 用系统原生拖拽，没有影子窗口）
     if (!isMac) void clipboard.ghostPrepare().catch(() => undefined);
@@ -589,7 +647,8 @@ export default function PanelView() {
     glowQuiet.current = true;
     setSmart(null);
     setGlowFading(false);
-    void qc.invalidateQueries({ queryKey: ['clips'] });
+    // 回到第一页再拉：之前滚出来的几十页不用跟着全部重查一遍
+    void refetchClipsFirstPage(qc);
     scrollRef.current?.scrollTo({ left: 0, top: 0 });
   });
 
@@ -628,7 +687,8 @@ export default function PanelView() {
   const openPreview = useCallback(async (item: ClipItem, withTranslation = false) => {
     setPreview({ item, translation: withTranslation ? 'loading' : undefined });
     try {
-      const detail = await clipboard.get(item.id);
+      // 只取前面一段：一条文字可能有几 MB，整段过 IPC、整段渲染要卡一下
+      const detail = await clipDetailPreview(item.id, PREVIEW_MAX_CHARS);
       setPreview((p) => (p?.item.id === item.id ? { ...p, detail } : p));
       if (withTranslation) {
         const r = await translate.text({ text: detail.contentText ?? item.preview ?? '' });
@@ -648,6 +708,8 @@ export default function PanelView() {
   const startSmart = useCallback(() => {
     if (smart?.phase === 'thinking') return;
     const run = ++smartRun.current;
+    // 推荐的是历史里的：在看片段的话先回到历史
+    setSnippetView(false);
     setSmart({ phase: 'thinking' });
     const show = (r: SmartSuggestion, refining: boolean) => {
       setSmart({ phase: 'done', refining, ...r });
@@ -765,10 +827,17 @@ export default function PanelView() {
     (item: ClipItem) => {
       // 自己画的菜单窗口（和托盘、贴图的右键菜单同一个）：图标、圆角、深浅色和面板一致，比系统菜单好看；
       // 菜单窗口会拿走焦点，面板这边先别因为失焦收起，改成盯着"前台还是不是我们的窗口"
-      void popupAppMenu(
-        getCurrentWindow().label,
-        clipMenu(item, t, { groups: groups.data ?? [], inPanel: true, inBoard: board !== null, onTranslate: (i) => void openPreview(i, true), onDialogClosed: watchFocus }),
-      )
+      const list = live.current.items;
+      const index = list.findIndex((i) => i.id === item.id);
+      const menu = item.snippet
+        ? snippetMenu(item, t, {
+            onEdit: (i) => void clipboard.get(i.id).then((d) => setSnippetDraft({ id: i.id, title: i.snippetTitle ?? '', text: d.contentText ?? '' }), notify.error),
+            onMove: (i, dir) => void moveSnippet(live.current.items, i, dir).catch(notify.error),
+            first: index <= 0,
+            last: index >= list.length - 1,
+          })
+        : clipMenu(item, t, { groups: groups.data ?? [], inPanel: true, inBoard: board !== null, onTranslate: (i) => void openPreview(i, true), onDialogClosed: watchFocus });
+      void popupAppMenu(getCurrentWindow().label, menu)
         .catch(notify.error)
         .finally(watchFocus);
     },
@@ -824,7 +893,8 @@ export default function PanelView() {
       const nextKey = horizontal ? 'ArrowRight' : 'ArrowDown';
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (preview) setPreview(null);
+        if (snippetDraft) setSnippetDraft(null);
+        else if (preview) setPreview(null);
         else if (picked.size) clearPicks();
         else if (filterOpen) setFilterOpen(false);
         else if (searching || keyword || filter !== 'all' || app || range) {
@@ -903,12 +973,13 @@ export default function PanelView() {
         void clipboard.remove([item.id]).catch(notify.error);
         return;
       }
-      if (modKey(e) && e.key.toLowerCase() === 'p' && item) {
+      // 置顶、收藏对片段没有意义（片段按自己排的顺序）
+      if (modKey(e) && e.key.toLowerCase() === 'p' && item && !item.snippet) {
         e.preventDefault();
         void clipboard.setPinned(item.id, !item.pinned).then(() => qc.invalidateQueries({ queryKey: ['clips'] }));
         return;
       }
-      if (modKey(e) && e.key.toLowerCase() === 'd' && item) {
+      if (modKey(e) && e.key.toLowerCase() === 'd' && item && !item.snippet) {
         e.preventDefault();
         void clipboard.setFavorite(item.id, !item.favorite).then(() => qc.invalidateQueries({ queryKey: ['clips'] }));
         return;
@@ -920,7 +991,7 @@ export default function PanelView() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [visible, items, selected, showSel, horizontal, preview, filter, app, range, filterOpen, keyword, smart, clearSmart, hide, paste, openPreview, qc, t, picked, clearPicks, copyPicked]);
+  }, [visible, items, selected, showSel, horizontal, preview, snippetDraft, filter, app, range, filterOpen, keyword, smart, clearSmart, hide, paste, openPreview, qc, t, picked, clearPicks, copyPicked]);
 
   // 每张卡片的回调按卡片 id 缓存成固定的函数，调用时再取最新的状态。卡片组件做了 memo，
   // 回调要是每次渲染都新建，memo 就白做了：面板跟着滚动、悬停换卡片一次次重新渲染时，
@@ -954,6 +1025,11 @@ export default function PanelView() {
     }
     return h;
   };
+  // 列表变了：不在列表里的卡片的回调清掉（面板常驻，不清的话每条见过的记录都留一份）
+  useEffect(() => {
+    const ids = new Set(items.map((i) => i.id));
+    for (const id of cardHandlers.current.keys()) if (!ids.has(id)) cardHandlers.current.delete(id);
+  }, [items]);
 
 
   const filtered = filter !== 'all' || app !== null || range !== null;
@@ -1013,14 +1089,42 @@ export default function PanelView() {
         board={board}
         onSelect={(b) => {
           setBoard(b);
+          setSnippetView(false);
           setSelected(0);
           setSmart(null);
         }}
         onMenuClosed={watchFocus}
         compact={searchOpen}
+        snippets={snippetView}
+        onSnippets={() => {
+          setSnippetView(true);
+          setBoard(null);
+          setSelected(0);
+          setSmart(null);
+        }}
+        onAddSnippet={() => setSnippetDraft({ title: '', text: '' })}
       >
-        {/* 多选了几张：跟在分组标签后面，复制 / 取消（也可以 Ctrl+C、Esc），勾上的还能一起拖出去粘贴 */}
-        <PickBar count={picked.size} onCopy={copyPicked} onClear={clearPicks} />
+        {/* 多选了几张：跟在分组标签后面，复制 / 顺序粘贴 / 取消（也可以 Ctrl+C、Esc），勾上的还能一起拖出去粘贴 */}
+        <PickBar count={picked.size} onCopy={copyPicked} onClear={clearPicks} onQueue={startQueue} />
+        {/* 暂停记录中 / 顺序粘贴还有几条没粘：小提示 + 恢复 / 清空 */}
+        {clipStatus?.paused && (
+          <span className="panel__status panel__status--paused" title={t('clip.pause.hint')}>
+            <Pause size={12} strokeWidth={2.4} />
+            {pausedUntilLabel(clipStatus) ? t('clip.pause.until', { time: pausedUntilLabel(clipStatus) }) : t('clip.pause.paused')}
+            <button type="button" className="panel__status-btn" onClick={() => void clipboard.resume().catch(notify.error)}>
+              {t('clip.pause.resume')}
+            </button>
+          </span>
+        )}
+        {!!clipStatus?.queue && (
+          <span className="panel__status" title={t('clip.queue.hint')}>
+            <ListOrdered size={12} strokeWidth={2.4} />
+            {t('clip.queue.remaining', { count: clipStatus.queue })}
+            <button type="button" className="panel__status-btn" onClick={() => void clipboard.queueClear().catch(notify.error)}>
+              {t('clip.queue.clear')}
+            </button>
+          </span>
+        )}
       </BoardTabs>
     );
 
@@ -1058,12 +1162,14 @@ export default function PanelView() {
           type={filter === 'all' ? null : filter}
           onType={(f) => {
             setFilter(f ?? 'all');
+            setSnippetView(false);
             setSelected(0);
             setSmart(null);
           }}
           app={app}
           onApp={(a) => {
             setApp(a);
+            setSnippetView(false);
             setSelected(0);
             setSmart(null);
           }}
@@ -1071,12 +1177,14 @@ export default function PanelView() {
           board={board}
           onBoard={(b) => {
             setBoard(b);
+            setSnippetView(false);
             setSelected(0);
             setSmart(null);
           }}
           range={range}
           onRange={(r) => {
             setRange(r);
+            setSnippetView(false);
             setSelected(0);
             setSmart(null);
           }}
@@ -1139,6 +1247,15 @@ export default function PanelView() {
                   onSelect: () => void useSettingsStore.getState().update((d) => void (d.clipboard.singleClickPaste = !singleClick)).catch(notify.error),
                 },
                 { separator: true },
+                // 暂停记录（和托盘菜单里的一样，只在内存里，重启就恢复）
+                ...(clipStatus?.paused
+                  ? [{ label: t('clip.pause.resume'), onSelect: () => void clipboard.resume().catch(notify.error) }]
+                  : [
+                      { label: t('clip.pause.for10m'), onSelect: () => void clipboard.pause(10).catch(notify.error) },
+                      { label: t('clip.pause.for1h'), onSelect: () => void clipboard.pause(60).catch(notify.error) },
+                      { label: t('clip.pause.untilResume'), onSelect: () => void clipboard.pause(null).catch(notify.error) },
+                    ]),
+                { separator: true },
                 {
                   label: t('clip.panelSettings'),
                   icon: Settings,
@@ -1173,12 +1290,14 @@ export default function PanelView() {
             type={filter === 'all' ? null : filter}
             onType={(f) => {
               setFilter(f ?? 'all');
+              setSnippetView(false);
               setSelected(0);
               setSmart(null);
             }}
             app={app}
             onApp={(a) => {
               setApp(a);
+              setSnippetView(false);
               setSelected(0);
               setSmart(null);
             }}
@@ -1186,12 +1305,14 @@ export default function PanelView() {
             board={board}
             onBoard={(b) => {
               setBoard(b);
+              setSnippetView(false);
               setSelected(0);
               setSmart(null);
             }}
             range={range}
             onRange={(r) => {
               setRange(r);
+              setSnippetView(false);
               setSelected(0);
               setSmart(null);
             }}
@@ -1203,6 +1324,8 @@ export default function PanelView() {
             <div className="panel__loading">
               <Skeleton />
             </div>
+          ) : items.length === 0 && snippetView ? (
+            <EmptyState icon={TextQuote} title={debounced ? t('clip.noMatch') : t('clip.snippet.empty')} description={debounced ? undefined : t('clip.snippet.emptyDesc')} />
           ) : items.length === 0 ? (
             <EmptyState icon={Clipboard} title={debounced ? t('clip.noMatch') : t('clip.empty')} description={debounced ? undefined : t('clip.emptyDesc')} />
           ) : (
@@ -1250,6 +1373,8 @@ export default function PanelView() {
 
         {horizontal && <HScrollbar target={scrollRef} watch={`${items.length}:${query.isLoading}:${style}`} />}
 
+        {snippetDraft && <SnippetSheet draft={snippetDraft} onDone={() => setSnippetDraft(null)} />}
+
         {preview && (
           <div className="panel__preview" onClick={() => setPreview(null)}>
             <div
@@ -1265,7 +1390,9 @@ export default function PanelView() {
                   <OtpBody item={preview.item} variant="detail" />
                 </div>
               ) : (
-                <div className="panel__preview-text cn-selectable">{preview.detail?.contentText ?? preview.item.preview}</div>
+                <div className="panel__preview-text cn-selectable">
+                  <MaybeConcealed concealed={preview.item.concealed}>{preview.detail?.contentText ?? preview.item.preview}</MaybeConcealed>
+                </div>
               )}
               {preview.translation && (
                 <div className="panel__preview-trans cn-selectable">

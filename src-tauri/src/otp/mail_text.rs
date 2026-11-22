@@ -20,6 +20,11 @@ pub struct MailCode {
 
 /// 一封原始邮件（RFC 822）里的验证码；不是验证码邮件返回 None。
 pub fn extract(raw: &[u8]) -> Option<MailCode> {
+    // mailparse 拆多段邮件是递归的、没有层数上限：几百 KB 里能套几千层，后台线程的栈会被撑爆
+    // （release 是 panic=abort，整个程序直接退出）。正常的验证码邮件顶多套三四层，分段多得离谱的直接不看
+    if count_boundaries(raw) > MAX_BOUNDARIES {
+        return None;
+    }
     let mail = mailparse::parse_mail(raw).ok()?;
     let subject = mail.headers.get_first_value("Subject").unwrap_or_default();
     let subject = collapse(&subject, false);
@@ -47,6 +52,17 @@ pub fn extract(raw: &[u8]) -> Option<MailCode> {
             .collect::<Vec<_>>()
             .join("\n"),
     })
+}
+
+/// 一封邮件里最多允许出现这么多个 `boundary=`（每个多段结构一个）
+const MAX_BOUNDARIES: usize = 20;
+
+/// 原文里 `boundary=` 出现的次数（不分大小写）：每多一层多段结构就多一个，用来在解析前估计嵌套层数
+fn count_boundaries(raw: &[u8]) -> usize {
+    const NEEDLE: &[u8] = b"boundary=";
+    raw.windows(NEEDLE.len())
+        .filter(|w| w.eq_ignore_ascii_case(NEEDLE))
+        .count()
 }
 
 fn in_body(subject: &str, body: &str) -> Option<String> {

@@ -72,6 +72,29 @@ thread_local! {
     static PADS: RefCell<HashMap<isize, f32>> = RefCell::new(HashMap::new());
 }
 
+/// 窗口销毁了：按句柄记的背板、留边、"只保留一块"都清掉。句柄会被系统回收给以后新建的窗口，
+/// 留着的话那个新窗口一挂背板就套上旧窗口的留边 / 区域，旧背板的合成对象也一直不释放。
+/// 背板和留边是 UI 线程的线程局部变量，所以只能在 UI 线程调用（销毁事件就在 UI 线程上）
+pub fn forget_window(key: isize) {
+    let backdrop = BACKDROPS.with(|b| b.borrow_mut().remove(&key));
+    drop(backdrop);
+    PADS.with(|p| p.borrow_mut().remove(&key));
+    if let Some(map) = REGION_RECT.lock().as_mut() {
+        map.remove(&key);
+    }
+}
+
+/// 建窗口时调一次：窗口销毁时 `forget_window`。句柄要趁窗口还活着时取，销毁事件里已经取不到了
+pub fn forget_on_destroy(window: &WebviewWindow) {
+    let Ok(h) = window.hwnd() else { return };
+    let key = h.0 as isize;
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            forget_window(key);
+        }
+    });
+}
+
 /// 背板"铺满"时的范围：整个窗口减去四周留给阴影的边
 fn full_rect(h: HWND) -> (Vector2, Vector2) {
     let pad = PADS.with(|p| p.borrow().get(&(h.0 as isize)).copied()).unwrap_or(0.0);

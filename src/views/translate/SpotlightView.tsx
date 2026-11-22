@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next';
 import { useEvent } from '@/lib/events';
 
 import { TranslateBox } from './TranslateBox';
+import { useTranslateHistory } from './useTranslateHistory';
 
 /** 四周给阴影留的透明边（CSS 像素），和 Rust 那边窗口宽度里算的一致 */
 const PAD = 24;
@@ -45,7 +46,13 @@ export default function SpotlightView() {
     return () => window.clearTimeout(id);
   }, [text]);
 
-  const hide = useCallback(() => void getCurrentWindow().hide(), []);
+  // 翻译记录：边打边译，只存停下来的那次（停顿较久、复制了结果、收起时）
+  const history = useTranslateHistory('input', true);
+  const { flush: flushHistory } = history;
+  const hide = useCallback(() => {
+    flushHistory();
+    void getCurrentWindow().hide();
+  }, [flushHistory]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -108,7 +115,7 @@ export default function SpotlightView() {
         </div>
         {query && (
           <div className="sp-results" style={{ maxHeight: maxResults }}>
-            <TranslateBox text={query} compact />
+            <TranslateBox text={query} compact onResult={history.onResult} />
           </div>
         )}
       </div>
