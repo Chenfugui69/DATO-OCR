@@ -102,10 +102,14 @@ pub struct McpStatus {
 
 pub fn status(app: &AppHandle) -> McpStatus {
     let port = state(app).settings.read().mcp.port;
+    // 先拿令牌再看 RUNNING：令牌缺了会重新生成，生成时要锁 RUNNING。写在结构体字面量里的话，
+    // `RUNNING.lock()` 的临时锁要到整句结束才放开，这时再生成令牌就会自己卡死自己
+    let token = token(app);
+    let running = RUNNING.lock().is_some();
     McpStatus {
-        running: RUNNING.lock().is_some(),
+        running,
         url: format!("http://127.0.0.1:{port}/mcp"),
-        token: token(app),
+        token,
         error: LAST_ERROR.lock().clone(),
         command: std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())

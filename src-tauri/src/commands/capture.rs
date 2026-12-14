@@ -1,5 +1,7 @@
 //! 截图 / 长截图 / 贴图 / 编辑器命令。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use tauri::ipc::Request;
 use tauri::AppHandle;
 
@@ -93,22 +95,36 @@ pub async fn capture_detect_structure(
     monitor_id: u64,
     rect: PhysicalRect,
 ) -> AppResult<Option<&'static str>> {
+    // 拖选区、微调时每停一下就会来一次。识字引擎只有一个、排队用，过时的请求（后面已经又来了新的，
+    // 页面也会丢掉它的结果）别再去识字，免得排在用户真正点的「识别」前面
+    let seq = DETECT_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     blocking(move || {
         // 不缩小：一像素的表格线缩一半就淡得认不出了。逐像素比一遍，几百万像素也就几十毫秒
         let image = selection_image(&app, session_id, monitor_id, rect)?;
-        detect_structure(&app, &image)
+        detect_structure(&app, &image, &|| DETECT_SEQ.load(Ordering::SeqCst) == seq)
     })
     .await
 }
 
-/// 一张图看起来是表格（有格子线）还是公式（截图选区、贴图共用）
-fn detect_structure(app: &AppHandle, image: &image::RgbaImage) -> AppResult<Option<&'static str>> {
+/// 截图选区的结构检测发到第几次了（见 `capture_detect_structure`）
+static DETECT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 一张图看起来是表格（有格子线）还是公式（截图选区、贴图共用）。
+/// `latest`：这次请求还是不是最新的；过时了就不去识字，直接当"都不像"返回
+fn detect_structure(
+    app: &AppHandle,
+    image: &image::RgbaImage,
+    latest: &dyn Fn() -> bool,
+) -> AppResult<Option<&'static str>> {
     if crate::ocr::table::looks_like_table(image) {
         return Ok(Some("table"));
     }
     // 公式要识字才看得出来：只看不大的图（公式一般不大），大图里有分数线才看
     let pixels = image.width() * image.height();
     if pixels > 1_500_000 && crate::ocr::formula::fraction_bars(image) == 0 {
+        return Ok(None);
+    }
+    if !latest() {
         return Ok(None);
     }
     let result = crate::ocr::recognize(app, image, None, pixels < 400_000)?;
@@ -657,7 +673,7 @@ pub async fn pin_scan_codes(app: AppHandle, label: String) -> AppResult<Vec<Scan
 /// 贴图看起来是表格还是公式（贴图右下角的小提示）
 #[tauri::command]
 pub async fn pin_detect_structure(app: AppHandle, label: String) -> AppResult<Option<&'static str>> {
-    blocking(move || detect_structure(&app, &pin_image(&app, &label)?)).await
+    blocking(move || detect_structure(&app, &pin_image(&app, &label)?, &|| true)).await
 }
 
 /// 贴图里的表格：认出每张表、量好每格，像截图里一样原位盖在图上能改（图片编号跟着贴图一起清）

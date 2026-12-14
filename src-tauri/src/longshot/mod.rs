@@ -818,10 +818,13 @@ pub fn finish(app: &AppHandle) {
         .save_to_library
         .then(|| image.clone());
     // 截完就已经在剪贴板里了，不用再到编辑窗口里点一次复制（要标注的话标完再复制会盖掉这一份）
-    let copied = platform::clipboard_write(&platform::ClipboardPayload::Image {
-        image: image.clone(),
-        png: None,
-    });
+    // 写剪贴板只借用图片：把图放进去、写完再原样拿回来，不另外复制一份（长图可以有几百 MB）
+    let payload = platform::ClipboardPayload::Image { image, png: None };
+    let copied = platform::clipboard_write(&payload);
+    // 上面刚放进去的就是图片，走不到 else
+    let platform::ClipboardPayload::Image { image, .. } = payload else {
+        return;
+    };
     match editor::open(app, image, None) {
         Ok(doc_id) => {
             match copied {

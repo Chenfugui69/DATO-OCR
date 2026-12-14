@@ -13,12 +13,14 @@ use crate::storage::clipboard::{
 
 #[tauri::command]
 pub async fn clipboard_query(app: AppHandle, query: ClipQuery) -> AppResult<ClipPage> {
-    state(&app).db.with(|c| repo::query(c, &query))
+    // 数据库读写放到阻塞线程池：数据库只有一把锁，碰上后台 VACUUM / 批量清理时会等好一阵，
+    // 在异步运行时的工作线程上干等会把其他命令（窗口、菜单…）一起拖住
+    blocking(move || state(&app).db.with(|c| repo::query(c, &query))).await
 }
 
 #[tauri::command]
 pub async fn clipboard_get(app: AppHandle, id: i64) -> AppResult<ClipDetail> {
-    state(&app).db.with(|c| repo::get_detail(c, id))
+    blocking(move || state(&app).db.with(|c| repo::get_detail(c, id))).await
 }
 
 /// GIF 卡片的预览：返回数据目录里那份副本的相对路径，早先的记录没有就现在补一份。
@@ -103,10 +105,16 @@ pub async fn clipboard_preview_current() -> AppResult<Option<i64>> {
 /// 按住 Shift 的悬浮预览：在面板里那张卡片正上方显示（`card` 是卡片在面板页面里的位置，CSS 像素）
 #[tauri::command]
 pub async fn clipboard_peek_show(app: AppHandle, id: i64, card: clipboard::peek::CardRect) -> AppResult<()> {
+    // 先在后台把这条读出来，主线程上只摆窗口：主线程上碰数据库，赶上数据库被占着（后台 VACUUM、
+    // 批量清理）整个界面都会卡住
+    let item = {
+        let app = app.clone();
+        blocking(move || state(&app).db.with(|c| repo::get_item(c, id))).await?
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let ui = app.clone();
     app.run_on_main_thread(move || {
-        let _ = tx.send(clipboard::peek::show(&ui, id, card));
+        let _ = tx.send(clipboard::peek::show(&ui, id, item, card));
     })?;
     rx.await.map_err(|e| AppError::msg(e.to_string()))?
 }
@@ -194,7 +202,7 @@ pub async fn clipboard_file_icon(app: AppHandle, path: String) -> AppResult<Opti
 
 #[tauri::command]
 pub async fn clipboard_stats(app: AppHandle) -> AppResult<ClipStats> {
-    state(&app).db.with(|c| repo::stats(c))
+    blocking(move || state(&app).db.with(|c| repo::stats(c))).await
 }
 
 #[tauri::command]
@@ -278,12 +286,12 @@ pub async fn clipboard_set_group(
 /// 筛选面板"应用"一节：历史里出现过的来源应用
 #[tauri::command]
 pub async fn clipboard_source_apps(app: AppHandle) -> AppResult<Vec<repo::ClipSourceApp>> {
-    state(&app).db.with(|c| repo::source_apps(c, 24))
+    blocking(move || state(&app).db.with(|c| repo::source_apps(c, 24))).await
 }
 
 #[tauri::command]
 pub async fn clipboard_groups(app: AppHandle) -> AppResult<Vec<ClipGroup>> {
-    state(&app).db.with(|c| repo::list_groups(c))
+    blocking(move || state(&app).db.with(|c| repo::list_groups(c))).await
 }
 
 #[tauri::command]

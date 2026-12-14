@@ -54,12 +54,11 @@ fn window(app: &AppHandle) -> AppResult<tauri::WebviewWindow> {
     Ok(w)
 }
 
-/// 在面板里那张卡片的正上方显示第 `id` 条的预览。主线程上调用
-pub fn show(app: &AppHandle, id: i64, card: CardRect) -> AppResult<()> {
+/// 在面板里那张卡片的正上方显示第 `id` 条（`item`，调用方先在后台读好）的预览。主线程上调用
+pub fn show(app: &AppHandle, id: i64, item: repo::ClipItem, card: CardRect) -> AppResult<()> {
     let panel = app
         .get_webview_window(super::panel::LABEL)
         .ok_or_else(|| AppError::msg("剪贴板面板不在"))?;
-    let item = state(app).db.with(|c| repo::get_detail(c, id))?.item;
     let origin = panel.inner_position()?;
     let ps = panel.scale_factor().unwrap_or(1.0);
     // 卡片在屏幕上的位置（物理像素）

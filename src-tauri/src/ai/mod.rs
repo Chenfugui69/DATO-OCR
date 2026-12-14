@@ -412,6 +412,9 @@ pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>)
     let _ = channel.send(ChatEvent::Start {
         model: format!("{} · {model}", provider.name),
     });
+    // 先拿住 RUNNING 再起任务：请求马上就失败（比如地址填错）的话，任务会在登记之前就跑完、
+    // 先删后加，留下一条再也清不掉的记录。拿着锁起任务，任务结尾的删除会等到登记完再做
+    let mut running = RUNNING.lock();
     let handle = tauri::async_runtime::spawn(async move {
         let delta = |piece: Piece| {
             let _ = channel.send(match piece {
@@ -464,8 +467,7 @@ pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>)
             map.remove(&id);
         }
     });
-    RUNNING
-        .lock()
+    running
         .get_or_insert_with(HashMap::new)
         .insert(req.id, handle);
     Ok(())
