@@ -38,11 +38,15 @@ export function useOcrHistory(keyword: string, limit = 40) {
   });
 }
 
-/** 数据变化事件 → 让对应查询失效重拉。 */
-export function useLiveInvalidation() {
+/**
+ * 数据变化事件 → 让对应查询失效重拉。
+ * `isActive`：这个窗口现在有没有人看。没人看（比如藏起来的剪贴板面板）时剪贴板列表只标记过期、不马上重拉：
+ * 已经翻过好几页的话每复制一次就要把每页都重拉一遍；等它再显示时会自己重拉。
+ */
+export function useLiveInvalidation(isActive: () => boolean = () => true) {
   const qc = useQueryClient();
   useEvent('clipboard-changed', () => {
-    void qc.invalidateQueries({ queryKey: ['clips'] });
+    void qc.invalidateQueries({ queryKey: ['clips'], refetchType: isActive() ? 'active' : 'none' });
     void qc.invalidateQueries({ queryKey: ['clip-stats'] });
     void qc.invalidateQueries({ queryKey: ['clip-groups'] });
   });
