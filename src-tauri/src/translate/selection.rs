@@ -185,7 +185,12 @@ fn grab_selection(app: &AppHandle) -> AppResult<Option<String>> {
     let backup = platform::clipboard_backup();
     let before = platform::clipboard_sequence();
     clipboard::begin_ignore(app);
-    platform::send_copy()?;
+    // 模拟复制失败（Windows 上目标是管理员窗口、macOS 没给辅助功能权限）也要把这段收尾，
+    // 不然留下一段没有终点的忽略区间，之后每次复制入库线程都要白等 1 秒
+    if let Err(err) = platform::send_copy() {
+        clipboard::end_ignore(app);
+        return Err(err);
+    }
 
     let deadline = Instant::now() + Duration::from_millis(500);
     let mut changed = false;

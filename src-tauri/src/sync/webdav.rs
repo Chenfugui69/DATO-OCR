@@ -198,7 +198,15 @@ impl Dav {
     }
 
     pub async fn put(&self, path: &str, body: Vec<u8>) -> AppResult<()> {
-        let res = self.req(Method::PUT, path).body(body).send().await?;
+        // 整个请求默认 90 秒就算超时；大图片（最大 50 MB）在慢的上行网络上传不完，每次都超时、每次都重传。
+        // 按大小多给时间：每 50 KB 多 1 秒
+        let timeout = Duration::from_secs(90 + body.len() as u64 / 50_000);
+        let res = self
+            .req(Method::PUT, path)
+            .timeout(timeout)
+            .body(body)
+            .send()
+            .await?;
         Self::check(res.status(), "上传")
     }
 
@@ -604,14 +612,19 @@ impl Worker {
     }
 
     async fn tick(&self, seen: &mut Option<HashSet<String>>, last_note: &mut i64) -> AppResult<()> {
-        // 先把本机的发出去
+        // 先把本机的发出去。发不出去（比如一张大图一直传不完）先记着，照样往下收别人的，
+        // 最后再报错：不然一条卡住的上传会让这台电脑一直收不到任何同步
+        let mut push_err = None;
         loop {
             let Some(record) = self.outbox.lock().front().cloned() else {
                 break;
             };
             let name = item_name(&record, &self.config.my_id);
             let body = crypto::seal(&self.config.key, &record.encode(), AAD_RECORD);
-            self.dav.put(&format!("items/{name}"), body).await?;
+            if let Err(err) = self.dav.put(&format!("items/{name}"), body).await {
+                push_err = Some(err);
+                break;
+            }
             self.outbox.lock().pop_front();
             seen.get_or_insert_with(HashSet::new).insert(name);
         }
@@ -679,7 +692,10 @@ impl Worker {
             (self.seen_store)(Some(&next));
         }
         *seen = Some(next);
-        Ok(())
+        match push_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 

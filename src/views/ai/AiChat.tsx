@@ -297,19 +297,47 @@ export function AiChat({
         .filter((m) => !m.error)
         .map((m) => ({ role: m.role, content: m.sent ?? m.content, images: m.images ?? [] }));
       const patch = (fn: (r: Turn) => Turn) => setTurns((all) => all.map((m) => (m.id === reply.id ? fn(m) : m)));
+      // 后台每来一小段就发一次，一段一渲染的话，每次都要把整段回答重新排版（Markdown、净化、分词），
+      // 回答越长越卡。攒一下，最多每 32ms 更新一次界面。用 setTimeout 不用 rAF：macOS 上藏起来的窗口不跑 rAF
+      let text = '';
+      let thought = '';
+      let timer = 0;
+      const flush = () => {
+        window.clearTimeout(timer);
+        timer = 0;
+        const [t1, t2] = [text, thought];
+        text = '';
+        thought = '';
+        if (t1 || t2) {
+          patch((r) => ({
+            ...r,
+            content: r.content + t1,
+            ...(t2 ? { reasoning: (r.reasoning ?? '') + t2 } : {}),
+          }));
+        }
+      };
+      const later = () => {
+        if (!timer) timer = window.setTimeout(flush, 32);
+      };
       try {
         await ai.chat({ id: requestId, model: activeModel || null, messages, thinking }, (e) => {
           if (e.type === 'start') patch((r) => ({ ...r, model: e.model }));
-          else if (e.type === 'delta') patch((r) => ({ ...r, content: r.content + e.text }));
-          else if (e.type === 'reasoning') patch((r) => ({ ...r, reasoning: (r.reasoning ?? '') + e.text }));
-          else if (e.type === 'notice') patch((r) => ({ ...r, notice: e.message }));
+          else if (e.type === 'delta') {
+            text += e.text;
+            later();
+          } else if (e.type === 'reasoning') {
+            thought += e.text;
+            later();
+          } else if (e.type === 'notice') patch((r) => ({ ...r, notice: e.message }));
           else {
+            flush();
             if (e.type === 'error') patch((r) => ({ ...r, error: e.message, streaming: false }));
             else patch((r) => ({ ...r, streaming: false }));
             if (running.current === requestId) running.current = null;
           }
         });
       } catch (err) {
+        flush();
         patch((r) => ({ ...r, error: err instanceof Error ? err.message : String(err), streaming: false }));
         running.current = null;
       }

@@ -106,7 +106,6 @@ export default function PanelView() {
   useGlassSnapshot();
   const { t } = useTranslation();
   const qc = useQueryClient();
-  useLiveInvalidation();
   const [style, setStyle] = useState<'bottom' | 'vertical'>('bottom');
   const settings = useSettings();
   const blur = !!settings?.clipboard.panelBlur;
@@ -201,6 +200,8 @@ export default function PanelView() {
   const hiding = useRef(false);
   const visibleRef = useRef(false);
   visibleRef.current = visible;
+  // 面板常驻、平时藏着：藏着的时候别跟着每次复制把列表重拉一遍，显示时会重拉
+  useLiveInvalidation(() => visibleRef.current);
   /** 右键菜单关掉之后盯一下焦点（见 watchFocus） */
   const focusWatch = useRef<number | undefined>(undefined);
 

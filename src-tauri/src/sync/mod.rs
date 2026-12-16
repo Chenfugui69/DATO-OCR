@@ -125,6 +125,13 @@ pub fn device_id(app: &AppHandle) -> String {
 }
 
 pub fn default_device_name() -> String {
+    // 机器名运行中基本不变；macOS 上每次都要起一个 scutil 子进程，而手机网页每个请求都会问一次，
+    // 记下第一次的结果
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(read_device_name).clone()
+}
+
+fn read_device_name() -> String {
     #[cfg(windows)]
     let name = std::env::var("COMPUTERNAME").ok();
     #[cfg(not(windows))]
@@ -461,12 +468,15 @@ fn mark_seen(app: &AppHandle, record: &SyncRecord) -> bool {
 fn dispatch(app: &AppHandle, record: &SyncRecord, via: &Via) {
     let st = state(app);
     let svc = &st.sync;
-    if let Some(server) = &svc.lan.lock().server {
+    // 加密、编码一张大图（最大 50 MB，每台电脑各做一遍）要好一阵，先把 host 拿出来、放开 lan 锁再做，
+    // 不挡同时要这把锁的剪贴板变化通知和状态查询
+    let host = svc.lan.lock().server.as_ref().map(|s| s.host.clone());
+    if let Some(host) = host {
         let exclude = match via {
             Via::Member(id) => Some(id.as_str()),
             _ => None,
         };
-        server.host.broadcast(record, exclude);
+        host.broadcast(record, exclude);
     }
     if let Some((_, member)) = svc.member.lock().as_ref() {
         if *via != Via::Host {
@@ -490,10 +500,12 @@ pub fn receive(app: &AppHandle, record: SyncRecord, via: Via, live: bool) {
     if !st.settings.read().clipboard.enabled {
         return;
     }
-    st.sync
-        .inbound
-        .lock()
-        .insert(record.id.clone(), Instant::now());
+    {
+        // 只用来挡 ECHO_GUARD 之内的回声，过期的顺手清掉，不然收一条记一条，开着同步一直涨
+        let mut inbound = st.sync.inbound.lock();
+        inbound.retain(|_, at| at.elapsed() < ECHO_GUARD);
+        inbound.insert(record.id.clone(), Instant::now());
+    }
     let (id, payload) = match crate::clipboard::store_remote(app, &record) {
         Ok(v) => v,
         Err(err) => {

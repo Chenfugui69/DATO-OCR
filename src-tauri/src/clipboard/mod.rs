@@ -157,8 +157,9 @@ pub fn write_own(app: &AppHandle, payload: &ClipboardPayload, touch: Option<i64>
 pub fn begin_ignore(app: &AppHandle) {
     let st = state(app);
     let mut ig = st.clipboard.ignore.lock();
-    ig.ranges
-        .retain(|r| r.end.is_none() || r.at.elapsed() < IGNORE_TTL);
+    // 正常的一段不到 1 秒就会收尾；超过 IGNORE_TTL 还没终点的是漏收的，一并清掉，
+    // 免得入库线程以后每次都等满 1 秒
+    ig.ranges.retain(|r| r.at.elapsed() < IGNORE_TTL);
     ig.ranges.push_back(IgnoreRange {
         start: platform::clipboard_sequence(),
         end: None,

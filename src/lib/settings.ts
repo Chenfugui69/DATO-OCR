@@ -59,7 +59,12 @@ let subscribed = false;
 export function initSettingsSync(): void {
   if (subscribed) return;
   subscribed = true;
-  on('settings-changed', (s) => useSettingsStore.setState({ settings: s })).catch(() => undefined);
+  on('settings-changed', (s) => {
+    // 本窗口还有没存的改动（正拖着滑杆、取色）：这条广播是本窗口上一次保存的回声，比界面上的旧，
+    // 用它会把滑块弹回去、多渲染一遍。排着的那次保存会把整份设置存下去，存完再用它的结果
+    if (pending) return;
+    useSettingsStore.setState({ settings: s });
+  }).catch(() => undefined);
 }
 
 export function useSettings(): Settings | null {

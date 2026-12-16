@@ -43,6 +43,9 @@ pub fn http_client() -> reqwest::Client {
         // 局域网直连，绝不能走代理
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
+        // 每次读的超时。主机 20 秒发一次保活、配对长轮询最多挂 25 秒，60 秒都没字节就是连接已经死了
+        // （电脑睡眠、换了 Wi-Fi、主机异常退出没关连接），不设的话事件流会永远挂着、状态一直显示在线
+        .read_timeout(Duration::from_secs(60))
         .build()
         .unwrap_or_default()
 }
@@ -471,12 +474,22 @@ async fn session(ctx: &Ctx, addr: SocketAddr, stop: &mut watch::Receiver<bool>) 
     }
     let mut stream = res.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
+    // buf 里已经找过、确定没有事件分隔的长度。大图片一个事件十几 MB、分很多块到，
+    // 每块都从头找一遍会变成平方级，所以只从上次找到的地方往后找
+    let mut scanned = 0usize;
     loop {
         tokio::select! {
             chunk = stream.next() => {
                 let Some(chunk) = chunk else { return Ok(()) };
                 buf.extend_from_slice(&chunk?);
-                while let Some(end) = find_event_end(&buf) {
+                loop {
+                    // 分隔最长 4 字节，往回退 3 字节，跨块的分隔也找得到
+                    let from = scanned.saturating_sub(3);
+                    let Some(end) = find_event_end(&buf[from..]).map(|e| e + from) else {
+                        scanned = buf.len();
+                        break;
+                    };
+                    scanned = 0;
                     let raw: Vec<u8> = buf.drain(..end).collect();
                     let text = String::from_utf8_lossy(&raw);
                     let (event, data) = parse_event(&text);
