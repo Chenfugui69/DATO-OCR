@@ -513,13 +513,14 @@ async fn run(ctx: Ctx, mut stop: watch::Receiver<bool>) {
         if *stop.borrow() {
             break;
         }
+        // 这一轮连上过（后来断了、出错了也算）：主机在，退避都复位，下次找不到时照常马上找、连网段一起扫
+        if ctx.status.lock().online {
+            failures = 0;
+            lost_rounds = 0;
+            next_discover = tokio::time::Instant::now();
+        }
         let (error, wait) = match result {
-            // 连上过（长连接正常结束）：主机在，退避都复位
-            Ok(()) => {
-                failures = 0;
-                lost_rounds = 0;
-                (None, 1)
-            }
+            Ok(()) => (None, 1),
             Err(AppError::Msg(m)) if m == "unauthorized" => {
                 (Some("主机已经移除了本机，请重新加入".to_string()), 60)
             }
