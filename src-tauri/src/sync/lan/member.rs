@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -87,8 +87,8 @@ pub async fn find_host(code: &str, port: u16) -> AppResult<(SocketAddr, String)>
     ))
 }
 
-/// 按设备 ID 重新找主机的地址：先 mDNS，找不到再按 `port` 扫本机网段。
-async fn rediscover(host_id: &str, port: u16) -> Option<SocketAddr> {
+/// 按设备 ID 重新找主机的地址：先 mDNS，找不到再按 `port` 扫本机网段（`scan_subnet` 为 false 时不扫）。
+async fn rediscover(host_id: &str, port: u16, scan_subnet: bool) -> Option<SocketAddr> {
     let id = host_id.to_string();
     let found = tokio::task::spawn_blocking(move || {
         discovery::browse(Duration::from_secs(4), |f| f.device_id == id)
@@ -102,8 +102,16 @@ async fn rediscover(host_id: &str, port: u16) -> Option<SocketAddr> {
             return Some(addr);
         }
     }
+    if !scan_subnet {
+        return None;
+    }
     scan(port, |i| i.device_id == host_id).await.map(|(a, _)| a)
 }
+
+/// 主机一直连不上时，扫网段的间隔：第一次马上扫，之后从这么久开始翻倍……
+const SCAN_GAP_FIRST: Duration = Duration::from_secs(60);
+/// ……最长隔这么久。mDNS 每一轮都照常找，只有 mDNS 不通、主机又换了 IP 时，重连才会晚到这么久
+const SCAN_GAP_MAX: Duration = Duration::from_secs(180);
 
 async fn reachable(client: &reqwest::Client, found: &discovery::Found) -> Option<SocketAddr> {
     let mine = discovery::own_ips();
@@ -409,14 +417,23 @@ impl Ctx {
 async fn run(ctx: Ctx, mut stop: watch::Receiver<bool>) {
     let mut addr = ctx.creds.address;
     let mut failures = 0u32;
+    // 扫一次网段要并发问几百个地址：主机离线时不每一轮都扫，间隔逐渐拉长，连上后复原
+    let mut next_scan = Instant::now();
+    let mut scan_gap = SCAN_GAP_FIRST;
     loop {
         if *stop.borrow() {
             break;
         }
         if addr.is_none() || failures >= 2 {
+            let scan_subnet = Instant::now() >= next_scan;
+            if scan_subnet {
+                next_scan = Instant::now() + scan_gap;
+                scan_gap = (scan_gap * 2).min(SCAN_GAP_MAX);
+            }
             if let Some(found) = rediscover(
                 &ctx.creds.host_id,
                 ctx.creds.address.map_or(discovery::DEFAULT_PORT, |a| a.port()),
+                scan_subnet,
             )
             .await {
                 if addr != Some(found) {
@@ -424,6 +441,8 @@ async fn run(ctx: Ctx, mut stop: watch::Receiver<bool>) {
                 }
                 addr = Some(found);
                 failures = 0;
+                next_scan = Instant::now();
+                scan_gap = SCAN_GAP_FIRST;
             }
         }
         let result = match addr {
@@ -432,6 +451,11 @@ async fn run(ctx: Ctx, mut stop: watch::Receiver<bool>) {
         };
         if *stop.borrow() {
             break;
+        }
+        // 这一轮连上过（后来又断了也算）：主机在线，下次找不到时照常马上扫
+        if ctx.status.lock().online {
+            next_scan = Instant::now();
+            scan_gap = SCAN_GAP_FIRST;
         }
         let (error, wait) = match result {
             Ok(()) => (None, 1),
