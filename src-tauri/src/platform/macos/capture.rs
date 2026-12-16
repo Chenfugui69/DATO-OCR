@@ -97,6 +97,23 @@ impl ScreenRecorder {
         let image = capture_rect(self.points, self.size, None).ok()?;
         crate::imaging::crop_opaque(&image, self.crop).ok()
     }
+
+    /// 等到 `deadline` 再抓一帧（GIF 用，和 `next` 一样每拍抓一次）。
+    pub fn latest(&mut self, deadline: std::time::Instant) -> Option<RgbaImage> {
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        self.next(wait.max(std::time::Duration::from_millis(1)))
+    }
+
+    /// 录制区域换到这块屏的 `region`。这里没有常驻的录制会话，只是重算抓屏范围；
+    /// 下一拍从新位置抓，所以不返回画面。
+    pub fn set_region(
+        &mut self,
+        id: MonitorId,
+        region: PhysicalRect,
+    ) -> AppResult<Option<RgbaImage>> {
+        *self = Self::start(id, region)?;
+        Ok(None)
+    }
 }
 
 /// 第一次抓屏要和系统的录屏服务建立连接（实测冷 ~550ms、热 ~15ms），启动时先空抓一次。

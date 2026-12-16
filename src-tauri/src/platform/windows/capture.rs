@@ -179,6 +179,8 @@ pub struct ScreenRecorder {
     recorder: xcap::VideoRecorder,
     rx: std::sync::mpsc::Receiver<xcap::Frame>,
     region: PhysicalRect,
+    /// 最近一帧整屏画面（`latest` 用）：挪录制区域时直接从它裁出新位置，不用等画面变化
+    last_full: Option<RgbaImage>,
 }
 
 impl ScreenRecorder {
@@ -194,6 +196,7 @@ impl ScreenRecorder {
             recorder,
             rx,
             region,
+            last_full: None,
         })
     }
 
@@ -203,6 +206,50 @@ impl ScreenRecorder {
         // WGC 给的是整块屏，alpha 没有语义；裁出区域时顺手补成不透明
         let full = RgbaImage::from_raw(frame.width, frame.height, frame.raw)?;
         match crate::imaging::crop_opaque(&full, self.region) {
+            Ok(image) => Some(image),
+            Err(err) => {
+                tracing::debug!("录屏裁帧失败：{err}");
+                None
+            }
+        }
+    }
+
+    /// 等到 `deadline`，期间来的新画面只留最后一帧，裁一次返回（GIF 用：一拍只要一帧，
+    /// 屏幕刷新比帧率高时不用每来一帧就裁一次）。这期间画面没变化返回 None。
+    pub fn latest(&mut self, deadline: std::time::Instant) -> Option<RgbaImage> {
+        let mut newest = None;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let got = if left.is_zero() {
+                self.rx.try_recv().ok()
+            } else {
+                self.rx.recv_timeout(left).ok()
+            };
+            match got {
+                Some(frame) => newest = Some(frame),
+                None => break,
+            }
+        }
+        let frame = newest?;
+        let full = RgbaImage::from_raw(frame.width, frame.height, frame.raw)?;
+        let image = self.crop(&full);
+        self.last_full = Some(full);
+        image
+    }
+
+    /// 录制区域换到这块屏的 `region`（录制会话不重建）。手上有上一帧整屏画面的话直接从它
+    /// 裁出新位置返回，画面不变时也能马上用上新区域。
+    pub fn set_region(
+        &mut self,
+        _id: MonitorId,
+        region: PhysicalRect,
+    ) -> AppResult<Option<RgbaImage>> {
+        self.region = region;
+        Ok(self.last_full.as_ref().and_then(|full| self.crop(full)))
+    }
+
+    fn crop(&self, full: &RgbaImage) -> Option<RgbaImage> {
+        match crate::imaging::crop_opaque(full, self.region) {
             Ok(image) => Some(image),
             Err(err) => {
                 tracing::debug!("录屏裁帧失败：{err}");
