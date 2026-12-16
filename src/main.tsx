@@ -50,29 +50,31 @@ function bailOutOverlay() {
     .finally(() => void capture.strayOverlay().catch(() => undefined));
 }
 
-/** 遮罩出错后重新加载页面的最短间隔：遮罩是复用的，不重载的话下次截图还是这张错误页；出错就崩的话也不至于一直重载 */
-const OVERLAY_RELOAD_GAP_MS = 10_000;
-const OVERLAY_RELOAD_KEY = 'capture-crash-reload-at';
+// 窗口大多是常驻的（截图遮罩、剪贴板面板、钉图……），渲染出错后不会再被重建，只能自己重新加载。
+// 一分钟内最多自动重载 3 次，再出错就停在错误信息上，免得来回刷新。
+const RELOAD_KEY = 'dato:error-reloads';
+const RELOAD_LIMIT = 3;
+const RELOAD_WINDOW_MS = 60_000;
 
-function reloadOverlaySoon() {
-  let last = 0;
+function claimReload(): boolean {
   try {
-    last = Number(sessionStorage.getItem(OVERLAY_RELOAD_KEY)) || 0;
+    const now = Date.now();
+    const saved: unknown = JSON.parse(sessionStorage.getItem(RELOAD_KEY) ?? '[]');
+    const recent = (Array.isArray(saved) ? saved : []).filter(
+      (t): t is number => typeof t === 'number' && now - t < RELOAD_WINDOW_MS,
+    );
+    if (recent.length >= RELOAD_LIMIT) return false;
+    recent.push(now);
+    sessionStorage.setItem(RELOAD_KEY, JSON.stringify(recent));
+    return true;
   } catch {
-    // 存不了就当没重载过
+    return false;
   }
-  if (Date.now() - last < OVERLAY_RELOAD_GAP_MS) return;
-  try {
-    sessionStorage.setItem(OVERLAY_RELOAD_KEY, String(Date.now()));
-  } catch {
-    // 同上
-  }
-  // 等结束截图的请求先发出去
-  window.setTimeout(() => window.location.reload(), 400);
 }
 
 class ErrorBoundary extends Component<{ children: ReactNode; overlay?: boolean }, { error: Error | null }> {
   state = { error: null as Error | null };
+  private reloadTimer: number | undefined;
   static getDerivedStateFromError(error: Error) {
     return { error };
   }
@@ -87,10 +89,14 @@ class ErrorBoundary extends Component<{ children: ReactNode; overlay?: boolean }
       bailOutOverlay();
       window.addEventListener('keydown', this.onOverlayKey, true);
       window.addEventListener('pointerdown', this.onOverlayPointer, true);
-      reloadOverlaySoon();
+    }
+    if (this.reloadTimer === undefined && claimReload()) {
+      // 稍等一下再重载，让上面的错误报告、结束截图的请求先发出去
+      this.reloadTimer = window.setTimeout(() => window.location.reload(), 800);
     }
   }
   componentWillUnmount() {
+    window.clearTimeout(this.reloadTimer);
     window.removeEventListener('keydown', this.onOverlayKey, true);
     window.removeEventListener('pointerdown', this.onOverlayPointer, true);
   }

@@ -55,8 +55,6 @@ pub const MAX_SECONDS: u64 = 60;
 const MAX_SIDE: u32 = 1600;
 /// 编码队列长度。编码跟不上时多出来的帧直接丢掉
 const QUEUE: usize = 6;
-/// 录制中拖动录制区域时，最快多久换一次抓屏位置
-const MOVE_EVERY: Duration = Duration::from_millis(150);
 /// 视频的最长边（"原始"分辨率时再大的选区也等比缩到这么大）
 const VIDEO_MAX_SIDE: u32 = 3840;
 /// 缩略图（剪辑窗口的时间轴和预览）：多久存一张、最长边
@@ -685,8 +683,6 @@ fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
     let mut frames = 0u32;
     let mut dropped = 0u32;
     let mut last_progress: Option<Instant> = None;
-    let mut pending_move: Option<PhysicalRect> = None;
-    let mut last_move: Option<Instant> = None;
     loop {
         if ctx.stop.load(Ordering::SeqCst) != RUNNING {
             break;
@@ -703,18 +699,10 @@ fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
             a.beat = Instant::now();
             a.moved.take()
         });
-        // 拖把手时页面每 30ms 报一次新位置，每次都重开抓屏会话（Windows 上是重建 WGC 会话）太重：
-        // 最多每 MOVE_EVERY 换一次，拖停了最后那个位置照样换上
-        if moved.is_some() {
-            pending_move = moved;
-        }
-        let move_due = last_move.is_none_or(|t: Instant| t.elapsed() >= MOVE_EVERY);
-        if let Some(local) = pending_move.filter(|_| move_due) {
-            pending_move = None;
-            last_move = Some(Instant::now());
-            match ScreenRecorder::start(ctx.monitor.id, local) {
-                Ok(r) => {
-                    recorder = r;
+        if let Some(local) = moved {
+            // 不重建录制会话（拖动时每 30ms 就来一次），只换裁剪位置
+            match recorder.set_region(ctx.monitor.id, local) {
+                Ok(img) => {
                     ctx.local = local;
                     ctx.global = PhysicalRect::new(
                         ctx.monitor.bounds.x + local.x,
@@ -722,14 +710,14 @@ fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
                         local.width,
                         local.height,
                     );
-                    clean = None;
+                    changed |= img.is_some();
+                    clean = img;
                 }
                 Err(err) => tracing::warn!("挪录制区域失败：{err}"),
             }
         }
-        // 等到下一拍，期间来的新画面只留最新的
-        let wait = next_tick.saturating_duration_since(Instant::now());
-        if let Some(img) = recorder.next(wait.max(Duration::from_millis(1))) {
+        // 等到下一拍，期间来的新画面只留最新的，只裁这一帧
+        if let Some(img) = recorder.latest(next_tick) {
             clean = Some(img);
             changed = true;
         }
