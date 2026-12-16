@@ -83,6 +83,14 @@ pub const TABLE: &[(&str, &str)] = &[
     ("读取新版本信息", "Reading the new version info"),
     ("更新包不是 DATO OCR，已停止更新", "The update package is not DATO OCR; update stopped"),
     ("更新包和版本号对不上，已停止更新", "The update package does not match the version; update stopped"),
+    (
+        "程序所在的文件夹 {} 写不进去（{}），请手动下载新版绿色版解压覆盖",
+        "Cannot write to the app folder {} ({}). Download the new portable version and extract it over the old one",
+    ),
+    ("系统里找不到 tar.exe，没法解开更新包", "tar.exe was not found, so the update cannot be unpacked"),
+    ("解不开更新包：{}", "Could not unpack the update: {}"),
+    ("更新包里没有绿色版的程序", "The update package does not contain the portable app"),
+    ("更新包里没有程序文件", "The update package does not contain the app files"),
     ("检查新版本的签名", "Checking the new version's signature"),
     ("找不到应用所在的文件夹", "Could not find the app's folder"),
     (

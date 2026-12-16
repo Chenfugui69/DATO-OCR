@@ -166,7 +166,11 @@ async function boot() {
     loadDataDir().catch(() => ''),
   ]);
   if (settings) setLanguage(settings.general.language);
-  useSettingsStore.subscribe((s) => s.settings && setLanguage(s.settings.general.language));
+  // 只在界面语言真的变了才切：设置里任何一项变化都会触发这里，语言是「跟随系统」时每次切都要问一趟后台
+  useSettingsStore.subscribe((s, prev) => {
+    const language = s.settings?.general.language;
+    if (language && language !== prev.settings?.general.language) setLanguage(language);
+  });
 
   const View = mod.default;
   const queryClient = new QueryClient({

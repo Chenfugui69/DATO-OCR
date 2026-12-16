@@ -215,7 +215,16 @@ impl Dav {
 
     /// 上传，返回服务器回的状态码；连不上 / 没回应才是 Err。发记录时要按状态码决定重试还是丢掉
     async fn put_status(&self, path: &str, body: Vec<u8>) -> AppResult<StatusCode> {
-        Ok(self.req(Method::PUT, path).body(body).send().await?.status())
+        // 整个请求默认 90 秒就算超时；大图片（最大 50 MB）在慢的上行网络上传不完，每次都超时、每次都重传。
+        // 按大小多给时间：每 50 KB 多 1 秒
+        let timeout = Duration::from_secs(90 + body.len() as u64 / 50_000);
+        let res = self
+            .req(Method::PUT, path)
+            .timeout(timeout)
+            .body(body)
+            .send()
+            .await?;
+        Ok(res.status())
     }
 
     /// 下载，最多收 `cap` 字节：网盘（或冒充网盘的服务器）回一个无穷大的文件也不会把内存吃光

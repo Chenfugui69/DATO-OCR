@@ -446,17 +446,20 @@ function useVoices(): VoiceOption[] {
       typeof window.speechSynthesis === 'undefined'
         ? []
         : window.speechSynthesis.getVoices().map((v) => ({ id: v.voiceURI, name: v.name, lang: v.lang.replace('_', '-'), quality: 1 }));
+    // 留着引用，卸载时才能把它摘掉（不摘的话每打开一次设置页就多挂一个）
+    const onVoices = () => alive && setVoices(fromWeb());
     void system
       .speakVoices()
       .then((list) => {
         if (!alive) return;
         if (list.length) return setVoices(list);
         setVoices(fromWeb());
-        window.speechSynthesis?.addEventListener('voiceschanged', () => alive && setVoices(fromWeb()));
+        window.speechSynthesis?.addEventListener('voiceschanged', onVoices);
       })
       .catch(() => alive && setVoices(fromWeb()));
     return () => {
       alive = false;
+      window.speechSynthesis?.removeEventListener('voiceschanged', onVoices);
     };
   }, []);
   return voices;

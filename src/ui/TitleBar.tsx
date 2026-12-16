@@ -55,15 +55,23 @@ export function TitleBar({
   useEffect(() => {
     const win = getCurrentWindow();
     let unlisten: (() => void) | undefined;
+    let disposed = false;
     const sync = () => {
-      win.isMaximized().then(setMaximized).catch(() => undefined);
+      win.isMaximized().then((v) => !disposed && setMaximized(v)).catch(() => undefined);
     };
     sync();
     win
       .onResized(sync)
-      .then((fn) => (unlisten = fn))
+      .then((fn) => {
+        // 注册还没回来组件就卸载了：回来时立刻注销，不然这个监听就一直留着
+        if (disposed) fn();
+        else unlisten = fn;
+      })
       .catch(() => undefined);
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   const win = getCurrentWindow();

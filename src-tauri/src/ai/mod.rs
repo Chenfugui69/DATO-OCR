@@ -498,6 +498,9 @@ pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>)
     // 停止（abort 下面的任务）时发送端跟着销毁，转发任务把攒着的冲出去再结束，已经收到的字不丢
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatEvent>();
     tauri::async_runtime::spawn(forward(rx, channel));
+    // 先拿住 RUNNING 再起任务：请求马上就失败（比如地址填错）的话，任务会在登记之前就跑完、
+    // 先删后加，留下一条再也清不掉的记录。拿着锁起任务，任务结尾的删除会等到登记完再做
+    let mut running = RUNNING.lock();
     let handle = tauri::async_runtime::spawn(async move {
         let delta = |piece: Piece| {
             let _ = tx.send(match piece {
@@ -550,8 +553,7 @@ pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>)
             map.remove(&id);
         }
     });
-    RUNNING
-        .lock()
+    running
         .get_or_insert_with(HashMap::new)
         .insert(req.id, handle);
     Ok(())

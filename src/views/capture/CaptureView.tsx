@@ -126,6 +126,11 @@ let swallowMenu = false;
 
 const scale = () => get().session?.monitor.scaleFactor ?? window.devicePixelRatio;
 
+function sameRect(a: Rect | null, b: Rect | null): boolean {
+  if (a === b) return true;
+  return !!a && !!b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
 function screenRect(): Rect {
   const m = get().session?.monitor;
   return { x: 0, y: 0, width: m?.bounds.width ?? 1, height: m?.bounds.height ?? 1 };
@@ -1017,9 +1022,13 @@ function handleMove(e: MoveInput) {
   set({ cursor: p });
 
   switch (st.phase) {
-    case 'detect':
-      set({ hover: hoverAt(p, true) });
+    case 'detect': {
+      // 没开窗口识别、或者鼠标下面没有窗口时，hoverAt 每次都新造一个整屏的框：内容没变就别再 set，
+      // 不然整个截图界面每帧都要重新渲染一遍
+      const hover = hoverAt(p, true);
+      if (!sameRect(hover, st.hover)) set({ hover });
       return;
+    }
     case 'pressing': {
       if (!press) return;
       const moved = Math.hypot(p.x - press.at.x, p.y - press.at.y) / scale();

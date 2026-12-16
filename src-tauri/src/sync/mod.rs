@@ -477,12 +477,15 @@ fn mark_seen(app: &AppHandle, record: &SyncRecord) -> bool {
 fn dispatch(app: &AppHandle, record: &SyncRecord, via: &Via) {
     let st = state(app);
     let svc = &st.sync;
-    if let Some(server) = &svc.lan.lock().server {
+    // 加密、编码一张大图（最大 50 MB，每台电脑各做一遍）要好一阵，先把 host 拿出来、放开 lan 锁再做，
+    // 不挡同时要这把锁的剪贴板变化通知和状态查询
+    let host = svc.lan.lock().server.as_ref().map(|s| s.host.clone());
+    if let Some(host) = host {
         let exclude = match via {
             Via::Member(id) => Some(id.as_str()),
             _ => None,
         };
-        server.host.broadcast(record, exclude);
+        host.broadcast(record, exclude);
     }
     if let Some((_, member)) = svc.member.lock().as_ref() {
         if *via != Via::Host {

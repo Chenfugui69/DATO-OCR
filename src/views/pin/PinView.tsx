@@ -240,6 +240,45 @@ export default function PinView() {
     [info, dpr],
   );
 
+  /**
+   * 滚轮缩放。窗口改大小、挪位置都要等后台回话，滚得快时几次缩放叠在一起，后一次读到的是前一次挪动之前的
+   * 窗口位置，图片就会从鼠标底下漂走。这里一次只做一个：做的过程中又滚了，只记下最新的目标和锚点，
+   * 做完这次接着做最新的那个（中间的不用一步步补）。
+   */
+  const wheelZoom = useRef<{ target: number | null; anchor: { x: number; y: number }; busy: boolean }>({
+    target: null,
+    anchor: { x: 0, y: 0 },
+    busy: false,
+  });
+  const zoomByWheel = useCallback(
+    (step: number, anchor: { x: number; y: number }) => {
+      const w = wheelZoom.current;
+      const base = w.target ?? zoomRef.current;
+      const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round((base + step) * 10) / 10));
+      if (next === base) return;
+      w.target = next;
+      w.anchor = anchor;
+      if (w.busy) return;
+      w.busy = true;
+      void (async () => {
+        try {
+          while (w.target !== null && w.target !== zoomRef.current) {
+            const target = w.target;
+            await applyZoom(target, w.anchor);
+            // 没缩成（贴图信息还没到）：别原地打转
+            if (zoomRef.current !== target) break;
+          }
+        } catch {
+          // 和原来一样：缩放失败不提示
+        } finally {
+          w.target = null;
+          w.busy = false;
+        }
+      })();
+    },
+    [applyZoom],
+  );
+
   /** 拖四个角等比缩放：对角那个角钉住不动。按下时记下窗口位置、大小和缩放 */
   const resizing = useRef<{
     corner: Corner;
@@ -564,8 +603,7 @@ export default function PinView() {
         if (modKey(e)) {
           setOpacity((o) => Math.min(1, Math.max(0.2, Math.round((o + (e.deltaY < 0 ? 0.1 : -0.1)) * 10) / 10)));
         } else {
-          const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round((zoomRef.current + (e.deltaY < 0 ? 0.1 : -0.1)) * 10) / 10));
-          if (next !== zoomRef.current) void applyZoom(next, { x: e.clientX, y: e.clientY });
+          zoomByWheel(e.deltaY < 0 ? 0.1 : -0.1, { x: e.clientX, y: e.clientY });
         }
       }}
       onMouseDown={(e) => {

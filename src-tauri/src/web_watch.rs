@@ -59,11 +59,18 @@ fn run(app: &AppHandle) {
 fn tick(app: &AppHandle) {
     // 先在锁外问好哪些窗口要照看：问"显示着没有"要到主线程上走一趟，主线程上的 `web_pong`
     // 又要拿这把锁，拿着锁去问会互相等死
+    let asked = Instant::now();
     let windows: Vec<(String, WebviewWindow)> = app
         .webview_windows()
         .into_iter()
         .filter(|(_, w)| watched(w))
         .collect();
+    // 问一圈就等了很久：主线程刚卡过一阵（"在吗"那句脚本也要经主线程才送得进页面），这期间页面回不了话，
+    // 不能把它算到页面头上。和 `run` 里睡过头一样，之前发出去的都不算数，下一轮重新开始问
+    if asked.elapsed() > PING_EVERY {
+        PENDING.lock().take();
+        return;
+    }
     let mut hung = Vec::new();
     let mut ping = Vec::new();
     {

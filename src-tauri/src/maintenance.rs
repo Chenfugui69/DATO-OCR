@@ -33,6 +33,9 @@ pub fn spawn(app: &AppHandle) {
 }
 
 fn run(app: &AppHandle) -> AppResult<()> {
+    if let Err(err) = ensure_indexes(app) {
+        tracing::warn!("建剪贴板索引失败：{err}");
+    }
     if let Err(err) = upgrade_thumbnails(app) {
         tracing::warn!("升级缩略图失败：{err}");
     }
@@ -93,6 +96,21 @@ fn run(app: &AppHandle) -> AppResult<()> {
         tracing::info!("数据库 VACUUM 完成");
     }
     Ok(())
+}
+
+/// 打开筛选面板要列来源应用（`source_apps`），给它一条覆盖索引，只为提速，不改查询结果
+/// （查重 `find_duplicate` 走的是 `idx_clip_hash`，不用另建）。
+///
+/// 没有索引只能整表扫，而 `source_app` 排在可能很大的 HTML / RTF 正文后面，扫一行要顺着溢出页读完正文。
+/// 历史一多（默认不自动清理）就要上百毫秒，还一直占着数据库锁。
+/// 放在后台建：表大的时候建一次要几秒，不能放在启动时的迁移里卡住界面。建过之后 `IF NOT EXISTS` 立刻返回。
+fn ensure_indexes(app: &AppHandle) -> AppResult<()> {
+    state(app).db.with(|c| {
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_clip_app ON clipboard_items(source_app, last_used_at, source_icon);",
+        )?;
+        Ok(())
+    })
 }
 
 /// 旧版缩略图按长边 320 / 480 缩，宽截图在卡片里糊（见 `imaging::CARD_THUMB_SHORT`）。

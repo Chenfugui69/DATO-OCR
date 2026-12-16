@@ -43,6 +43,9 @@ pub fn http_client() -> reqwest::Client {
         // 局域网直连，绝不能走代理
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
+        // 每次读的超时。主机 20 秒发一次保活、配对长轮询最多挂 25 秒，60 秒都没字节就是连接已经死了
+        // （电脑睡眠、换了 Wi-Fi、主机异常退出没关连接），不设的话事件流会永远挂着、状态一直显示在线
+        .read_timeout(Duration::from_secs(60))
         .build()
         .unwrap_or_default()
 }

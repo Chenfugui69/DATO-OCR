@@ -1151,13 +1151,15 @@ pub fn finish(app: &AppHandle) {
         }
         return;
     }
-    // 长图可能有几百 MB：合成图、入库、编辑窗口共用一份（`Arc`），只有剪贴板要一份自己的，
-    // 写完马上释放。以前三份同时在内存里
+    // 长图可能有几百 MB：写剪贴板、入库、编辑窗口共用一份，以前三份同时在内存里
     // 截完就已经在剪贴板里了，不用再到编辑窗口里点一次复制（要标注的话标完再复制会盖掉这一份）
-    let copied = platform::clipboard_write(&platform::ClipboardPayload::Image {
-        image: image.clone(),
-        png: None,
-    });
+    // 写剪贴板只借用图片：把图放进去、写完再原样拿回来，不另外复制一份
+    let payload = platform::ClipboardPayload::Image { image, png: None };
+    let copied = platform::clipboard_write(&payload);
+    // 上面刚放进去的就是图片，走不到 else
+    let platform::ClipboardPayload::Image { image, .. } = payload else {
+        return;
+    };
     let image = Arc::new(image);
     let to_library = state(app).settings.read().capture.save_to_library;
     // 先开编辑窗口让用户看到图，再入库（长图编码 PNG 要一会儿）
