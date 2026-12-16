@@ -28,7 +28,7 @@ describe('wrapLabel', () => {
 
   it('框比一个字还窄：每行一个字，不会死循环', () => {
     expect(wrapLabel('好的', 20, 8)).toEqual(['好', '的']);
-    // 句读不放行首：挂在上一行末尾，宁可超出一点
+    // 句号不放在行首（见 render.ts 的 CLOSING）：挂在上一行末尾，宁可超出一点
     expect(wrapLabel('不。', 20, 8)).toEqual(['不。']);
   });
 
