@@ -1,0 +1,68 @@
+# 每次推送到 main、每个 PR：检查并编译界面和后台，跑测试。不打安装包、不签名、不发版。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一个分支 / PR 推了新提交，旧的那次检查就不用跑完了
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: 界面：代码检查、测试、打包
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # 版本按 package.json 的 packageManager
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm test
+      # 含 tsc --noEmit 类型检查
+      - run: pnpm build
+
+  rust:
+    name: 后台：编译和测试（${{ matrix.os }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        # 只支持 Windows 和 macOS（Linux 没有平台实现，编译不过）
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      # Tauri 编译时要把界面产物（dist）嵌进去，先打一次
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      # 识字引擎不进仓库（打包前用 pnpm fetch-ocr 下载）；编译只需要目录在
+      - run: mkdir -p src-tauri/resources/ocr
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: cargo check
+        working-directory: src-tauri
+        run: cargo check --all-targets --locked
+      - name: cargo test
+        working-directory: src-tauri
+        run: cargo test --locked
