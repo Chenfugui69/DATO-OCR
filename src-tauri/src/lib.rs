@@ -116,7 +116,7 @@ pub fn run() {
                     // `--demo=editor:图片路径`：拿一张图片文件打开编辑窗口（自动打码、上传按钮的自动化测试用）
                     #[cfg(debug_assertions)]
                     if let Some(path) = args.iter().find_map(|a| a.strip_prefix("--demo=editor:")) {
-                        if let Err(err) = imaging::load(std::path::Path::new(path)).and_then(|image| editor::open(app, image, None)) {
+                        if let Err(err) = imaging::load(std::path::Path::new(path)).and_then(|image| editor::open(app, image, None, 1.0)) {
                             tracing::warn!("--demo=editor 失败：{err}");
                         }
                         return;
@@ -367,6 +367,7 @@ pub fn run() {
             commands::capture::capture_table,
             commands::capture::capture_formula_regions,
             commands::capture::capture_region_style,
+            commands::capture::capture_record_glitch,
             commands::capture::capture_overlay_stray,
             commands::capture::capture_pin_color,
             commands::capture::editor_current,
@@ -494,6 +495,7 @@ pub fn run() {
             commands::tools::glossary_delete,
             commands::tools::glossary_import,
             commands::ai::ai_models,
+            commands::ai::ai_antigravity_status,
             commands::ai::ai_chat,
             commands::ai::ai_cancel,
             commands::ai::ai_keys,
@@ -726,7 +728,8 @@ fn on_ready(app: &AppHandle) {
     web_watch::start(app);
     #[cfg(debug_assertions)]
     watchdog::run_demo(app);
-    std::thread::spawn(platform::warm_up_capture);
+    let accurate = state(app).settings.read().capture.accurate_grab;
+    std::thread::spawn(move || platform::warm_up_capture(accurate));
     maintenance::spawn(app);
     cleanup::spawn_schedule(app);
     wm::report_relocation(app);
@@ -773,9 +776,10 @@ fn on_system_event(event: SystemEvent) {
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                std::thread::spawn(|| {
+                let accurate = state(app).settings.read().capture.accurate_grab;
+                std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(800));
-                    platform::warm_up_capture();
+                    platform::warm_up_capture(accurate);
                     WARMING.store(false, Ordering::SeqCst);
                 });
             }

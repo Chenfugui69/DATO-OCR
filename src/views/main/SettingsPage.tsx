@@ -411,6 +411,11 @@ export function SettingsPage({ section }: { section: string | null }) {
             <Row title={t('settings.capture.instantCursor')} desc={t('settings.capture.instantCursorDesc')}>
               <Switch checked={c.instantCursor} onChange={(v) => set((d) => void (d.capture.instantCursor = v))} />
             </Row>
+            {!isMac && (
+              <Row title={t('settings.capture.accurateGrab')} desc={t('settings.capture.accurateGrabDesc')}>
+                <Switch checked={c.accurateGrab} onChange={(v) => set((d) => void (d.capture.accurateGrab = v))} />
+              </Row>
+            )}
             <div className="set-row set-row--stack">
               <div className="set-row__label">
                 <div className="set-row__title">{t('settings.capture.toolbarOrder')}</div>
@@ -667,8 +672,7 @@ export function SettingsPage({ section }: { section: string | null }) {
             <Row title={t('settings.ocr.keepBreaks')}>
               <Switch checked={settings.ocr.keepLineBreaks} onChange={(v) => set((d) => void (d.ocr.keepLineBreaks = v))} />
             </Row>
-            {/* 可下载的 PaddleOCR 引擎只有 Windows 版 */}
-            {!isMac && <PaddleEngineRow status={info.data?.ocr} />}
+            <PaddleEngineRow status={info.data?.ocr} />
             <LatexModelRow status={info.data?.ocr} />
           </Group>
 
@@ -1082,7 +1086,7 @@ export function SettingsPage({ section }: { section: string | null }) {
   );
 }
 
-/** PaddleOCR：下载（带进度）/ 已安装可删除 / 处理器不支持 */
+/** PaddleOCR：下载（带进度）/ 已安装可删除 / 这台电脑用不了 */
 function PaddleEngineRow({ status }: { status?: EngineStatus }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -1093,8 +1097,9 @@ function PaddleEngineRow({ status }: { status?: EngineStatus }) {
   });
   const cur = dl ?? status?.paddleDownload;
   const busy = !!cur?.stage;
-  let desc = t('settings.ocr.paddleDesc');
-  if (status && !status.avx) desc = t('settings.ocr.paddleNoAvx');
+  const size = Math.round((status?.paddleSize ?? 0) / 1_000_000);
+  let desc = isMac ? t('settings.ocr.paddleDescMac', { size }) : t('settings.ocr.paddleDesc');
+  if (status && !status.paddleSupported) desc = isMac ? t('settings.ocr.latexUnsupported') : t('settings.ocr.paddleNoAvx');
   else if (cur?.stage === 'downloading') desc = t('settings.ocr.paddleDownloading', { percent: Math.round((cur.progress ?? 0) * 100) });
   else if (cur?.stage === 'extracting') desc = t('settings.ocr.paddleExtracting');
   else if (cur?.error) desc = t('settings.ocr.paddleFailed', { error: cur.error });
@@ -1115,7 +1120,7 @@ function PaddleEngineRow({ status }: { status?: EngineStatus }) {
           {t('settings.ocr.remove')}
         </Button>
       ) : (
-        <Button size="sm" loading={busy} disabled={!status?.avx || busy} onClick={() => void ocr.paddleInstall().catch(() => undefined)}>
+        <Button size="sm" loading={busy} disabled={!status?.paddleSupported || busy} onClick={() => void ocr.paddleInstall().catch(() => undefined)}>
           {t('settings.ocr.download')}
         </Button>
       )}

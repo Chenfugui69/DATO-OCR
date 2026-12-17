@@ -47,7 +47,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # 翻译联网。Windows 上 native-tls 走系统 SChannel，不链接 OpenSSL，体积最小（macOS 上走系统的 Secure Transport）。
 # macos-system-configuration：读 macOS 的系统代理设置（Windows 的系统代理 reqwest 本来就会读）
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "gzip", "socks", "stream", "macos-system-configuration"] }
-tokio = { version = "1", features = ["time", "sync", "net", "rt", "macros", "io-util"] }
+tokio = { version = "1", features = ["time", "sync", "net", "rt", "macros", "io-util", "process"] }
+# 读系统代理（reqwest 自己用的就是它）：启动 Antigravity CLI 时把代理地址交给它
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 
 parking_lot = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

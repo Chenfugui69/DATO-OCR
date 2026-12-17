@@ -514,7 +514,7 @@ fn grab_with_timeout(settings: &CaptureSettings) -> Option<Grabbed> {
                     (w, t.elapsed().as_millis() as u64)
                 });
                 let t = Instant::now();
-                let shots = platform::capture_all();
+                let shots = platform::capture_all(settings.accurate_grab);
                 let grab_ms = t.elapsed().as_millis() as u64;
                 let (windows, enum_ms) = windows.join().unwrap_or_default();
                 (shots, windows, grab_ms, enum_ms)
@@ -913,9 +913,9 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
             Some(Box::new(move || end_session(&end_app, session_id, false))),
         )?;
         if st.settings.read().capture.save_to_library {
-            let app = app.clone();
+            let (app, scale) = (app.clone(), monitor.scale_factor);
             std::thread::spawn(move || {
-                if let Err(err) = library::add(&app, &image, "normal", source_app, annotated) {
+                if let Err(err) = library::add(&app, &image, "normal", source_app, annotated, scale) {
                     tracing::warn!("写入截图库失败：{err}");
                 }
             });
@@ -964,7 +964,7 @@ pub(crate) fn perform(
         if !settings.save_to_library {
             return None;
         }
-        library::add(app, &image, "normal", source_app.clone(), annotated)
+        library::add(app, &image, "normal", source_app.clone(), annotated, scale)
             .map_err(|err| tracing::warn!("写入截图库失败：{err}"))
             .ok()
     };
@@ -972,17 +972,18 @@ pub(crate) fn perform(
         FinishAction::Copy => {
             // 自由选区有透明的部分：另外写一份 PNG，粘贴到支持透明的程序里还是那个形状
             let png = if imaging::has_alpha(&image) {
-                Some(imaging::encode_png(&image)?)
+                Some(imaging::encode_png_scaled(&image, scale)?)
             } else {
                 None
             };
             platform::clipboard_write(&ClipboardPayload::Image {
                 image: (*image).clone(),
                 png,
+                scale,
             })?;
             if settings.finish_action == "copyAndSave" {
                 let path = auto_save_path(&settings)?;
-                write_image_file(&image, &path, &settings)?;
+                write_image_file(&image, &path, &settings, scale)?;
                 wm::toast(app, "success", "已复制并保存");
             } else {
                 wm::toast(app, "success", "已复制到剪贴板");
@@ -992,7 +993,7 @@ pub(crate) fn perform(
         FinishAction::Save => {
             add_to_library();
             if let Some(path) = ask_save_path(app, &settings)? {
-                write_image_file(&image, &path, &settings)?;
+                write_image_file(&image, &path, &settings, scale)?;
                 wm::toast(app, "success", "已保存");
             }
         }
@@ -1133,10 +1134,12 @@ pub fn ask_save_path(
     Ok(picked.and_then(|p| p.into_path().ok()))
 }
 
+/// 存成文件：PNG 无损；只有用户自己选了 JPG（设置里的格式、另存为时的扩展名）才按设置的质量压
 pub fn write_image_file(
     image: &RgbaImage,
     path: &std::path::Path,
     settings: &CaptureSettings,
+    scale: f64,
 ) -> AppResult<()> {
     let ext = path
         .extension()
@@ -1145,7 +1148,7 @@ pub fn write_image_file(
     let bytes = if ext == "jpg" || ext == "jpeg" {
         imaging::encode_jpeg(image, settings.jpg_quality)?
     } else {
-        imaging::encode_png(image)?
+        imaging::encode_png_scaled(image, scale)?
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

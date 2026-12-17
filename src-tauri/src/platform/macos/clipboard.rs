@@ -259,7 +259,7 @@ fn load_temp_image(path: &std::path::Path, snap: &mut ClipboardSnapshot) -> bool
         snap.image_png = Some(bytes);
         return true;
     }
-    snap.image = decode_image(&NSData::with_bytes(&bytes));
+    put_image(snap, decode_image(&NSData::with_bytes(&bytes)));
     snap.image.is_some()
 }
 
@@ -281,8 +281,8 @@ fn take_jpeg(bytes: Vec<u8>, snap: &mut ClipboardSnapshot) -> bool {
     true
 }
 
-/// PNG / TIFF 数据 → RGBA。
-fn decode_image(data: &NSData) -> Option<RgbaImage> {
+/// PNG / TIFF 数据 → RGBA，和图上标着的缩放（像素 / 点）。
+fn decode_image(data: &NSData) -> Option<(RgbaImage, f64)> {
     let rep = NSBitmapImageRep::imageRepWithData(data)?;
     let (w, h) = (rep.pixelsWide(), rep.pixelsHigh());
     if w <= 0 || h <= 0 {
@@ -292,13 +292,24 @@ fn decode_image(data: &NSData) -> Option<RgbaImage> {
     if !crate::clipboard::image_size_ok(w as u64, h as u64) {
         return None;
     }
+    let points = rep.size().width;
+    let scale = if points > 0.0 { w as f64 / points } else { 1.0 };
     let cg = rep.CGImage()?;
-    util::rgba_from_cgimage(
+    let image = util::rgba_from_cgimage(
         Retained::as_ptr(&cg).cast_mut().cast(),
         w as u32,
         h as u32,
         false,
-    )
+    )?;
+    Some((image, scale))
+}
+
+/// 把解出来的图放进快照
+fn put_image(snap: &mut ClipboardSnapshot, decoded: Option<(RgbaImage, f64)>) {
+    if let Some((image, scale)) = decoded {
+        snap.image = Some(image);
+        snap.image_scale = scale;
+    }
 }
 
 fn read_snapshot() -> ClipboardSnapshot {
@@ -358,7 +369,7 @@ fn read_snapshot() -> ClipboardSnapshot {
     if snap.files.is_empty() && !has_text && want_images {
         if has_type(&types, TYPE_PNG) {
             if let Some(data) = pb.dataForType(&ns(TYPE_PNG)) {
-                snap.image = decode_image(&data);
+                put_image(&mut snap, decode_image(&data));
                 if snap.image.is_some() {
                     snap.image_png = Some(data.to_vec());
                 }
@@ -371,14 +382,16 @@ fn read_snapshot() -> ClipboardSnapshot {
             }
         }
         if snap.image.is_none() && has_type(&types, TYPE_HEIC) {
-            snap.image = pb
+            let decoded = pb
                 .dataForType(&ns(TYPE_HEIC))
                 .and_then(|d| decode_image(&d));
+            put_image(&mut snap, decoded);
         }
         if snap.image.is_none() && has_type(&types, TYPE_TIFF) {
-            snap.image = pb
+            let decoded = pb
                 .dataForType(&ns(TYPE_TIFF))
                 .and_then(|d| decode_image(&d));
+            put_image(&mut snap, decoded);
         }
     }
     snap
@@ -396,12 +409,21 @@ pub fn read_text() -> Option<String> {
 
 /// RGBA → TIFF。不压缩，4K 截图也只是一次内存拷贝，"复制"才能立刻完成；
 /// macOS 上的程序（包括浏览器、微信、Office）都认 TIFF。
-fn encode_tiff(image: &RgbaImage) -> AppResult<Retained<NSData>> {
+///
+/// `scale` 是截图时屏幕的缩放：写成图的分辨率（2 倍屏 = 144 dpi），贴到备忘录、文稿里就是
+/// 屏幕上看到的大小；不写会按两倍大小铺开，看着发糊
+fn encode_tiff(image: &RgbaImage, scale: f64) -> AppResult<Retained<NSData>> {
     let cg = util::cgimage_from_rgba(image, false).ok_or_else(|| AppError::msg("图片转换失败"))?;
     // SAFETY: cg 是有效的 CGImage，rep 创建时会持有它。
     let rep = unsafe {
         NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &*cg.0.cast_const().cast())
     };
+    if scale > 1.0 {
+        rep.setSize(objc2_foundation::NSSize::new(
+            f64::from(image.width()) / scale,
+            f64::from(image.height()) / scale,
+        ));
+    }
     rep.TIFFRepresentation()
         .ok_or_else(|| AppError::msg("图片编码失败"))
 }
@@ -428,9 +450,9 @@ pub fn write(payload: &ClipboardPayload) -> AppResult<()> {
                 }
                 ok
             }
-            ClipboardPayload::Image { image, png } => {
+            ClipboardPayload::Image { image, png, scale } => {
                 // 编码在清空剪贴板之前做完
-                let tiff = encode_tiff(image)?;
+                let tiff = encode_tiff(image, *scale)?;
                 pb.clearContents();
                 let mut ok = true;
                 if let Some(png) = png {
@@ -575,8 +597,10 @@ mod tests {
         let mut img = RgbaImage::new(3, 2);
         img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
         img.put_pixel(2, 1, image::Rgba([0, 0, 255, 255]));
-        let tiff = encode_tiff(&img).unwrap();
-        let decoded = decode_image(&tiff).unwrap();
+        let tiff = encode_tiff(&img, 2.0).unwrap();
+        let (decoded, scale) = decode_image(&tiff).unwrap();
+        // 分辨率跟着走，像素照旧
+        assert!((scale - 2.0).abs() < 0.01, "{scale}");
         assert_eq!(decoded.dimensions(), (3, 2));
         assert_eq!(decoded.get_pixel(0, 0), &image::Rgba([255, 0, 0, 255]));
         assert_eq!(decoded.get_pixel(2, 1), &image::Rgba([0, 0, 255, 255]));

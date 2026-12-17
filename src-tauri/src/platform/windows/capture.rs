@@ -1,4 +1,5 @@
-//! 抓屏：GDI 从屏幕 DC 拷（见 `grab`）。xcap（Apache-2.0）只用来枚举显示器，录屏用它的 WGC 帧池。
+//! 抓屏：截图开始那一下用 WGC（xcap，Apache-2.0；见 `capture_accurate`），其余（长截图一帧帧抓、
+//! 按钮底下那一小块）用 GDI 从屏幕 DC 拷（见 `grab`）。录屏用 xcap 的 WGC 帧池。
 //!
 //! xcap 的 `x/y/width/height` 取自 `DEVMODEW`，是**物理像素**，正是我们要的坐标系。
 //! 这些访问器每次都会走一遍 `EnumDisplaySettingsW`，所以只枚举一次就组装好 `MonitorInfo`。
@@ -61,9 +62,9 @@ pub fn patch(rect: PhysicalRect, below: Option<WindowHandle>) -> Option<RgbaImag
 
 /// 从屏幕 DC 拷出一块（虚拟桌面坐标，物理像素），转成不透明 RGBA。
 ///
-/// 整屏截图也走这里，不用 WGC：WGC 要一个 D3D 设备，xcap 把它放在进程级的静态变量里，
-/// 第一次抓屏之后主进程就一直多占 80～170MB（显卡驱动的用户态内存），待机也不释放。
-/// GDI 抓 4K 一屏 30ms 左右，比 WGC 慢十来毫秒，画面一样。
+/// 长截图也走这里，不用 WGC（截图开始那一下由设置决定，见 `capture_all`）：
+/// WGC 要一个 D3D 设备，xcap 把它放在进程级的静态变量里，第一次抓屏之后主进程就一直多占 80～170MB（显卡驱动的用户态内存），待机也不释放。
+/// GDI 抓 4K 一屏 30ms 左右，比 WGC 慢十来毫秒。
 fn grab(rect: PhysicalRect) -> windows::core::Result<RgbaImage> {
     let (w, h) = (rect.width as i32, rect.height as i32);
     let info = BITMAPINFO {
@@ -115,14 +116,37 @@ pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
     Ok(enumerate()?.into_iter().map(|(_, info)| info).collect())
 }
 
-pub fn capture_all() -> AppResult<Vec<(MonitorInfo, RgbaImage)>> {
+/// 截图开始时抓全部屏幕。`accurate`：用 WGC（默认）；关掉用 GDI，省 80～170MB 内存。
+///
+/// 0.3.4 起全用 GDI，之后有用户反映：浏览器里开着设置弹窗时截图，偶尔弹窗"消失"了，截到的是它后面的
+/// 页面。抓屏之前我们没有任何抢焦点的动作，弹窗不该自己关掉；怀疑是 GDI 从屏幕 DC 拷到了旧画面 ——
+/// 浏览器用显卡直接往屏幕上送画面，绕开了 GDI 读的那一份。WGC 拿的是合成器给的画面，按理没有这个问题。
+/// 这是推断，没有在 Windows 上复现证实过
+pub fn capture_all(accurate: bool) -> AppResult<Vec<(MonitorInfo, RgbaImage)>> {
     let monitors = enumerate()?;
     let mut shots = Vec::with_capacity(monitors.len());
-    for (_, info) in monitors {
-        let image = capture_one(&info)?;
+    for (monitor, info) in monitors {
+        let image = if accurate {
+            capture_accurate(&monitor).or_else(|err| {
+                tracing::warn!("WGC 抓屏失败，改用 GDI：{err}");
+                capture_one(&info)
+            })?
+        } else {
+            capture_one(&info)?
+        };
         shots.push((info, image));
     }
     Ok(shots)
+}
+
+/// WGC 抓一整块屏
+fn capture_accurate(monitor: &Monitor) -> AppResult<RgbaImage> {
+    let mut image = monitor.capture_image()?;
+    // WGC 给的 alpha 没有语义（常年是 0），补成不透明：整屏直接复制 / 保存时不会变成透明图
+    for px in image.as_mut().chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    Ok(image)
 }
 
 pub fn capture_monitor(id: MonitorId) -> AppResult<RgbaImage> {
@@ -133,14 +157,19 @@ pub fn capture_monitor(id: MonitorId) -> AppResult<RgbaImage> {
     capture_one(&info)
 }
 
-pub fn warm_up() {
+pub fn warm_up(accurate: bool) {
     let started = std::time::Instant::now();
-    // 第一次整屏 BitBlt 要多十几毫秒（DWM 那边准备回读），抓一块屏就够；抓完的图随即释放
+    // 第一次抓要多花些时间：WGC 要建 D3D 设备，GDI 要等 DWM 准备回读。都是进程级的，抓一块屏就够；
+    // 抓完的图随即释放
     let result = enumerate().and_then(|monitors| {
-        let (_, info) = monitors
+        let (monitor, info) = monitors
             .first()
             .ok_or_else(|| AppError::Capture("没有显示器".into()))?;
-        capture_one(info).map(|img| img.width())
+        if accurate {
+            capture_accurate(monitor).map(|img| img.width())
+        } else {
+            capture_one(info).map(|img| img.width())
+        }
     });
     match result {
         Ok(_) => tracing::debug!(
@@ -328,7 +357,7 @@ mod tests {
     fn smoke_save() {
         crate::platform::init_process();
         let out = std::env::var("CHENOCR_SMOKE_OUT").unwrap();
-        let shots = super::capture_all().unwrap();
+        let shots = super::capture_all(true).unwrap();
         let (_, img) = &shots[0];
         let small = image::imageops::thumbnail(img, img.width() / 4, img.height() / 4);
         small.save(&out).unwrap();
@@ -342,7 +371,7 @@ mod tests {
         crate::platform::init_process();
         for _ in 0..3 {
             let started = std::time::Instant::now();
-            let shots = super::capture_all().unwrap();
+            let shots = super::capture_all(true).unwrap();
             for (info, img) in &shots {
                 println!(
                     "{} {:?} scale={} img={}x{} work={:?}",

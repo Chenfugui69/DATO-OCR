@@ -28,7 +28,7 @@ export const macZhCN: Overrides = {
     },
     ocr: {
       system: '系统自带识字',
-      rapidMissing: 'macOS 版用系统自带的识字引擎（Vision），完全离线，识别内容不会上传。',
+      rapidMissing: 'macOS 版默认用系统自带的识字引擎（Vision），也可以在下面下载 PaddleOCR。两个都在本机识别，内容不会上传。',
     },
     translate: {
       enterKey: '输入密钥（加密保存，主密钥放在钥匙串里）',
@@ -87,7 +87,7 @@ export const macEnUS: Overrides = {
     },
     ocr: {
       system: 'Built-in OCR',
-      rapidMissing: 'The macOS version uses the built-in text recognition (Vision). It runs fully offline and nothing is uploaded.',
+      rapidMissing: 'The macOS version uses the built-in text recognition (Vision) by default. You can also download PaddleOCR below. Both run on this Mac and nothing is uploaded.',
     },
     translate: {
       enterKey: 'Enter API key (encrypted with a key kept in your Keychain)',

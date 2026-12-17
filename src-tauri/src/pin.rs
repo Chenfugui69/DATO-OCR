@@ -45,6 +45,11 @@ impl PinRegistry {
         self.pins.lock().get(label).map(|p| p.image.clone())
     }
 
+    /// 贴图的图和它的缩放（贴上去时所在屏幕的）
+    pub fn image_scaled(&self, label: &str) -> Option<(Arc<RgbaImage>, f64)> {
+        self.pins.lock().get(label).map(|p| (p.image.clone(), p.scale))
+    }
+
     pub fn labels(&self) -> Vec<String> {
         self.pins.lock().keys().cloned().collect()
     }
@@ -355,12 +360,12 @@ pub fn transform(app: &AppHandle, label: &str, op: &str) -> AppResult<PinInfo> {
 
 /// 把贴图送进编辑器画标注（编辑完可以再贴、复制或保存）。
 pub fn edit(app: &AppHandle, label: &str) -> AppResult<()> {
-    let image = state(app)
+    let (image, scale) = state(app)
         .pins
-        .image(label)
+        .image_scaled(label)
         .ok_or_else(|| AppError::NotFound("贴图".into()))?;
     // 贴图和编辑器都只读这张图，共用一份，不用整张复制
-    crate::editor::open_shared(app, image, None)?;
+    crate::editor::open_shared(app, image, None, scale)?;
     Ok(())
 }
 

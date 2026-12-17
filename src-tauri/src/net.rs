@@ -120,3 +120,22 @@ fn fallback_client(purpose: Purpose) -> reqwest::Client {
         reqwest::Client::default()
     })
 }
+
+/// 按设置里的网络选项，访问 `url` 该走哪个代理（给只认环境变量的外部程序用）。
+/// 直连、没设代理的返回 None
+pub fn proxy_for(app: &AppHandle, url: &str) -> Option<String> {
+    let net = state(app).settings.read().network.clone();
+    match net.proxy_mode.as_str() {
+        "none" => None,
+        "custom" if !net.proxy_url.is_empty() => Some(if net.proxy_url.contains("://") {
+            net.proxy_url
+        } else {
+            format!("http://{}", net.proxy_url)
+        }),
+        _ => {
+            let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
+            let hit = matcher.intercept(&url.parse().ok()?)?;
+            Some(hit.uri().to_string().trim_end_matches('/').to_string())
+        }
+    }
+}

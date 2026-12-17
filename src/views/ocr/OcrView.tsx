@@ -488,6 +488,7 @@ export default function OcrView() {
             { label: t('ocr.rerunSystem'), onSelect: () => rerun('system', false) },
             { separator: true },
             { label: t('ocr.rerunUpscale'), onSelect: () => rerun(null, true) },
+            { label: t('ocr.rerunAi'), onSelect: () => runStructure('text', 'ai') },
           ]}
         >
           <Button disabled={!job || job.status === 'running'}>

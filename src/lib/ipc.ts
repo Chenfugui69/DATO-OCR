@@ -2,7 +2,7 @@
 
 import { Channel, invoke } from '@tauri-apps/api/core';
 
-import type { AiContext, AppInfo, CaptureIntent, CaptureTables, ChatEvent, ChatRequest, ClipDetail, ClipGroup, ClipPage, ClipQuery, ClipSourceApp, ClipStats, ClipStatus, DavDevice, EditorAction, EditorDoc, EngineStatus, FinishAction, FormulaRegions, HotkeyStatus, MailCodeSettings, MailCodesStatus, McpStatus, MediaAccess, MediaKind, RecordEditInfo, OcrJob, RegionStyle, SmartSuggestion, OcrPage, Permissions, PhysicalRect, PinInfo, PinText, RegionRect, ScannedCode, ProviderInfo, RegionTranslation, SecretsStatus, SessionInfo, Settings, ShotPage, SyncStatus, UpdateStatus, ShotQuery, TranslateRequest, TranslateResult, VisualCapabilities,
+import type { AiContext, AntigravityStatus, AppInfo, CaptureIntent, CaptureTables, ChatEvent, ChatRequest, ClipDetail, ClipGroup, ClipPage, ClipQuery, ClipSourceApp, ClipStats, ClipStatus, DavDevice, EditorAction, EditorDoc, EngineStatus, FinishAction, FormulaRegions, HotkeyStatus, MailCodeSettings, MailCodesStatus, McpStatus, MediaAccess, MediaKind, RecordEditInfo, OcrJob, RegionStyle, SmartSuggestion, OcrPage, Permissions, PhysicalRect, PinInfo, PinText, RegionRect, ScannedCode, ProviderInfo, RegionTranslation, SecretsStatus, SessionInfo, Settings, ShotPage, SyncStatus, UpdateStatus, ShotQuery, TranslateRequest, TranslateResult, VisualCapabilities,
   PopItem,
   ClipItem,
   CleanResult,
@@ -111,6 +111,8 @@ export const capture = {
   /** 选区里像公式的几块（表格不算），每块分别交给 AI */
   formulaRegions: (sessionId: number, monitorId: number, rect: PhysicalRect) => call<FormulaRegions>('capture_formula_regions', { sessionId, monitorId, rect }),
   /** 选区的底色、字色和原图（原位显示公式用） */
+  /** 记录现场（画面被挡住这类偶发问题）：真实画面、冻结的画面和页面状态存进日志文件夹，返回文件名开头 */
+  recordGlitch: (sessionId: number, monitorId: number, page: string) => call<string>('capture_record_glitch', { sessionId, monitorId, page }),
   regionStyle: (sessionId: number, monitorId: number, rect: PhysicalRect) => call<RegionStyle>('capture_region_style', { sessionId, monitorId, rect }),
 };
 
@@ -316,7 +318,7 @@ export const library = {
 
 export const ocr = {
   /** 用 AI 把识字的图识别成表格（HTML）/ 公式（LaTeX + MathML） */
-  structure: (jobId: string, kind: 'table' | 'formula', engine: 'local' | 'ai' = 'local') => call<string>('ocr_structure', { jobId, kind, engine }),
+  structure: (jobId: string, kind: 'table' | 'formula' | 'text', engine: 'local' | 'ai' = 'local') => call<string>('ocr_structure', { jobId, kind, engine }),
   /** 表格导出成 .xlsx（先问存哪），返回存好的路径；取消返回 null */
   exportXlsx: (rows: { text: string; header: boolean; rowSpan: number; colSpan: number }[][]) => call<string | null>('ocr_export_xlsx', { rows }),
   currentJob: () => call<OcrJob | null>('ocr_current_job'),
@@ -402,6 +404,7 @@ export const ai = {
   /** 不要了的图从内存图库里放掉 */
   releaseImages: (ids: string[]) => call<void>('ai_release_images', { ids }),
   models: (providerId: string) => call<string[]>('ai_models', { providerId }),
+  antigravityStatus: () => call<AntigravityStatus>('ai_antigravity_status'),
   /** 开始一次回答；onEvent 收到一段段的回答，直到 done / error */
   chat: (request: ChatRequest, onEvent: (e: ChatEvent) => void) => {
     const channel = new Channel<ChatEvent>();

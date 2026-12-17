@@ -333,6 +333,8 @@ export interface CaptureSettings {
   ocrInstant: boolean;
   instantAction: 'select' | 'copy' | 'save';
   instantCursor: boolean;
+  /** Windows：截图开始那一下用 WGC 抓（画面更准，多占内存） */
+  accurateGrab: boolean;
   gifFps: number;
   gifCursor: boolean;
   frame: FrameStyle;
@@ -403,9 +405,10 @@ export interface EngineStatus {
   rapid: boolean;
   rapidRunning: boolean;
   system: boolean;
-  avx: boolean;
-  /** PaddleOCR 已下载 */
+  /** PaddleOCR：这台电脑能不能用、下载了没有、要下多少字节 */
+  paddleSupported: boolean;
   paddle: boolean;
+  paddleSize: number;
   paddleDownload: PaddleDownload;
   /** 本地公式识别：这台电脑能不能用、下载了没有、要下多少字节、下载进度 */
   latexSupported: boolean;
@@ -815,11 +818,19 @@ export interface TranslateResult {
 export interface AiProvider {
   id: string;
   name: string;
-  kind: 'openai' | 'anthropic';
+  /** antigravity = 本机的 Antigravity CLI，不用填地址和密钥 */
+  kind: 'openai' | 'anthropic' | 'antigravity';
   baseUrl: string;
   /** 用户从"检测模型"结果里挑出来要用的 */
   models: string[];
   enabled: boolean;
+}
+
+/** 本机的 Antigravity CLI（`agy`）装了没有、登录了没有 */
+export interface AntigravityStatus {
+  installed: boolean;
+  version: string | null;
+  loggedIn: boolean;
 }
 
 export interface QuickPrompt {

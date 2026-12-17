@@ -57,6 +57,7 @@ import {
   type SnapLines,
 } from './geometry';
 import { CodeBadges, CodeResults } from './CodeResults';
+import { recordGlitch } from './glitch';
 import { candidatesAt, ElementCache, rectKey, tableMagnet, thresholds, withTable, type ElementLevel, type UiElement } from './elements';
 import { aiTableLayout, FormulasInPlace, mergeAiTable, TablesInPlace } from './InPlaceResult';
 import { EffectsPreview, LiveCapturable, LiveDrawRegion } from './RecordPreview';
@@ -1200,6 +1201,12 @@ function nudge(dx: number, dy: number, resize: boolean) {
 function onKeyDown(e: KeyboardEvent) {
   const st = get();
   if (!st.session) return strayOverlay();
+  // 画面被挡住这类偶发问题：当场记录下来（见 glitch.ts）
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyD' && !e.repeat) {
+    e.preventDefault();
+    void recordGlitch(MONITOR_ID);
+    return;
+  }
   if (st.phase === 'idle' || isLive(st.phase)) return;
   if (engine.text) return; // 文字输入框自己处理
   // 输入框里打字（选区面板、水印文字）：字母不能当成工具快捷键，回车也不是完成截图

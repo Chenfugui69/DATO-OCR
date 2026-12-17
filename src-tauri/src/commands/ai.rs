@@ -27,6 +27,12 @@ pub async fn ai_chat(
     ai::chat(app, request, on_event).await
 }
 
+/// 本机的 Antigravity CLI 装了没有、登录了没有
+#[tauri::command]
+pub async fn ai_antigravity_status(app: AppHandle) -> AppResult<ai::antigravity::Status> {
+    Ok(ai::antigravity::status(&app).await)
+}
+
 #[tauri::command]
 pub async fn ai_cancel(id: String) -> AppResult<()> {
     ai::cancel(&id);

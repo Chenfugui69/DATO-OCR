@@ -24,6 +24,81 @@ pub fn encode_png(img: &RgbaImage) -> AppResult<Vec<u8>> {
     Ok(out)
 }
 
+/// 同 `encode_png`，体积优先：压缩得更狠、慢几倍，画质一样无损。图超过大小上限时用
+pub fn encode_png_small(img: &RgbaImage) -> AppResult<Vec<u8>> {
+    let mut out = Vec::with_capacity((img.width() * img.height()) as usize);
+    PngEncoder::new_with_quality(&mut out, CompressionType::Default, FilterType::Adaptive)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            ExtendedColorType::Rgba8,
+        )?;
+    Ok(out)
+}
+
+/// 截图用的 PNG：Mac 上把屏幕缩放一起写进去（2 倍屏 = 144 dpi，和系统截图一样）。
+///
+/// 不写的话别的程序按"一个像素一个点"显示，Retina 屏上截的图贴到备忘录、文稿里有原来的两倍大，
+/// 看着就是糊的 —— 像素其实一个没少。Windows 上的程序不按这个来，不写。
+pub fn encode_png_scaled(img: &RgbaImage, scale: f64) -> AppResult<Vec<u8>> {
+    let png = encode_png(img)?;
+    Ok(if cfg!(target_os = "macos") {
+        with_density(png, scale)
+    } else {
+        png
+    })
+}
+
+/// 每英寸 72 点对应的每米点数
+const POINTS_PER_METER: f64 = 72.0 / 0.0254;
+
+/// 往 PNG 里写分辨率（`pHYs` 块，紧跟在 `IHDR` 后面）。缩放是 1、已经写过、不是 PNG 的原样返回
+pub fn with_density(mut png: Vec<u8>, scale: f64) -> Vec<u8> {
+    // 8 字节签名 + IHDR（长度 4 + 类型 4 + 内容 13 + 校验 4）
+    const AFTER_IHDR: usize = 8 + 25;
+    if scale <= 1.0 || png.len() < AFTER_IHDR || &png[12..16] != b"IHDR" || png_density(&png).is_some() {
+        return png;
+    }
+    let ppm = ((POINTS_PER_METER * scale).round() as u32).to_be_bytes();
+    let mut body = Vec::with_capacity(13);
+    body.extend_from_slice(b"pHYs");
+    body.extend_from_slice(&ppm);
+    body.extend_from_slice(&ppm);
+    body.push(1); // 单位：米
+    let mut chunk = Vec::with_capacity(21);
+    chunk.extend_from_slice(&9u32.to_be_bytes());
+    chunk.extend_from_slice(&body);
+    chunk.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
+    png.splice(AFTER_IHDR..AFTER_IHDR, chunk);
+    png
+}
+
+/// PNG 里写着的缩放（`with_density` 的反过来）：没写、写的不是每米点数、小于 1 倍的返回 None
+pub fn png_density(png: &[u8]) -> Option<f64> {
+    if !png.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return None;
+    }
+    let mut at = 8usize;
+    // pHYs 一定在图像数据（IDAT）之前
+    while let Some(head) = png.get(at..at.checked_add(8)?) {
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        match &head[4..8] {
+            b"pHYs" => {
+                let data = png.get(at + 8..at + 17)?;
+                let ppm = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let scale = f64::from(ppm) / POINTS_PER_METER;
+                // 写的时候取过整，读回来凑回两位小数
+                let scale = (scale * 100.0).round() / 100.0;
+                return (data[8] == 1 && (1.0..=8.0).contains(&scale)).then_some(scale);
+            }
+            b"IDAT" | b"IEND" => return None,
+            _ => at = at.checked_add(len)?.checked_add(12)?,
+        }
+    }
+    None
+}
+
 pub fn encode_jpeg(img: &RgbaImage, quality: u8) -> AppResult<Vec<u8>> {
     let rgb: Vec<u8> = img
         .as_raw()
@@ -461,6 +536,26 @@ pub fn load(path: &Path) -> AppResult<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 写进去的分辨率读得回来，像素一个不变；不该写的原样返回
+    #[test]
+    fn png_density_roundtrip() {
+        let mut img = RgbaImage::new(7, 5);
+        img.put_pixel(6, 4, image::Rgba([1, 2, 3, 255]));
+        let plain = encode_png(&img).unwrap();
+        assert_eq!(png_density(&plain), None);
+        assert_eq!(with_density(plain.clone(), 1.0), plain);
+        for scale in [1.25, 1.5, 2.0, 3.0] {
+            let png = with_density(plain.clone(), scale);
+            assert_eq!(png_density(&png), Some(scale));
+            assert_eq!(decode(&png).unwrap(), img);
+            // 写过的不再写第二遍
+            assert_eq!(with_density(png.clone(), 3.0), png);
+        }
+        assert_eq!(with_density(b"not a png".to_vec(), 2.0), b"not a png");
+        assert_eq!(png_density(&[0x89, b'P', b'N', b'G', 0, 0]), None);
+        assert_eq!(decode(&encode_png_small(&img).unwrap()).unwrap(), img);
+    }
 
     #[test]
     fn bmp24_decodes_back() {

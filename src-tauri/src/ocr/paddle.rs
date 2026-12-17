@@ -3,6 +3,9 @@
 //! 用的是 PaddleOCR-json（Apache-2.0，和 RapidOCR-json 同一个作者、同一套 JSON 协议），整包约 93MB 的 7z，
 //! 解开约 300MB，放在数据目录的 `engines/paddle`。要求 CPU 支持 AVX。
 //!
+//! 上游只发布 Windows 程序。Mac 上换成直接跑同一家的 PP-OCR 模型（见 ppocr.rs），对外还是叫 PaddleOCR：
+//! 下载、删除、装没装都从这里走，按平台分到各自那一边。
+//!
 //! 下载完先核对大小和 SHA-256 再解压；解压到临时目录，全部成功才换到正式位置，中途失败不留半截。
 
 use std::path::{Path, PathBuf};
@@ -13,12 +16,12 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
+use super::ppocr;
 use crate::error::{AppError, AppResult};
 use crate::state::state;
 use crate::{events, net};
 
 pub const EXE: &str = "PaddleOCR-json.exe";
-const VERSION: &str = "v1.4.1";
 const URL: &str = "https://github.com/hiroi-sora/PaddleOCR-json/releases/download/v1.4.1/PaddleOCR-json_v1.4.1_windows_x64.7z";
 const SIZE: u64 = 92_736_768;
 const SHA256: &str = "c0912a70acb1f8f18fafe1f438a2935292a6ec7e2859156fa48a33e91358d71d";
@@ -38,7 +41,34 @@ fn engines_root(paths: &crate::paths::AppPaths) -> PathBuf {
     paths.root().join("engines")
 }
 
-/// 已经装好的引擎目录。
+/// 这台电脑能不能用：Windows 要处理器支持 AVX，Mac 要 Apple 芯片
+pub fn supported() -> bool {
+    if cfg!(windows) {
+        super::supports_avx()
+    } else {
+        ppocr::supported()
+    }
+}
+
+/// 装好了没有
+pub fn installed(paths: &crate::paths::AppPaths) -> bool {
+    if cfg!(windows) {
+        engine_dir(paths).is_some()
+    } else {
+        ppocr::installed_dir(paths).is_some()
+    }
+}
+
+/// 要下载多少字节（设置页显示）
+pub fn download_size(paths: &crate::paths::AppPaths) -> u64 {
+    if cfg!(windows) {
+        SIZE
+    } else {
+        ppocr::download_size(paths)
+    }
+}
+
+/// Windows 上已经装好的引擎目录。
 pub fn engine_dir(paths: &crate::paths::AppPaths) -> Option<PathBuf> {
     let dir = engines_root(paths).join("paddle");
     dir.join(EXE).exists().then_some(dir)
@@ -56,13 +86,12 @@ fn set(app: &AppHandle, f: impl FnOnce(&mut DownloadStatus)) {
 
 /// 下载并安装。重复调用（已经在下载）直接返回。
 pub async fn install(app: &AppHandle) -> AppResult<()> {
-    if !crate::platform::paddle_ocr_supported() {
-        return Err(AppError::msg("PaddleOCR 引擎目前只有 Windows 版"));
-    }
-    if !super::supports_avx() {
-        return Err(AppError::msg(
-            "这台电脑的处理器不支持 AVX 指令集，用不了 PaddleOCR",
-        ));
+    if !supported() {
+        return Err(AppError::msg(if cfg!(windows) {
+            "这台电脑的处理器不支持 AVX 指令集，用不了 PaddleOCR"
+        } else {
+            "PaddleOCR 暂时只支持 Apple 芯片的 Mac 和 64 位 Windows"
+        }));
     }
     {
         let st = state(app);
@@ -77,11 +106,26 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
         };
     }
     set(app, |_| {});
-    let result = install_inner(app).await;
+    let result = if cfg!(windows) {
+        install_inner(app).await
+    } else {
+        let report = app.clone();
+        ppocr::install(
+            app,
+            move |p| set(&report, |s| s.progress = Some(p)),
+            || {
+                set(app, |s| {
+                    s.stage = Some("extracting".into());
+                    s.progress = None;
+                })
+            },
+        )
+        .await
+    };
     match &result {
         Ok(()) => {
             set(app, |s| *s = DownloadStatus::default());
-            tracing::info!(version = VERSION, "PaddleOCR 引擎已安装");
+            tracing::info!("PaddleOCR 引擎已安装");
         }
         Err(err) => {
             tracing::warn!("PaddleOCR 引擎安装失败：{err}");
@@ -175,6 +219,9 @@ fn extract(archive: &Path, staging: &Path, target: &Path) -> AppResult<()> {
 
 /// 删掉已安装的引擎（先停掉正在跑的进程）。
 pub fn remove(app: &AppHandle) -> AppResult<()> {
+    if !cfg!(windows) {
+        return ppocr::remove(app);
+    }
     let st = state(app);
     st.ocr.stop_paddle();
     let dir = engines_root(&st.paths).join("paddle");

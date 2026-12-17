@@ -6,7 +6,8 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { isChineseUi } from '@/i18n';
-import { ai } from '@/lib/ipc';
+import { ai, capture, system } from '@/lib/ipc';
+import { isMac } from '@/lib/platform';
 import { THINKING_LEVELS, type AiProvider, type QuickPrompt, type Settings } from '@/lib/types';
 import { Button, IconButton, Segmented, Select, Slider, Switch, TextField } from '@/ui/controls';
 import { DropdownMenu, notify, promptDialog } from '@/ui/overlays';
@@ -25,6 +26,8 @@ const PRESETS: { name: string; en?: string; kind: AiProvider['kind']; baseUrl: s
   { name: '智谱 GLM', en: 'Zhipu GLM', kind: 'openai', baseUrl: 'https://open.bigmodel.cn/api/paas/v4' },
   { name: '硅基流动', en: 'SiliconFlow', kind: 'openai', baseUrl: 'https://api.siliconflow.cn/v1' },
   { name: 'OpenRouter', kind: 'openai', baseUrl: 'https://openrouter.ai/api/v1' },
+  // 本机的 Antigravity CLI：不走 HTTP，地址和密钥都不用填
+  { name: 'Antigravity', kind: 'antigravity', baseUrl: '' },
   { name: 'Ollama', kind: 'openai', baseUrl: 'http://localhost:11434/v1' },
 ];
 
@@ -57,7 +60,8 @@ export function AiSettingsGroups({ settings, set }: { settings: Settings; set: (
         name: preset ? presetName(preset) : t('settings.ai.customProvider'),
         kind: preset?.kind ?? 'openai',
         baseUrl: preset?.baseUrl ?? '',
-        models: [],
+        // Antigravity 不检测也能用：default = 跟它自己里面选的模型一样
+        models: preset?.kind === 'antigravity' ? ['default'] : [],
         enabled: true,
       });
     });
@@ -117,14 +121,16 @@ export function AiSettingsGroups({ settings, set }: { settings: Settings; set: (
                   />
                 }
               >
-                <Segmented
-                  value={p.kind}
-                  options={[
-                    { value: 'openai', label: t('settings.ai.kindOpenai') },
-                    { value: 'anthropic', label: 'Anthropic' },
-                  ]}
-                  onChange={(v) => editProvider(p.id, (x) => void (x.kind = v))}
-                />
+                {p.kind !== 'antigravity' && (
+                  <Segmented
+                    value={p.kind}
+                    options={[
+                      { value: 'openai', label: t('settings.ai.kindOpenai') },
+                      { value: 'anthropic', label: 'Anthropic' },
+                    ]}
+                    onChange={(v) => editProvider(p.id, (x) => void (x.kind = v))}
+                  />
+                )}
                 <Switch checked={p.enabled} onChange={(v) => editProvider(p.id, (x) => void (x.enabled = v))} />
                 <IconButton
                   icon={Trash2}
@@ -133,28 +139,34 @@ export function AiSettingsGroups({ settings, set }: { settings: Settings; set: (
                   onClick={() => set((d) => void (d.ai.providers = d.ai.providers.filter((x) => x.id !== p.id)))}
                 />
               </Row>
-              <Row title={t('settings.ai.baseUrl')} desc={p.kind === 'anthropic' ? t('settings.ai.baseUrlAnthropic') : t('settings.ai.baseUrlOpenai')}>
-                <TextField
-                  key={`${p.id}-url`}
-                  defaultValue={p.baseUrl}
-                  placeholder="https://…/v1"
-                  style={{ width: 300 }}
-                  onBlur={(e) => {
-                    // 少填了版本号、整个接口地址贴进来之类的，补齐 / 去掉多的，框里也换成补好的
-                    const url = normalizeAiBaseUrl(e.target.value, p.kind === 'anthropic' ? 'anthropic' : 'openai');
-                    e.target.value = url;
-                    editProvider(p.id, (x) => void (x.baseUrl = url));
-                  }}
-                />
-              </Row>
-              <Row title={t('settings.ai.apiKey')} desc={t('settings.ai.apiKeyDesc')}>
-                <span className="set-row__value cn-mono">{keys.data?.[p.id] ?? t('settings.translate.needKey')}</span>
-                <Button size="sm" icon={KeyRound} onClick={() => void editKey(p)}>
-                  {keys.data?.[p.id] ? t('settings.translate.changeKey') : t('settings.translate.setKey')}
-                </Button>
-              </Row>
-              <Row title={t('settings.ai.models')} desc={p.models.length === 0 ? t('settings.ai.modelsEmpty') : undefined}>
-                <Button size="sm" icon={Radar} loading={detecting === p.id} disabled={!p.baseUrl} onClick={() => void detect(p)}>
+              {p.kind === 'antigravity' ? (
+                <AntigravityRow />
+              ) : (
+                <>
+                  <Row title={t('settings.ai.baseUrl')} desc={p.kind === 'anthropic' ? t('settings.ai.baseUrlAnthropic') : t('settings.ai.baseUrlOpenai')}>
+                    <TextField
+                      key={`${p.id}-url`}
+                      defaultValue={p.baseUrl}
+                      placeholder="https://…/v1"
+                      style={{ width: 300 }}
+                      onBlur={(e) => {
+                        // 少填了版本号、整个接口地址贴进来之类的，补齐 / 去掉多的，框里也换成补好的
+                        const url = normalizeAiBaseUrl(e.target.value, p.kind === 'anthropic' ? 'anthropic' : 'openai');
+                        e.target.value = url;
+                        editProvider(p.id, (x) => void (x.baseUrl = url));
+                      }}
+                    />
+                  </Row>
+                  <Row title={t('settings.ai.apiKey')} desc={t('settings.ai.apiKeyDesc')}>
+                    <span className="set-row__value cn-mono">{keys.data?.[p.id] ?? t('settings.translate.needKey')}</span>
+                    <Button size="sm" icon={KeyRound} onClick={() => void editKey(p)}>
+                      {keys.data?.[p.id] ? t('settings.translate.changeKey') : t('settings.translate.setKey')}
+                    </Button>
+                  </Row>
+                </>
+              )}
+              <Row title={t('settings.ai.models')} desc={p.kind === 'antigravity' ? t('settings.ai.agy.models') : p.models.length === 0 ? t('settings.ai.modelsEmpty') : undefined}>
+                <Button size="sm" icon={Radar} loading={detecting === p.id} disabled={!p.baseUrl && p.kind !== 'antigravity'} onClick={() => void detect(p)}>
                   {t('settings.ai.detect')}
                 </Button>
                 <IconButton icon={Plus} size="sm" label={t('settings.ai.addModelManually')} onClick={() => void addModel(p)} />
@@ -331,5 +343,66 @@ export function AiSettingsGroups({ settings, set }: { settings: Settings; set: (
         </Row>
       </Group>
     </>
+  );
+}
+
+const AGY_INSTALL = isMac
+  ? 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+  : 'irm https://antigravity.google/cli/install.ps1 | iex';
+const AGY_DOCS = 'https://antigravity.google/docs/cli/';
+const AGY_TERMS = 'https://antigravity.google/terms';
+
+/** Antigravity CLI 的状态：没装给安装命令，没登录给登录命令（命令让用户自己在终端里跑），好了显示版本 */
+function AntigravityRow() {
+  const { t } = useTranslation();
+  const status = useQuery({ queryKey: ['antigravity-status'], queryFn: ai.antigravityStatus, staleTime: 30_000 });
+  const s = status.data;
+  const command = !s ? null : !s.installed ? AGY_INSTALL : s.loggedIn ? null : 'agy login';
+  const link = (href: string, label: string) => (
+    <a
+      className="ai-guide__link"
+      href={href}
+      onClick={(e) => {
+        e.preventDefault();
+        void system.openUrl(href).catch(notify.error);
+      }}
+    >
+      {label}
+    </a>
+  );
+  return (
+    <Row
+      title={t('settings.ai.agy.title')}
+      desc={
+        <>
+          {!s
+            ? t('settings.ai.agy.checking')
+            : !s.installed
+              ? t('settings.ai.agy.missing')
+              : s.loggedIn
+                ? t('settings.ai.agy.ready', { version: s.version ?? '' })
+                : t('settings.ai.agy.signedOut')}
+          {command && (
+            <span style={{ display: 'block', margin: '6px 0' }}>
+              <code className="ai-guide__code cn-selectable">{command}</code>
+            </span>
+          )}
+          <span style={{ display: 'block', marginTop: 4 }}>{t('settings.ai.agy.privacy')}</span>
+          <span style={{ display: 'block', marginTop: 4 }}>
+            {link(AGY_DOCS, t('settings.ai.agy.docs'))}
+            {link(AGY_TERMS, t('settings.ai.agy.terms'))}
+          </span>
+        </>
+      }
+    >
+      {command && (
+        <Button size="sm" onClick={() => void capture.writeText(command).then(() => notify.success(t('settings.ai.agy.copied'))).catch(notify.error)}>
+          {t('settings.ai.agy.copy')}
+        </Button>
+      )}
+      <Button size="sm" variant="ghost" loading={status.isFetching} onClick={() => void status.refetch()}>
+        {t('settings.ai.agy.recheck')}
+      </Button>
+    </Row>
   );
 }

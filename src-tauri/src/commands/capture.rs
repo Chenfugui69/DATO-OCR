@@ -342,6 +342,61 @@ pub struct RegionStyle {
     pub source: String,
 }
 
+/// 「记录现场」（截图时画面被挡住这类偶发问题）：屏幕此刻真实的样子（连同遮罩）、截图开始时冻结的画面、
+/// 页面报上来的遮罩状态和窗口列表，存进日志文件夹，返回文件名开头。只留在本机，最多留 3 份。
+/// 比一比两张图就知道：两张里都有 = 那块东西本来就在屏幕上；只有第一张有 = 是遮罩画出来的
+#[tauri::command]
+pub async fn capture_record_glitch(
+    app: AppHandle,
+    session_id: u64,
+    monitor_id: u64,
+    page: String,
+) -> AppResult<String> {
+    const KEEP: usize = 3;
+    blocking(move || {
+        use std::fmt::Write as _;
+        // 先拍下来再干别的，晚了那块东西可能就没了
+        let now = platform::capture_monitor(MonitorId(monitor_id))?;
+        let (frozen, others) = {
+            let session = state(&app)
+                .capture
+                .current()
+                .filter(|s| s.id == session_id)
+                .ok_or_else(|| AppError::msg("截图会话已结束"))?;
+            let shot = session
+                .monitor(MonitorId(monitor_id))
+                .ok_or_else(|| AppError::msg("显示器不存在"))?;
+            (shot.image.clone(), platform::enumerate_windows().unwrap_or_default())
+        };
+        let dir = state(&app).paths.logs();
+        std::fs::create_dir_all(&dir)?;
+        let mut old: Vec<_> = std::fs::read_dir(&dir)?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("glitch-") && n.ends_with(".txt"))
+            .collect();
+        old.sort();
+        for stem in old.iter().rev().skip(KEEP - 1).filter_map(|n| n.strip_suffix(".txt")) {
+            for tail in [".txt", "-now.png", "-frozen.png"] {
+                let _ = std::fs::remove_file(dir.join(format!("{stem}{tail}")));
+            }
+        }
+        let name = chrono::Local::now().format("glitch-%Y%m%d-%H%M%S").to_string();
+        let mut text = format!("{} {}\n{page}\n\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+        // 窗口标题可能有隐私，不记
+        for w in others.iter().take(60) {
+            let b = w.bounds;
+            let _ = writeln!(text, "{} {} [{},{},{},{}]", w.z_order, w.app_name, b.x, b.y, b.width, b.height);
+        }
+        std::fs::write(dir.join(format!("{name}-now.png")), crate::imaging::encode_png(&now)?)?;
+        std::fs::write(dir.join(format!("{name}-frozen.png")), crate::imaging::encode_png(&frozen)?)?;
+        std::fs::write(dir.join(format!("{name}.txt")), text)?;
+        tracing::warn!("用户记录了一次截图画面异常：{name}");
+        Ok(name)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn capture_region_style(
     app: AppHandle,
@@ -654,18 +709,23 @@ pub async fn pin_close_all(app: AppHandle) -> AppResult<()> {
 }
 
 fn pin_image(app: &AppHandle, label: &str) -> AppResult<image::RgbaImage> {
+    pin_image_scaled(app, label).map(|(image, _)| image)
+}
+
+/// 贴图的图和它的缩放
+fn pin_image_scaled(app: &AppHandle, label: &str) -> AppResult<(image::RgbaImage, f64)> {
     state(app)
         .pins
-        .image(label)
-        .map(|img| (*img).clone())
+        .image_scaled(label)
+        .map(|(img, scale)| ((*img).clone(), scale))
         .ok_or_else(|| AppError::NotFound("贴图".into()))
 }
 
 #[tauri::command]
 pub async fn pin_copy(app: AppHandle, label: String) -> AppResult<()> {
     blocking(move || {
-        let image = pin_image(&app, &label)?;
-        platform::clipboard_write(&ClipboardPayload::Image { image, png: None })?;
+        let (image, scale) = pin_image_scaled(&app, &label)?;
+        platform::clipboard_write(&ClipboardPayload::Image { image, png: None, scale })?;
         wm::toast(&app, "success", "已复制到剪贴板");
         Ok(())
     })
@@ -675,10 +735,10 @@ pub async fn pin_copy(app: AppHandle, label: String) -> AppResult<()> {
 #[tauri::command]
 pub async fn pin_save(app: AppHandle, label: String) -> AppResult<()> {
     blocking(move || {
-        let image = pin_image(&app, &label)?;
+        let (image, scale) = pin_image_scaled(&app, &label)?;
         let settings = state(&app).settings.read().capture.clone();
         if let Some(path) = capture::ask_save_path(&app, &settings)? {
-            capture::write_image_file(&image, &path, &settings)?;
+            capture::write_image_file(&image, &path, &settings, scale)?;
             wm::toast(&app, "success", "已保存");
         }
         Ok(())
@@ -812,8 +872,8 @@ pub async fn editor_close(app: AppHandle) -> AppResult<()> {
 #[tauri::command]
 pub async fn editor_open_shot(app: AppHandle, id: i64) -> AppResult<()> {
     blocking(move || {
-        let image = library::load_image(&app, id)?;
-        editor::open(&app, image, Some(id)).map(drop)
+        let (image, scale) = library::load_scaled(&app, id)?;
+        editor::open(&app, image, Some(id), scale).map(drop)
     })
     .await
 }

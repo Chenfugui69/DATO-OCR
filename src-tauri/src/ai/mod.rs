@@ -2,7 +2,8 @@
 //!
 //! - 服务商、模型都由用户配置（设置 → AI 对话）：填接口地址和密钥，点"检测模型"拉出
 //!   服务商的模型列表，再挑要用的加进来。密钥用 DPAPI 加密存在数据库里，不进 settings.json
-//! - 两种接口格式：OpenAI 兼容（市面上绝大多数服务和本地 Ollama）、Anthropic Messages
+//! - 两种接口格式：OpenAI 兼容（市面上绝大多数服务和本地 Ollama）、Anthropic Messages；
+//!   另外还能用本机装好的 Antigravity CLI（`antigravity`），那个不走 HTTP，也不用填地址和密钥
 //! - 回答是流式的，通过 Tauri Channel 一段段推给前端；前端随时可以停（`cancel`）
 //! - 上下文可以带图片（截图）：从内存图库或文件读出，长边超过 2000 像素先缩小，编 PNG 发出去
 //!
@@ -10,6 +11,7 @@
 //! 不同的初始上下文（`AiContext`），对话本身是同一套。
 
 pub mod anthropic;
+pub mod antigravity;
 pub mod openai;
 
 use std::collections::HashMap;
@@ -304,6 +306,12 @@ fn provider(app: &AppHandle, id: &str) -> AppResult<AiProvider> {
 /// 向服务商要模型列表（"检测模型"按钮）。
 pub async fn list_models(app: &AppHandle, provider_id: &str) -> AppResult<Vec<String>> {
     let p = provider(app, provider_id)?;
+    if p.kind == "antigravity" {
+        if state(app).settings.read().general.offline_mode {
+            return Err(AppError::msg("已开启离线模式，AI 对话不可用"));
+        }
+        return antigravity::list_models(app).await;
+    }
     if p.base_url.is_empty() {
         return Err(AppError::msg("先填写接口地址"));
     }
@@ -501,6 +509,7 @@ pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>)
     // 先拿住 RUNNING 再起任务：请求马上就失败（比如地址填错）的话，任务会在登记之前就跑完、
     // 先删后加，留下一条再也清不掉的记录。拿着锁起任务，任务结尾的删除会等到登记完再做
     let mut running = RUNNING.lock();
+    let task_app = app.clone();
     let handle = tauri::async_runtime::spawn(async move {
         let delta = |piece: Piece| {
             let _ = tx.send(match piece {
@@ -516,6 +525,7 @@ pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>)
             });
         };
         let result = match provider.kind.as_str() {
+            "antigravity" => antigravity::stream(&task_app, &params, &prepared, delta).await,
             "anthropic" => {
                 anthropic::stream(
                     &client,
@@ -673,6 +683,7 @@ async fn complete_inner(
     };
     let run = async {
         match provider.kind.as_str() {
+            "antigravity" => antigravity::stream(app, &params, &messages, collect).await,
             "anthropic" => {
                 anthropic::stream(
                     &client,

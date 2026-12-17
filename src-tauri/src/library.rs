@@ -20,10 +20,11 @@ pub fn add(
     kind: &str,
     source_app: Option<String>,
     annotated: bool,
+    scale: f64,
 ) -> AppResult<i64> {
     let st = state(app);
     let rel = st.paths.new_rel_file("screenshots", "png")?;
-    let bytes = imaging::encode_png(image)?;
+    let bytes = imaging::encode_png_scaled(image, scale)?;
     let size = bytes.len() as u64;
     std::fs::write(st.paths.abs(&rel), &bytes)?;
     let thumb = thumb_rel(&rel);
@@ -119,12 +120,19 @@ pub fn delete(app: &AppHandle, id: i64) -> AppResult<()> {
 }
 
 pub fn load_image(app: &AppHandle, id: i64) -> AppResult<RgbaImage> {
+    load_scaled(app, id).map(|(image, _)| image)
+}
+
+/// 同 `load_image`，带上截图时屏幕的缩放（存在 PNG 里；老截图没有，按 1 算）
+pub fn load_scaled(app: &AppHandle, id: i64) -> AppResult<(RgbaImage, f64)> {
     let st = state(app);
     let shot = st.db.with(|c| screenshots::get(c, id))?;
     let path = st.paths.abs(&shot.file_path);
     // GIF 当图片用（贴图、识字）时取第一帧
     if shot.kind == KIND_GIF {
-        return gif_first_frame(&path);
+        return Ok((gif_first_frame(&path)?, 1.0));
     }
-    imaging::load(&path)
+    let bytes = std::fs::read(&path)?;
+    let scale = imaging::png_density(&bytes).unwrap_or(1.0);
+    Ok((imaging::decode(&bytes)?, scale))
 }

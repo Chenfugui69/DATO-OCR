@@ -156,6 +156,9 @@ export function Segmented<T extends string>({
   );
 }
 
+/** Radix 的选项值不能是空字符串（选中时显示一片空白、打开就报错）：传进去之前换个名字 */
+const EMPTY = '\u0000empty';
+
 export function Select<T extends string>({
   value,
   options,
@@ -170,7 +173,7 @@ export function Select<T extends string>({
   disabled?: boolean;
 }) {
   return (
-    <RadixSelect.Root value={value} disabled={disabled} onValueChange={(v) => onChange(v as T)}>
+    <RadixSelect.Root value={value || EMPTY} disabled={disabled} onValueChange={(v) => onChange((v === EMPTY ? '' : v) as T)}>
       <RadixSelect.Trigger className="cn-select-trigger" style={width ? { minWidth: width } : undefined}>
         <RadixSelect.Value />
         <RadixSelect.Icon>
@@ -181,7 +184,7 @@ export function Select<T extends string>({
         <RadixSelect.Content className="cn-menu" position="popper" sideOffset={4}>
           <RadixSelect.Viewport>
             {options.map((o) => (
-              <RadixSelect.Item key={o.value} value={o.value} className="cn-menu__item">
+              <RadixSelect.Item key={o.value} value={o.value || EMPTY} className="cn-menu__item">
                 <span className="cn-menu__check">
                   <RadixSelect.ItemIndicator>
                     <Check size={12} strokeWidth={2} />

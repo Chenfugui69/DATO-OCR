@@ -491,7 +491,7 @@ pub fn write(payload: &ClipboardPayload) -> AppResult<()> {
                 entries.push((f.rtf, b));
             }
         }
-        ClipboardPayload::Image { image, png } => {
+        ClipboardPayload::Image { image, png, .. } => {
             entries.push((u32::from(CF_DIB.0), encode_dib(image)));
             if let Some(png) = png {
                 entries.push((f.png, png.clone()));

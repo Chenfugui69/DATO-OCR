@@ -124,6 +124,8 @@ pub struct ClipboardSnapshot {
     pub image_png: Option<Vec<u8>>,
     /// 原样的 JPEG 字节（手机照片），存原图比转 PNG 小得多
     pub image_jpeg: Option<Vec<u8>>,
+    /// 图片标着的缩放（Retina 屏上的截图是 2），0 = 没标
+    pub image_scale: f64,
     pub files: Vec<PathBuf>,
     /// 应用标记了"不要记录到剪贴板历史"（密码管理器常用）
     pub privacy_flagged: bool,
@@ -150,6 +152,8 @@ pub enum ClipboardPayload {
         image: RgbaImage,
         /// 有透明通道的图额外写一份 PNG 格式
         png: Option<Vec<u8>>,
+        /// 截图时屏幕的缩放（2 倍屏 = 2），不知道就是 1。macOS 上写成图的分辨率，粘贴出去大小才对
+        scale: f64,
     },
     Files(Vec<PathBuf>),
 }

@@ -40,11 +40,11 @@ use crate::state::state;
 use crate::{events, net};
 
 /// 要下载的一个文件
-struct Asset {
-    name: &'static str,
-    url: &'static str,
-    size: u64,
-    sha256: &'static str,
+pub(super) struct Asset {
+    pub name: &'static str,
+    pub url: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
 }
 
 const MODELS: [Asset; 4] = [
@@ -76,7 +76,7 @@ const MODELS: [Asset; 4] = [
 
 /// ONNX Runtime 的动态库：Mac 是整个 tgz 下来解出 dylib，Windows 是从 zip 里只取 dll 那一段
 #[allow(dead_code)]
-enum Runtime {
+pub(super) enum Runtime {
     TarGz {
         url: &'static str,
         size: u64,
@@ -107,16 +107,16 @@ const WINDOWS_RUNTIME: Runtime = Runtime::ZipMember {
 
 /// 装好后动态库的文件名
 #[cfg(target_os = "macos")]
-const LIB: &str = "libonnxruntime.dylib";
+pub(super) const LIB: &str = "libonnxruntime.dylib";
 #[cfg(not(target_os = "macos"))]
-const LIB: &str = "onnxruntime.dll";
+pub(super) const LIB: &str = "onnxruntime.dll";
 
 /// 这台电脑能不能用（有对应的 ONNX Runtime）：Apple 芯片的 Mac、64 位 Windows
 pub fn supported() -> bool {
     runtime().is_some()
 }
 
-fn runtime() -> Option<&'static Runtime> {
+pub(super) fn runtime() -> Option<&'static Runtime> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some(&MAC_RUNTIME)
     } else if cfg!(all(windows, target_arch = "x86_64")) {
@@ -209,7 +209,7 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
 }
 
 /// 下载进度：已经下了多少字节（几个文件、几个连接一起加），隔一会儿报一次（0~1）
-struct Progress {
+pub(super) struct Progress {
     done: AtomicU64,
     total: u64,
     last: Mutex<Instant>,
@@ -217,6 +217,15 @@ struct Progress {
 }
 
 impl Progress {
+    pub(super) fn new(total: u64, report: impl Fn(f32) + Send + Sync + 'static) -> Self {
+        Self {
+            done: AtomicU64::new(0),
+            total,
+            last: Mutex::new(Instant::now()),
+            report: Box::new(report),
+        }
+    }
+
     fn add(&self, n: u64) {
         let done = self.done.fetch_add(n, Ordering::Relaxed) + n;
         let mut last = self.last.lock();
@@ -233,15 +242,10 @@ async fn install_inner(app: &AppHandle, rt: &Runtime) -> AppResult<()> {
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
     let client = net::client(app, net::Purpose::Download);
-    let progress = Arc::new(Progress {
-        done: AtomicU64::new(0),
-        total: download_size(),
-        last: Mutex::new(Instant::now()),
-        report: Box::new({
-            let app = app.clone();
-            move |p| set(&app, |s| s.progress = Some(p))
-        }),
-    });
+    let progress = Arc::new(Progress::new(download_size(), {
+        let app = app.clone();
+        move |p| set(&app, |s| s.progress = Some(p))
+    }));
     let result = async {
         for asset in &MODELS {
             let path = staging.join(asset.name);
@@ -311,7 +315,7 @@ async fn install_inner(app: &AppHandle, rt: &Runtime) -> AppResult<()> {
 }
 
 /// 核对大小和 SHA-256（`size` 为 0 / `sha256` 为空的不核对那一项）
-fn verify(path: &Path, size: u64, sha256: &str) -> AppResult<()> {
+pub(super) fn verify(path: &Path, size: u64, sha256: &str) -> AppResult<()> {
     let len = std::fs::metadata(path)?.len();
     if size > 0 && len != size {
         return Err(AppError::msg("下载的文件不完整，请重试"));
@@ -338,7 +342,7 @@ const PART: u64 = 1 << 20;
 const CONNECTIONS: usize = 12;
 
 /// 整个文件按段并行下到 `path`
-async fn fetch_ranges(
+pub(super) async fn fetch_ranges(
     client: &reqwest::Client,
     url: &str,
     size: u64,
@@ -584,7 +588,7 @@ fn zip_entry(tail: &[u8], tail_start: u64, member: &str) -> AppResult<ZipEntry> 
 }
 
 /// 从 ONNX Runtime 的 tgz 里解出 `lib/libonnxruntime.<版本>.dylib`（tar 格式自己读：512 字节一块）
-fn extract_dylib(archive: &Path, out: &Path) -> AppResult<()> {
+pub(super) fn extract_dylib(archive: &Path, out: &Path) -> AppResult<()> {
     let mut tar =
         flate2::read::GzDecoder::new(std::io::BufReader::new(std::fs::File::open(archive)?));
     let mut block = [0u8; 512];
@@ -705,7 +709,7 @@ fn ort_err(e: impl std::fmt::Display) -> AppError {
     AppError::msg(format!("本地公式识别出错：{e}"))
 }
 
-fn session(path: &Path) -> AppResult<Session> {
+pub(super) fn session(path: &Path) -> AppResult<Session> {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
     Session::builder()
         .map_err(ort_err)?
@@ -717,27 +721,31 @@ fn session(path: &Path) -> AppResult<Session> {
         .map_err(ort_err)
 }
 
-fn load(dir: &Path) -> AppResult<Model> {
-    {
-        let mut ready = RUNTIME_READY.lock();
-        if !*ready {
-            // 加载前重算一遍动态库的 SHA-256（每个进程只算一次）：安装时核对过，但数据目录普通权限就能改，
-            // 被换掉的库一加载就是任意代码。Windows 的 dll 有写死的哈希；Mac 只有整个 tgz 的哈希、
-            // 没有 dylib 单独的哈希，这里核对不了
-            if let Some(Runtime::ZipMember { size, sha256, .. }) = runtime() {
-                verify(&dir.join(LIB), *size, sha256).map_err(|_| {
-                    AppError::msg(
-                        "ONNX Runtime 动态库和安装时的不一致（可能被改动过），请在设置里删除后重新下载本地公式识别模型",
-                    )
-                })?;
-            }
-            let _ = ort::init_from(dir.join(LIB))
-                .map_err(|e| AppError::msg(format!("ONNX Runtime 加载失败：{e}")))?
-                .with_name("dato-latex")
-                .commit();
-            *ready = true;
+/// 加载 `dir` 里的 ONNX Runtime 动态库（PaddleOCR 的 Mac 版也用它）。每个进程只加载一次，谁先用到用谁那份
+pub(super) fn ensure_runtime(dir: &Path) -> AppResult<()> {
+    let mut ready = RUNTIME_READY.lock();
+    if !*ready {
+        // 加载前重算一遍动态库的 SHA-256（每个进程只算一次）：安装时核对过，但数据目录普通权限就能改，
+        // 被换掉的库一加载就是任意代码。Windows 的 dll 有写死的哈希；Mac 只有整个 tgz 的哈希、
+        // 没有 dylib 单独的哈希，这里核对不了
+        if let Some(Runtime::ZipMember { size, sha256, .. }) = runtime() {
+            verify(&dir.join(LIB), *size, sha256).map_err(|_| {
+                AppError::msg(
+                    "ONNX Runtime 动态库和安装时的不一致（可能被改动过），请在设置里删除后重新下载本地公式识别模型",
+                )
+            })?;
         }
+        let _ = ort::init_from(dir.join(LIB))
+            .map_err(|e| AppError::msg(format!("ONNX Runtime 加载失败：{e}")))?
+            .with_name("dato-ocr")
+            .commit();
+        *ready = true;
     }
+    Ok(())
+}
+
+fn load(dir: &Path) -> AppResult<Model> {
+    ensure_runtime(dir)?;
     let tokenizer: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("tokenizer.json"))?)?;
     let map = tokenizer["model"]["vocab"]

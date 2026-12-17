@@ -18,7 +18,7 @@ pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
     Ok(enumerate()?.into_iter().map(|(_, info)| info).collect())
 }
 
-pub fn capture_all() -> AppResult<Vec<(MonitorInfo, RgbaImage)>> {
+pub fn capture_all(_accurate: bool) -> AppResult<Vec<(MonitorInfo, RgbaImage)>> {
     permissions::ensure_screen_capture()?;
     // 每块屏一个线程同时抓：一块接一块抓的话，两块屏（尤其带一块 5K 的）热键按下去要等一百多毫秒
     let screens = enumerate()?;
@@ -118,7 +118,7 @@ impl ScreenRecorder {
 
 /// 第一次抓屏要和系统的录屏服务建立连接（实测冷 ~550ms、热 ~15ms），启动时先空抓一次。
 /// 没有权限时不抓，免得一启动就弹授权框。
-pub fn warm_up() {
+pub fn warm_up(_accurate: bool) {
     if !permissions::screen_capture_granted() {
         tracing::info!("还没有屏幕录制权限，跳过抓屏预热");
         return;
@@ -233,7 +233,7 @@ mod tests {
     fn smoke_save() {
         crate::platform::init_process();
         let out = std::env::var("CHENOCR_SMOKE_OUT").unwrap();
-        let shots = super::capture_all().unwrap();
+        let shots = super::capture_all(true).unwrap();
         let (_, img) = &shots[0];
         let small = image::imageops::thumbnail(img, img.width() / 4, img.height() / 4);
         small.save(&out).unwrap();
@@ -282,7 +282,7 @@ mod tests {
         crate::platform::init_process();
         for _ in 0..3 {
             let started = std::time::Instant::now();
-            let shots = super::capture_all().unwrap();
+            let shots = super::capture_all(true).unwrap();
             for (info, img) in &shots {
                 println!(
                     "{} {:?} scale={} img={}x{} work={:?}",

@@ -44,7 +44,6 @@ pub const DEFAULT_HOTKEYS: DefaultHotkeys = DefaultHotkeys {
     input_translate: "Alt+Q",
 };
 pub const SYSTEM_OCR_NAME: &str = "Windows OCR";
-pub const PADDLE_OCR_SUPPORTED: bool = true;
 pub const TRAY_MENU_ON_LEFT_CLICK: bool = false;
 pub const TRAY_ICON_IS_TEMPLATE: bool = false;
 

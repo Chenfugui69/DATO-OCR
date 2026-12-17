@@ -451,6 +451,8 @@ pub struct CaptureSettings {
     pub instant_action: String,
     /// 瞬间截屏把鼠标指针也画进去
     pub instant_cursor: bool,
+    /// Windows：截图开始那一下用 WGC 抓（画面一定是当下的，多占 80～170MB 内存）；关掉用 GDI。macOS 上没用
+    pub accurate_grab: bool,
     /// GIF 录制的帧率（默认 10：GIF 帧率高了文件涨得快，屏幕操作 10 帧足够顺）
     pub gif_fps: u32,
     /// GIF 录制把鼠标指针也录进去
@@ -517,6 +519,7 @@ impl Default for CaptureSettings {
             ocr_instant: true,
             instant_action: "select".into(),
             instant_cursor: true,
+            accurate_grab: true,
             gif_fps: 10,
             gif_cursor: true,
             frame: FrameStyle::default(),
@@ -901,7 +904,8 @@ pub struct AiSettings {
 pub struct AiProvider {
     pub id: String,
     pub name: String,
-    /// openai = OpenAI 兼容（OpenAI / DeepSeek / 通义 / Kimi / 智谱 / Ollama …）| anthropic
+    /// openai = OpenAI 兼容（OpenAI / DeepSeek / 通义 / Kimi / 智谱 / Ollama …）| anthropic |
+    /// antigravity = 本机的 Antigravity CLI（不用填地址和密钥）
     pub kind: String,
     pub base_url: String,
     /// 用户从"检测模型"结果里挑出来要用的模型
@@ -1823,7 +1827,7 @@ impl Settings {
         }
         ai.providers.retain(|p| !p.id.trim().is_empty());
         for p in &mut ai.providers {
-            if !matches!(p.kind.as_str(), "openai" | "anthropic") {
+            if !matches!(p.kind.as_str(), "openai" | "anthropic" | "antigravity") {
                 p.kind = "openai".into();
             }
             p.base_url = p.base_url.trim().trim_end_matches('/').to_string();

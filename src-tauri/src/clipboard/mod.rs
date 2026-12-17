@@ -547,6 +547,7 @@ pub(crate) fn store_remote(
         let payload = ClipboardPayload::Image {
             png: is_png.then(|| bytes.to_vec()),
             image: img.clone(),
+            scale: imaging::png_density(bytes).unwrap_or(1.0),
         };
         let hash = image_hash(&img);
         let dup = match existing {
@@ -846,14 +847,27 @@ fn classify(
         let (mut bytes, mut ext) = match (snap.image_png.take(), snap.image_jpeg.take()) {
             (Some(png), _) => (png, "png"),
             (None, Some(jpeg)) => (jpeg, "jpg"),
-            (None, None) => (imaging::encode_png(img)?, "png"),
+            (None, None) => (imaging::encode_png_scaled(img, snap.image_scale)?, "png"),
         };
-        // 照片转成 PNG 会大好几倍（1200 万像素 60MB 以上）：没有透明的改存 JPEG。截图压得动，照旧是 PNG
-        if bytes.len() as u64 > limit && ext == "png" && !imaging::has_alpha(img) {
-            bytes = imaging::encode_jpeg(img, 92)?;
-            ext = "jpg";
+        // 我们自己截的图一直存无损的 PNG，不受大小上限管：网页里照片多的大截图 PNG 动不动就过 10MB，
+        // 以前会被悄悄压成 JPEG，再从面板里粘贴出去就糊了
+        let own = crate::platform::is_own_image(snap.sequence);
+        if bytes.len() as u64 > limit && ext == "png" {
+            // 先换压得更狠的 PNG，画质不变
+            let smaller = imaging::with_density(
+                imaging::encode_png_small(img)?,
+                imaging::png_density(&bytes).unwrap_or(1.0),
+            );
+            if smaller.len() < bytes.len() {
+                bytes = smaller;
+            }
+            // 还是超了：别的程序复制的照片转成 PNG 会大好几倍（1200 万像素 60MB 以上），没有透明的改存 JPEG
+            if bytes.len() as u64 > limit && !own && !imaging::has_alpha(img) {
+                bytes = imaging::encode_jpeg(img, 92)?;
+                ext = "jpg";
+            }
         }
-        if bytes.len() as u64 > limit {
+        if bytes.len() as u64 > limit && !own {
             tracing::info!(bytes = bytes.len(), "剪贴板图片超过大小上限，不保存");
             return Ok(None);
         }
@@ -1081,8 +1095,9 @@ pub fn payload_of(app: &AppHandle, id: i64, plain: bool) -> AppResult<ClipboardP
                 .ok_or_else(|| crate::error::AppError::msg("图片文件丢失"))?;
             let bytes = std::fs::read(st.paths.abs(&rel))?;
             let image = imaging::decode(&bytes)?;
+            let scale = imaging::png_density(&bytes).unwrap_or(1.0);
             let png = imaging::has_alpha(&image).then_some(bytes);
-            ClipboardPayload::Image { image, png }
+            ClipboardPayload::Image { image, png, scale }
         }
         "files" => ClipboardPayload::Files(detail.item.files.iter().map(Into::into).collect()),
         _ => ClipboardPayload::Text {

@@ -1154,7 +1154,7 @@ pub fn finish(app: &AppHandle) {
     // 长图可能有几百 MB：写剪贴板、入库、编辑窗口共用一份，以前三份同时在内存里
     // 截完就已经在剪贴板里了，不用再到编辑窗口里点一次复制（要标注的话标完再复制会盖掉这一份）
     // 写剪贴板只借用图片：把图放进去、写完再原样拿回来，不另外复制一份
-    let payload = platform::ClipboardPayload::Image { image, png: None };
+    let payload = platform::ClipboardPayload::Image { image, png: None, scale };
     let copied = platform::clipboard_write(&payload);
     // 上面刚放进去的就是图片，走不到 else
     let platform::ClipboardPayload::Image { image, .. } = payload else {
@@ -1163,14 +1163,14 @@ pub fn finish(app: &AppHandle) {
     let image = Arc::new(image);
     let to_library = state(app).settings.read().capture.save_to_library;
     // 先开编辑窗口让用户看到图，再入库（长图编码 PNG 要一会儿）
-    match editor::open_shared(app, image.clone(), None) {
+    match editor::open_shared(app, image.clone(), None, scale) {
         Ok(doc_id) => {
             match copied {
                 Ok(()) => wm::toast(app, "success", "长图已复制到剪贴板"),
                 Err(err) => tracing::warn!("长图复制到剪贴板失败：{err}"),
             }
             if to_library {
-                if let Ok(id) = library::add(app, &image, "longshot", None, false) {
+                if let Ok(id) = library::add(app, &image, "longshot", None, false, scale) {
                     editor::attach_screenshot(&doc_id, id);
                 }
             }

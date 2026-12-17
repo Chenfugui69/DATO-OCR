@@ -24,6 +24,9 @@ pub struct EditorDoc {
     pub width: u32,
     pub height: u32,
     pub screenshot_id: Option<i64>,
+    /// 截图时屏幕的缩放，复制、保存时写进图里（不知道就是 1）
+    #[serde(skip)]
+    pub scale: f64,
 }
 
 static CURRENT: Mutex<Option<EditorDoc>> = Mutex::new(None);
@@ -40,8 +43,13 @@ pub fn attach_screenshot(doc_id: &str, screenshot_id: i64) {
 }
 
 /// 打开编辑窗口，返回文档 id。
-pub fn open(app: &AppHandle, image: RgbaImage, screenshot_id: Option<i64>) -> AppResult<String> {
-    open_shared(app, Arc::new(image), screenshot_id)
+pub fn open(
+    app: &AppHandle,
+    image: RgbaImage,
+    screenshot_id: Option<i64>,
+    scale: f64,
+) -> AppResult<String> {
+    open_shared(app, Arc::new(image), screenshot_id, scale)
 }
 
 /// 同 `open`，图已经是共享的（长截图的长图还要入库、贴图的图还在贴着）：不用再整张复制一份
@@ -49,6 +57,7 @@ pub fn open_shared(
     app: &AppHandle,
     image: Arc<RgbaImage>,
     screenshot_id: Option<i64>,
+    scale: f64,
 ) -> AppResult<String> {
     let st = state(app);
     let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
@@ -62,6 +71,7 @@ pub fn open_shared(
         width: w,
         height: h,
         screenshot_id,
+        scale,
     };
     *CURRENT.lock() = Some(doc.clone());
     let doc_id = doc.id.clone();
@@ -147,12 +157,16 @@ pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> A
                 // 超大图很多程序粘贴不了，提示一下但照样复制
                 wm::toast(app, "info", "图片很长，部分程序可能无法粘贴，建议保存");
             }
-            platform::clipboard_write(&ClipboardPayload::Image { image, png: None })?;
+            platform::clipboard_write(&ClipboardPayload::Image {
+                image,
+                png: None,
+                scale: doc.scale,
+            })?;
             wm::toast(app, "success", "已复制到剪贴板");
         }
         EditorAction::Save => {
             if let Some(path) = capture::ask_save_path(app, &settings)? {
-                capture::write_image_file(&image, &path, &settings)?;
+                capture::write_image_file(&image, &path, &settings, doc.scale)?;
                 wm::toast(app, "success", "已保存");
             }
         }

@@ -17,7 +17,7 @@ import { latexToMathml } from '@/views/capture/formulaRender';
 import { tableGrid, toExcelText, toHtmlTable, toMarkdown, unmatchedNumbers, type Cell } from './structured';
 import './structured.css';
 
-export type StructuredKind = 'table' | 'formula';
+export type StructuredKind = 'table' | 'formula' | 'text';
 export interface StructuredState {
   kind: StructuredKind;
   status: 'running' | 'done' | 'error';
@@ -102,7 +102,7 @@ export function StructuredResult({
       .writeText(text)
       .then(() => notify.success(t('ocr.structured.copied')))
       .catch(notify.error);
-  const title = state.kind === 'table' ? t('ocr.structured.table') : t('ocr.structured.formula');
+  const title = t(`ocr.structured.${state.kind === 'text' ? 'aiText' : state.kind}`);
 
   return (
     <div className="ocr-struct">
@@ -135,6 +135,8 @@ export function StructuredResult({
         />
       ) : state.kind === 'table' ? (
         <TableView html={state.text ?? ''} ocrText={ocrText} />
+      ) : state.kind === 'text' ? (
+        <TextView text={state.text ?? ''} onCopy={copy} />
       ) : (
         <FormulaView text={state.text ?? ''} onCopy={copy} />
       )}
@@ -283,6 +285,31 @@ export function FormulaView({ text, onCopy }: { text: string; onCopy: (text: str
             MathML
           </Button>
         </Tooltip>
+      </div>
+    </>
+  );
+}
+
+/** AI 认出来的字：可以直接改，复制的是改过的 */
+function TextView({ text, onCopy }: { text: string; onCopy: (text: string) => void }) {
+  const { t } = useTranslation();
+  const [value, setValue] = useState(text);
+  useEffect(() => setValue(text), [text]);
+  return (
+    <>
+      <div className="ocr-struct__body">
+        <textarea
+          className="ocr-ai-text cn-selectable"
+          value={value}
+          spellCheck={false}
+          onChange={(e) => setValue(e.currentTarget.value)}
+          onKeyDown={(e) => e.stopPropagation()}
+        />
+      </div>
+      <div className="ocr-struct__actions">
+        <Button size="sm" variant="primary" icon={Copy} disabled={!value.trim()} onClick={() => onCopy(value.trim())}>
+          {t('common.copy')}
+        </Button>
       </div>
     </>
   );

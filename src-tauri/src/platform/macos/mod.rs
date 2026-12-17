@@ -54,8 +54,6 @@ pub const DEFAULT_HOTKEYS: DefaultHotkeys = DefaultHotkeys {
     input_translate: "Alt+4",
 };
 pub const SYSTEM_OCR_NAME: &str = "Apple Vision";
-/// 可下载的 PaddleOCR 引擎（PaddleOCR-json）只有 Windows 版
-pub const PADDLE_OCR_SUPPORTED: bool = false;
 /// 菜单栏图标的习惯是左键就弹菜单
 pub const TRAY_MENU_ON_LEFT_CLICK: bool = true;
 pub const TRAY_ICON_IS_TEMPLATE: bool = true;

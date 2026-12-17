@@ -108,8 +108,9 @@ pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
 }
 
 /// 抓取全部显示器。顺序：主屏在前，其余按 x、y 排。
-pub fn capture_all() -> AppResult<Vec<(MonitorInfo, RgbaImage)>> {
-    sys::capture::capture_all()
+/// 截图开始时抓全部屏幕。`accurate` 只对 Windows 有用，见 `windows::capture::capture_all`
+pub fn capture_all(accurate: bool) -> AppResult<Vec<(MonitorInfo, RgbaImage)>> {
+    sys::capture::capture_all(accurate)
 }
 
 pub fn capture_monitor(id: MonitorId) -> AppResult<RgbaImage> {
@@ -212,8 +213,8 @@ pub fn screen_patch(rect: PhysicalRect, below: Option<WindowHandle>) -> Option<R
 }
 
 /// 预先支付首次抓屏的设备初始化开销（冷 137ms vs 热 49ms），结果丢弃。
-pub fn warm_up_capture() {
-    sys::capture::warm_up()
+pub fn warm_up_capture(accurate: bool) {
+    sys::capture::warm_up(accurate)
 }
 
 /// 显示器配置变化 / 睡眠唤醒 / 系统主题变化时回调（回调必须立刻返回）。
@@ -642,7 +643,19 @@ pub fn start_clipboard_listener(tx: Sender<ClipboardSnapshot>) -> AppResult<()> 
 }
 
 pub fn clipboard_write(payload: &ClipboardPayload) -> AppResult<()> {
-    sys::clipboard::write(payload)
+    sys::clipboard::write(payload)?;
+    if matches!(payload, ClipboardPayload::Image { .. }) {
+        OWN_IMAGE.store(u64::from(sys::clipboard::sequence_number()), std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// 我们自己最近一次往剪贴板里写图片之后的序列号（`u64::MAX` = 还没写过）
+static OWN_IMAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// 这一号剪贴板内容是不是我们自己写的图片（截图、长截图、贴图……）
+pub fn is_own_image(sequence: u32) -> bool {
+    OWN_IMAGE.load(std::sync::atomic::Ordering::SeqCst) == u64::from(sequence)
 }
 
 pub fn clipboard_read_text() -> Option<String> {
@@ -792,6 +805,10 @@ pub fn tie_to_current_process(child: &std::process::Child) {
     sys::process::tie_to_current_process(child);
 }
 
+/// 子进程连同它起的子进程，丢掉时一起结束（macOS 上用进程组做，见 `ai::antigravity::Process`）
+#[cfg(windows)]
+pub use sys::process::ProcessTree;
+
 // ───────────────────────── 系统 OCR ─────────────────────────
 
 pub fn system_ocr_available() -> bool {
@@ -801,11 +818,6 @@ pub fn system_ocr_available() -> bool {
 /// 系统 OCR 引擎的名字（识字结果里显示）。
 pub fn system_ocr_name() -> &'static str {
     sys::SYSTEM_OCR_NAME
-}
-
-/// 这个系统上有没有可下载的 PaddleOCR 引擎。
-pub fn paddle_ocr_supported() -> bool {
-    sys::PADDLE_OCR_SUPPORTED
 }
 
 pub fn system_ocr(image: &RgbaImage) -> AppResult<Vec<SysOcrLine>> {

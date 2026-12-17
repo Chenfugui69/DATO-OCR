@@ -52,8 +52,8 @@ pub async fn library_copy(app: AppHandle, id: i64) -> AppResult<()> {
             wm::toast(&app, "success", "已复制到剪贴板");
             return Ok(());
         }
-        let image = library::load_image(&app, id)?;
-        platform::clipboard_write(&ClipboardPayload::Image { image, png: None })?;
+        let (image, scale) = library::load_scaled(&app, id)?;
+        platform::clipboard_write(&ClipboardPayload::Image { image, png: None, scale })?;
         wm::toast(&app, "success", "已复制到剪贴板");
         Ok(())
     })
@@ -68,10 +68,10 @@ fn shots_payload(app: &AppHandle, ids: &[i64]) -> AppResult<ClipboardPayload> {
         .with(|c| ids.iter().map(|id| repo::get(c, *id)).collect::<AppResult<Vec<_>>>())?;
     match shots.as_slice() {
         [] => Err(AppError::msg("没有选中的记录")),
-        [one] if one.kind != library::KIND_GIF => Ok(ClipboardPayload::Image {
-            image: library::load_image(app, one.id)?,
-            png: None,
-        }),
+        [one] if one.kind != library::KIND_GIF => {
+            let (image, scale) = library::load_scaled(app, one.id)?;
+            Ok(ClipboardPayload::Image { image, png: None, scale })
+        }
         _ => Ok(ClipboardPayload::Files(
             shots.iter().map(|s| st.paths.abs(&s.file_path)).collect(),
         )),
@@ -140,10 +140,10 @@ pub async fn library_pin(app: AppHandle, id: i64) -> AppResult<()> {
 #[tauri::command]
 pub async fn library_save_as(app: AppHandle, id: i64) -> AppResult<()> {
     blocking(move || {
-        let image = library::load_image(&app, id)?;
+        let (image, scale) = library::load_scaled(&app, id)?;
         let settings = state(&app).settings.read().capture.clone();
         if let Some(path) = capture::ask_save_path(&app, &settings)? {
-            capture::write_image_file(&image, &path, &settings)?;
+            capture::write_image_file(&image, &path, &settings, scale)?;
             wm::toast(&app, "success", "已保存");
         }
         Ok(())
@@ -219,7 +219,7 @@ pub async fn ocr_export_xlsx(
     .await
 }
 
-/// 用 AI 把识字的图识别成表格 / 公式（kind：table | formula）
+/// 用 AI 把识字的图识别成表格 / 公式、或者再认一遍字（kind：table | formula | text）
 #[tauri::command]
 pub async fn ocr_structure(
     app: AppHandle,

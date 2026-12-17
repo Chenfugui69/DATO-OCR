@@ -72,6 +72,21 @@
   resize: vertical;
 }
 
+/* AI 认出来的字：占满这一列 */
+.ocr-ai-text {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 8px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--cn-label);
+  font: inherit;
+  line-height: 1.7;
+  resize: none;
+}
+
 /* 和本地识字对不上的数字：黄底提醒核对 */
 .ocr-table .ocr-cell--check {
   background: color-mix(in srgb, #ffcc00 32%, transparent);
