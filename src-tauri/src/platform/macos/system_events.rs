@@ -1,6 +1,6 @@
-//! 系统事件监听：显示器变化、睡眠唤醒、深浅色切换。
+//! 系统事件监听：显示器变化、睡眠唤醒、深浅色切换、注销关机。
 //!
-//! 三个通知分别来自三个通知中心（应用自己的、工作区的、跨进程的），回调在发通知的线程上
+//! 这几个通知分别来自三个通知中心（应用自己的、工作区的、跨进程的），回调在发通知的线程上
 //! 执行，上层的处理函数必须立刻返回。
 
 use std::ptr::NonNull;
@@ -57,6 +57,11 @@ pub fn install(handler: fn(SystemEvent)) {
             &NSWorkspace::sharedWorkspace().notificationCenter(),
             "NSWorkspaceDidWakeNotification",
             SystemEvent::Resumed,
+        );
+        observe(
+            &NSWorkspace::sharedWorkspace().notificationCenter(),
+            "NSWorkspaceWillPowerOffNotification",
+            SystemEvent::SessionEnding,
         );
         observe(
             &NSDistributedNotificationCenter::defaultCenter(),

@@ -86,6 +86,8 @@ fn set(app: &AppHandle, f: impl FnOnce(&mut DownloadStatus)) {
 
 /// 下载并安装。重复调用（已经在下载）直接返回。
 pub async fn install(app: &AppHandle) -> AppResult<()> {
+    // 下载、安装中：界面出问题要自动重启时等它做完（见 `webview_env`）
+    let _work = crate::webview_env::working(crate::webview_env::Work::Download);
     if !supported() {
         return Err(AppError::msg(if cfg!(windows) {
             "这台电脑的处理器不支持 AVX 指令集，用不了 PaddleOCR"

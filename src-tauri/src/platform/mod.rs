@@ -227,6 +227,8 @@ pub enum SystemEvent {
     DisplayChanged,
     Resumed,
     ThemeChanged,
+    /// 要注销 / 关机 / 重启电脑了（Windows 的 WM_QUERYENDSESSION，macOS 的 NSWorkspaceWillPowerOff）
+    SessionEnding,
 }
 
 // ───────────────────────── 窗口 ─────────────────────────

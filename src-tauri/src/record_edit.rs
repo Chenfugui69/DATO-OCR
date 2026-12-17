@@ -116,11 +116,21 @@ pub fn open(app: &AppHandle, tmp: PathBuf, format: RecordFormat, stats: Stats) {
     });
 }
 
-/// 剪辑窗口没点保存就关了：按原样保存
-fn keep_pending(app: &AppHandle) {
+/// 有没剪完的录制（剪辑窗口开着、还没保存也没丢掉）
+pub fn has_pending() -> bool {
+    PENDING.lock().is_some()
+}
+
+/// 剪辑窗口没点保存就关了：按原样保存。网页的浏览器进程崩了、要自动重启时也走这里（见 `webview_env`）
+pub fn keep_pending(app: &AppHandle) {
     if let Some(p) = PENDING.lock().take() {
+        // 先占上"编码收尾中"再起线程：不然自动重启可能在线程开始干活之前就判断"不忙"
+        let work = crate::webview_env::working(crate::webview_env::Work::Encode);
         let app = app.clone();
-        std::thread::spawn(move || finalize(&app, &p.tmp, p.format, &p.stats, None));
+        std::thread::spawn(move || {
+            let _work = work;
+            finalize(&app, &p.tmp, p.format, &p.stats, None);
+        });
     }
 }
 
@@ -151,6 +161,7 @@ pub fn info() -> AppResult<EditInfo> {
 
 /// 按剪辑保存（`edit` 为 None = 原样）。阻塞，调用方放在后台线程
 pub fn save(app: &AppHandle, id: u64, edit: Option<VideoEdit>) -> AppResult<()> {
+    let _work = crate::webview_env::working(crate::webview_env::Work::Encode);
     let p = {
         let mut guard = PENDING.lock();
         match guard.take() {
@@ -199,6 +210,8 @@ pub fn finalize(
     stats: &Stats,
     edit: Option<VideoEdit>,
 ) {
+    // 导出、保存要一会儿：这期间别被自动重启打断（见 `webview_env`）
+    let _work = crate::webview_env::working(crate::webview_env::Work::Encode);
     // 剪辑范围是整段、1 倍速：当成没剪
     let edit = edit.filter(|e| {
         e.start_ms > 0 || e.end_ms + 50 < stats.duration_ms || (e.speed - 1.0).abs() > 0.001

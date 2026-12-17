@@ -1,4 +1,4 @@
-//! 系统事件监听：显示器变化、睡眠唤醒、主题/透明度变化。
+//! 系统事件监听：显示器变化、睡眠唤醒、主题/透明度变化、注销关机。
 //!
 //! **监听窗口必须是真正的顶层窗口，不能用 `HWND_MESSAGE`**：message-only 窗口收不到
 //! 广播消息，而 `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` / `WM_SETTINGCHANGE` 正是广播
@@ -11,7 +11,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassExW,
-    TranslateMessage, MSG, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSEXW,
+    TranslateMessage, MSG, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_SETTINGCHANGE, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -89,6 +90,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             fire(SystemEvent::Resumed)
         }
         WM_DWMCOLORIZATIONCHANGED => fire(SystemEvent::ThemeChanged),
+        // 注销 / 关机：先问一声（QUERY），真要结束时再来一次 ENDSESSION（wparam 非 0）。
+        // 只记一笔，返回值照默认（同意结束）
+        WM_QUERYENDSESSION => fire(SystemEvent::SessionEnding),
+        WM_ENDSESSION if wparam.0 != 0 => fire(SystemEvent::SessionEnding),
         WM_SETTINGCHANGE if lparam.0 != 0 => {
             // SAFETY: WM_SETTINGCHANGE 的 lparam 是以 NUL 结尾的宽字符串（或 0）。
             let area = unsafe { PCWSTR(lparam.0 as *const u16).to_string() }.unwrap_or_default();

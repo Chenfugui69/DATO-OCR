@@ -401,6 +401,8 @@ pub async fn download_verified(
 
 /// 下载、验签、运行安装包（Windows 上随后退出，安装完自动重新打开）。
 pub async fn install(app: &AppHandle) -> AppResult<()> {
+    // 下载、安装中：界面出问题要自动重启时等它做完（见 `webview_env`）
+    let _work = crate::webview_env::working(crate::webview_env::Work::Download);
     let svc = &state(app).update;
     if svc.installing.swap(true, Ordering::SeqCst) {
         return Ok(());

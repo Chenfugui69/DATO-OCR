@@ -540,6 +540,9 @@ fn output_scale(format: RecordFormat, resolution: &str, w: u32, h: u32) -> f64 {
 
 fn record(mut ctx: RecordCtx, encoder: std::thread::JoinHandle<AppResult<Stats>>) {
     let app = ctx.app.clone();
+    // 录完 `ACTIVE` 马上清掉（好接着录下一段），编码收尾还要一会儿：这段时间另记"编码收尾中"，
+    // 界面出问题要自动重启时等它做完（见 `webview_env`），一直占到保存或打开剪辑窗口为止
+    let _work = crate::webview_env::working(crate::webview_env::Work::Encode);
     // 等底图隐藏、遮罩换好界面
     std::thread::sleep(Duration::from_millis(150));
     let outcome = match ScreenRecorder::start(ctx.monitor.id, ctx.local) {

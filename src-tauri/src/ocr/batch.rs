@@ -278,6 +278,12 @@ fn emit(app: &AppHandle, progress: &BatchProgress) {
     let _ = app.emit_to(wm::MAIN, events::OCR_BATCH, progress);
 }
 
+/// 有一批正在识别（没完成、没取消完）。界面出问题要自动重启时先等它，见 `webview_env`
+pub fn is_running() -> bool {
+    let batch = CURRENT.lock().clone();
+    batch.is_some_and(|b| !b.inner.lock().progress.finished())
+}
+
 /// 现在的批量任务进度（识字记录页打开时拉一次，接上正在跑的任务）
 pub fn status() -> Option<BatchProgress> {
     let batch = CURRENT.lock().clone()?;

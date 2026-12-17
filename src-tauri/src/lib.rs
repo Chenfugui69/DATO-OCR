@@ -701,6 +701,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn on_ready(app: &AppHandle) {
+    // 刚因为界面坏了自动重启过：先等旧的网页浏览器进程退干净，再建任何窗口（见 webview_env）
+    webview_env::settle_after_restart(app);
     let statuses = hotkeys::register_all(app);
     if statuses.iter().any(|s| !s.ok) {
         // 刚退出的旧实例可能还没释放热键（开发时重启、自动更新后重启都会遇到），过一会儿再试一次
@@ -801,6 +803,7 @@ fn on_system_event(event: SystemEvent) {
             let ui = app.clone();
             let _ = app.run_on_main_thread(move || wm::refresh_visuals(&ui));
         }
+        SystemEvent::SessionEnding => webview_env::session_ending(),
     }
 }
 

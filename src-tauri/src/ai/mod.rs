@@ -353,6 +353,11 @@ fn resolve(app: &AppHandle, wanted: Option<&str>) -> AppResult<(AiProvider, Stri
 static RUNNING: Mutex<Option<HashMap<String, tauri::async_runtime::JoinHandle<()>>>> =
     Mutex::new(None);
 
+/// 有没有正在回答的对话（界面出问题要自动重启时，先等它答完，见 `webview_env`）
+pub fn is_answering() -> bool {
+    RUNNING.lock().as_ref().is_some_and(|m| !m.is_empty())
+}
+
 fn load_image(app: &AppHandle, image: &ChatImage) -> AppResult<Arc<RgbaImage>> {
     match image {
         ChatImage::Store { id } => state(app)

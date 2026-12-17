@@ -35,6 +35,29 @@ pub fn current() -> Option<EditorDoc> {
     CURRENT.lock().clone()
 }
 
+/// 网页的浏览器进程崩了、要自动重启（见 `webview_env`）：编辑窗口里的标注只在页面里，已经没了；
+/// 底图要是还没入库（贴图、拖进来的图打开编辑），按"截图存进截图库"的设置先存一份，重启后还找得到。
+pub fn rescue(app: &AppHandle) {
+    let Some(doc) = current() else { return };
+    if doc.screenshot_id.is_some() {
+        return;
+    }
+    let st = state(app);
+    if !st.settings.read().capture.save_to_library {
+        return;
+    }
+    let Some(image) = st.images.get(&doc.image_id) else {
+        return;
+    };
+    match crate::library::add(app, &image, "normal", None, false, doc.scale) {
+        Ok(id) => {
+            attach_screenshot(&doc.id, id);
+            tracing::info!(id, "界面要重启：编辑中的底图先存进了截图库");
+        }
+        Err(err) => tracing::warn!("界面要重启：编辑中的底图存不进截图库：{err}"),
+    }
+}
+
 /// 图片入库晚于打开窗口时（长截图：先让用户看到图，再慢慢编码入库），补上库记录 id。
 pub fn attach_screenshot(doc_id: &str, screenshot_id: i64) {
     if let Some(doc) = CURRENT.lock().as_mut().filter(|d| d.id == doc_id) {

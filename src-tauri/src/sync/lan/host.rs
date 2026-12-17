@@ -779,6 +779,8 @@ async fn web_push(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    // 同步传输中：界面出问题要自动重启时等这一轮传完（见 `webview_env`）
+    let _work = crate::webview_env::working(crate::webview_env::Work::Sync);
     // 先认人再收请求体：没登记过的设备不能让主机先收下几十 MB 再拒绝
     let peer = match host.web_auth(&headers) {
         Ok(p) => p,
@@ -886,6 +888,8 @@ async fn member_push(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    // 同步传输中：界面出问题要自动重启时等这一轮传完（见 `webview_env`）
+    let _work = crate::webview_env::working(crate::webview_env::Work::Sync);
     // 同 `web_push`：认证只看请求头，过了才读请求体
     let (device, key) = match host.desktop_auth(&headers) {
         Ok(v) => v,

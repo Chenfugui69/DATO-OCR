@@ -172,6 +172,8 @@ fn set(app: &AppHandle, f: impl FnOnce(&mut DownloadStatus)) {
 
 /// 下载并安装。已经在下载就直接返回
 pub async fn install(app: &AppHandle) -> AppResult<()> {
+    // 下载、安装中：界面出问题要自动重启时等它做完（见 `webview_env`）
+    let _work = crate::webview_env::working(crate::webview_env::Work::Download);
     let Some(rt) = runtime() else {
         return Err(AppError::msg(
             "本地公式识别暂时只支持 Apple 芯片的 Mac 和 64 位 Windows",

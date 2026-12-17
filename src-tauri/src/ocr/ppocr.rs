@@ -79,6 +79,8 @@ pub async fn install(
     progress: impl Fn(f32) + Send + Sync + 'static,
     extracting: impl Fn(),
 ) -> AppResult<()> {
+    // 下载、安装中：界面出问题要自动重启时等它做完（见 `webview_env`）
+    let _work = crate::webview_env::working(crate::webview_env::Work::Download);
     let paths = &state(app).paths;
     let base = root(paths);
     let staging = base.join("ppocr.tmp");

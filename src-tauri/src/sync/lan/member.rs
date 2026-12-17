@@ -442,6 +442,8 @@ impl Ctx {
     }
 
     async fn flush(&self, addr: SocketAddr) -> AppResult<()> {
+        // 同步传输中：界面出问题要自动重启时等这一轮传完（见 `webview_env`）
+        let _work = crate::webview_env::working(crate::webview_env::Work::Sync);
         loop {
             let Some(record) = self.outbox.lock().front().cloned() else {
                 return Ok(());

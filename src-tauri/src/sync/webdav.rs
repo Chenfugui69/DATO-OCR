@@ -685,6 +685,8 @@ impl Worker {
     }
 
     async fn tick(&self, p: &mut Progress) -> AppResult<()> {
+        // 同步传输中：界面出问题要自动重启时等这一轮传完（见 `webview_env`）
+        let _work = crate::webview_env::working(crate::webview_env::Work::Sync);
         // 先把本机的发出去。发不出去也接着收：别因为一条记录卡住，别的设备发来的也收不到
         let mut send_err = self.send_outbox(p).await.err();
 
