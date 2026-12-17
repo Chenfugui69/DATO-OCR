@@ -80,14 +80,14 @@ pub fn open_shared(
     app.run_on_main_thread(move || {
         let window = match ui_app.get_webview_window(WINDOW) {
             Some(w) => w,
-            None => match wm::framed_builder(&ui_app, WINDOW)
+            None => match crate::webview_env::check(wm::framed_builder(&ui_app, WINDOW)
                 .title(crate::i18n::localize("编辑图片 - DATO OCR"))
                 .resizable(true)
                 .transparent(true)
                 .shadow(true)
                 .min_inner_size(640.0, 420.0)
                 .inner_size(960.0, 720.0)
-                .build()
+                .build())
             {
                 Ok(w) => {
                     wm::apply_window_effects(&ui_app, &w);

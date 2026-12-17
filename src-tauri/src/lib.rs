@@ -51,6 +51,7 @@ mod update;
 mod upload;
 mod watchdog;
 mod web_watch;
+mod webview_env;
 mod wm;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -296,6 +297,7 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 if let Some(window) = webview.get_webview_window(webview.label()) {
+                    webview_env::remember(&window);
                     platform::unlock_frame_rate(&window);
                     // 截图遮罩藏着时也要先画好下一次截图的画面，不能停；它藏起来时缩成 1×1 省内存
                     if !window.label().starts_with(capture::overlay::LABEL_PREFIX) {
@@ -726,6 +728,7 @@ fn on_ready(app: &AppHandle) {
     platform::watch_system_events(on_system_event);
     watchdog::start(app, state(app).paths.logs());
     web_watch::start(app);
+    webview_env::init(app);
     #[cfg(debug_assertions)]
     watchdog::run_demo(app);
     let accurate = state(app).settings.read().capture.accurate_grab;

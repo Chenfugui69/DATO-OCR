@@ -142,6 +142,17 @@ windows = { version = "0.62", features = [
   "Storage_Streams",
   # 批量识字：PDF 一页页渲染成图（Windows.Data.Pdf）
   "Data_Pdf",
+  # 录屏（WGC）：xcap 也开着这几样，同一个 windows 包，不多编译东西
+  "Graphics",
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
 ] }
 
 # 二维码 / 条码识别（ZXing 的 Rust 移植，Apache-2.0）：一维码、二维码、Data Matrix、PDF417、Aztec 都认。

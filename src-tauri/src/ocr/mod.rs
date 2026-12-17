@@ -408,7 +408,9 @@ pub fn ensure_window(app: &AppHandle) -> AppResult<tauri::WebviewWindow> {
         .transparent(true)
         .shadow(true)
         .center()
-        .build()?;
+        .build();
+    crate::webview_env::built(&window);
+    let window = window?;
     wm::apply_window_effects(app, &window);
     Ok(window)
 }

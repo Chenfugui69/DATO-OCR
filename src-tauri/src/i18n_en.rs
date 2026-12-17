@@ -4,6 +4,7 @@
 //! 新加了给用户看的中文句子，跑 `node scripts/backend-strings.mjs` 看缺哪些，补到这里。
 
 pub const TABLE: &[(&str, &str)] = &[
+    ("界面刚才出了问题（窗口打不开），DATO OCR 已自动重启", "Something went wrong with the interface (windows wouldn't open), so DATO OCR restarted itself"),
     ("输入翻译", "Type to Translate"),
     ("数据已经在这个位置了", "Data is already in this location"),
     ("不能放到现在的数据目录里面", "Can't move data inside the current data folder"),

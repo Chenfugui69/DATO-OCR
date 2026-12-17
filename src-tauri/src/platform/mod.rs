@@ -464,7 +464,9 @@ pub fn build_floating(
     builder: WebviewWindowBuilder<'_, tauri::Wry, AppHandle>,
     kind: FloatingKind,
 ) -> AppResult<WebviewWindow> {
-    let window = sys::effects::build_floating(builder, kind)?;
+    let built = sys::effects::build_floating(builder, kind);
+    crate::webview_env::built(&built);
+    let window = built?;
     // Windows 的背板、留边、窗口区域按窗口句柄记着，窗口销毁时要清掉（毛玻璃面板都是浮层，从这里建）
     #[cfg(windows)]
     sys::effects::forget_on_destroy(&window);

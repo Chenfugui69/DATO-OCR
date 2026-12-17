@@ -73,14 +73,14 @@ pub fn open(app: &AppHandle, tmp: PathBuf, format: RecordFormat, stats: Stats) {
     let _ = app.run_on_main_thread(move || {
         let window = match ui.get_webview_window(WINDOW) {
             Some(w) => w,
-            None => match wm::framed_builder(&ui, WINDOW)
+            None => match crate::webview_env::check(wm::framed_builder(&ui, WINDOW)
                 .title(crate::i18n::localize("剪辑录制 - DATO OCR"))
                 .resizable(true)
                 .transparent(true)
                 .shadow(true)
                 .min_inner_size(640.0, 480.0)
                 .inner_size(860.0, 640.0)
-                .build()
+                .build())
             {
                 Ok(w) => {
                     wm::apply_window_effects(&ui, &w);
