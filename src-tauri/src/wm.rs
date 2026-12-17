@@ -30,9 +30,11 @@ pub fn builder<'a>(
 
 /// 绿色版：网页的缓存（WebView2 的 EBWebView）也放进程序旁边的 data 里。
 /// 不设的话 Tauri 放到 %LOCALAPPDATA%\<包标识>，换电脑会落下，还和安装版共用一份
+/// 顺带套上共用的网页环境（见 webview_env.rs）。
 fn portable_webview<'a>(
     b: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
 ) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    let b = crate::webview_env::attach(b);
     match crate::paths::portable_dir() {
         Some(dir) => b.data_directory(dir.join(crate::paths::PORTABLE_DATA).join("webview")),
         None => b,
@@ -77,7 +79,9 @@ fn create_main(app: &AppHandle) {
         tracing::error!("配置里没有主窗口");
         return;
     };
-    match WebviewWindowBuilder::from_config(app, &config).and_then(|b| portable_webview(b).build()) {
+    let built = WebviewWindowBuilder::from_config(app, &config).and_then(|b| portable_webview(b).build());
+    crate::webview_env::built(&built);
+    match built {
         Ok(window) => apply_window_effects(app, &window),
         Err(err) => tracing::error!("创建主窗口失败：{err}"),
     }

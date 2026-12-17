@@ -622,7 +622,7 @@ pub fn open_window(app: &AppHandle, mut context: AiContext) {
     let _ = app.run_on_main_thread(move || {
         let window = match ui.get_webview_window(WINDOW) {
             Some(w) => w,
-            None => match wm::framed_builder(&ui, WINDOW)
+            None => match crate::webview_env::check(wm::framed_builder(&ui, WINDOW)
                 .title(crate::i18n::localize("AI 对话 - DATO OCR"))
                 .resizable(true)
                 .transparent(true)
@@ -631,7 +631,7 @@ pub fn open_window(app: &AppHandle, mut context: AiContext) {
                 .inner_size(f64::from(panel.width), f64::from(panel.height))
                 // 图片拖进输入框由页面自己接（拿得到图片内容）；系统那套拖放只给文件路径，页面读不了
                 .disable_drag_drop_handler()
-                .build()
+                .build())
             {
                 Ok(w) => {
                     wm::apply_window_effects(&ui, &w);
