@@ -575,9 +575,9 @@ fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
         // 用户拖了把手：录制区域换到新位置（大小不变），下一帧从新位置抓
         let moved = ACTIVE.lock().as_mut().and_then(|a| a.moved.take());
         if let Some(local) = moved {
-            match ScreenRecorder::start(ctx.monitor.id, local) {
-                Ok(r) => {
-                    recorder = r;
+            // 不重建录制会话（拖动时每 30ms 就来一次），只换裁剪位置
+            match recorder.set_region(ctx.monitor.id, local) {
+                Ok(img) => {
                     ctx.local = local;
                     ctx.global = PhysicalRect::new(
                         ctx.monitor.bounds.x + local.x,
@@ -585,14 +585,14 @@ fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
                         local.width,
                         local.height,
                     );
-                    clean = None;
+                    changed |= img.is_some();
+                    clean = img;
                 }
                 Err(err) => tracing::warn!("挪录制区域失败：{err}"),
             }
         }
-        // 等到下一拍，期间来的新画面只留最新的
-        let wait = next_tick.saturating_duration_since(Instant::now());
-        if let Some(img) = recorder.next(wait.max(Duration::from_millis(1))) {
+        // 等到下一拍，期间来的新画面只留最新的，只裁这一帧
+        if let Some(img) = recorder.latest(next_tick) {
             clean = Some(img);
             changed = true;
         }

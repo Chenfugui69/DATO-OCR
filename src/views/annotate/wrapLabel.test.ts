@@ -28,7 +28,8 @@ describe('wrapLabel', () => {
 
   it('框比一个字还窄：每行一个字，不会死循环', () => {
     expect(wrapLabel('好的', 20, 8)).toEqual(['好', '的']);
-    expect(wrapLabel('不。', 20, 8)).toEqual(['不', '。']);
+    // 句号不放在行首（见 render.ts 的 CLOSING）：挂在上一行末尾，宁可超出一点
+    expect(wrapLabel('不。', 20, 8)).toEqual(['不。']);
   });
 
   it('框宽是 0 或负数（选区只框住半块）也能返回', () => {

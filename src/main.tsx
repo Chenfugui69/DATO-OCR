@@ -37,13 +37,43 @@ const views: [match: (label: string) => boolean, name: string, load: () => Promi
   [() => true, 'main', () => import('@/views/main/MainView')],
 ];
 
+// 窗口大多是常驻的（截图遮罩、剪贴板面板、钉图……），渲染出错后不会再被重建，只能自己重新加载。
+// 一分钟内最多自动重载 3 次，再出错就停在错误信息上，免得来回刷新。
+const RELOAD_KEY = 'dato:error-reloads';
+const RELOAD_LIMIT = 3;
+const RELOAD_WINDOW_MS = 60_000;
+
+function claimReload(): boolean {
+  try {
+    const now = Date.now();
+    const saved: unknown = JSON.parse(sessionStorage.getItem(RELOAD_KEY) ?? '[]');
+    const recent = (Array.isArray(saved) ? saved : []).filter(
+      (t): t is number => typeof t === 'number' && now - t < RELOAD_WINDOW_MS,
+    );
+    if (recent.length >= RELOAD_LIMIT) return false;
+    recent.push(now);
+    sessionStorage.setItem(RELOAD_KEY, JSON.stringify(recent));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state = { error: null as Error | null };
+  private reloadTimer: number | undefined;
   static getDerivedStateFromError(error: Error) {
     return { error };
   }
   componentDidCatch(error: Error, info: ErrorInfo) {
     reportError('render', `${error.message}\n${info.componentStack ?? ''}`);
+    if (this.reloadTimer === undefined && claimReload()) {
+      // 稍等一下再重载，让上面的错误报告先发出去
+      this.reloadTimer = window.setTimeout(() => window.location.reload(), 800);
+    }
+  }
+  componentWillUnmount() {
+    window.clearTimeout(this.reloadTimer);
   }
   render() {
     if (this.state.error) {

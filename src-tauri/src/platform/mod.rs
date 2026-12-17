@@ -439,7 +439,9 @@ pub fn build_floating(
     builder: WebviewWindowBuilder<'_, tauri::Wry, AppHandle>,
     kind: FloatingKind,
 ) -> AppResult<WebviewWindow> {
-    sys::effects::build_floating(builder, kind)
+    let built = sys::effects::build_floating(builder, kind);
+    crate::webview_env::built(&built);
+    built
 }
 
 /// 这个窗口现在是不是用户正在用的那个（收键盘的那个）。
