@@ -451,7 +451,7 @@ pub struct CaptureSettings {
     pub instant_action: String,
     /// 瞬间截屏把鼠标指针也画进去
     pub instant_cursor: bool,
-    /// Windows：截图开始那一下用 WGC 抓（画面一定是当下的，多占 80～170MB 内存）；关掉用 GDI。macOS 上没用
+    /// Windows：截图开始那一下用 WGC 抓（画面一定是当下的；截图后几分钟内多占 80～170MB 内存，闲置释放）；关掉用 GDI。macOS 上没用
     pub accurate_grab: bool,
     /// GIF 录制的帧率（默认 10：GIF 帧率高了文件涨得快，屏幕操作 10 帧足够顺）
     pub gif_fps: u32,

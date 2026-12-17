@@ -9,7 +9,7 @@
 //!
 //! | 能力 | Windows | macOS |
 //! |---|---|---|
-//! | 抓屏 | xcap + WGC | CGWindowListCreateImage，需「屏幕录制」权限 |
+//! | 抓屏 | GDI / 自己开的 WGC 会话（xcap 只枚举显示器） | CGWindowListCreateImage，需「屏幕录制」权限 |
 //! | 窗口枚举 | EnumWindows + DWM 扩展边框 | CGWindowListCopyWindowInfo |
 //! | 冻结底图层 | 分层窗口 + UpdateLayeredWindow | NSWindow + CALayer |
 //! | 浮层窗口 | 置顶窗口 | 不激活应用的 NSPanel |
@@ -212,7 +212,8 @@ pub fn screen_patch(rect: PhysicalRect, below: Option<WindowHandle>) -> Option<R
     sys::capture::patch(rect, below)
 }
 
-/// 预先支付首次抓屏的设备初始化开销（冷 137ms vs 热 49ms），结果丢弃。
+/// 预先支付首次抓屏的初始化开销（冷 137ms vs 热 49ms），结果丢弃。Windows 上只热 GDI，
+/// WGC 的显卡设备用到才建（见 `windows::capture::gpu`）。
 pub fn warm_up_capture(accurate: bool) {
     sys::capture::warm_up(accurate)
 }

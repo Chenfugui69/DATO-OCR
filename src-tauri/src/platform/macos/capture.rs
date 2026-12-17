@@ -91,6 +91,12 @@ impl ScreenRecorder {
         Ok(Self { points, size, crop })
     }
 
+    /// 抓不下去了（Windows 上显示器拔掉、显卡设备丢了）。macOS 每拍单独抓一张，屏没了抓不到就是
+    /// 没有新帧，不另外报
+    pub fn lost(&self) -> bool {
+        false
+    }
+
     /// 等 `timeout`（上层给的是离下一拍还有多久）再抓一帧（只有要录的那一块，不透明 RGBA）。
     pub fn next(&self, timeout: std::time::Duration) -> Option<RgbaImage> {
         std::thread::sleep(timeout);

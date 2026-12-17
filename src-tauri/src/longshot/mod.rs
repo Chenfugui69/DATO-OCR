@@ -706,7 +706,8 @@ fn round(
         };
         #[cfg(not(target_os = "macos"))]
         let wait = FRAME_WAIT;
-        let frame = match recorder {
+        // 连续抓屏抓不下去了（显示器拔掉、显卡设备丢了）：和开不了时一样，一张一张抓
+        let frame = match recorder.filter(|r| !r.lost()) {
             Some(r) => r.next(wait),
             None => {
                 std::thread::sleep(FRAME_WAIT);

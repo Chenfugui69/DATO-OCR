@@ -1211,7 +1211,7 @@ const zhTW: Dict = {
       instantCursor: '瞬間截圖帶上滑鼠游標',
       instantCursorDesc: '把當時的滑鼠樣子也畫進截圖',
       accurateGrab: '精確抓取畫面',
-      accurateGrabDesc: '截到的一定是螢幕此刻的畫面：避免網頁裡開著的彈窗、選單偶爾沒被截進去。關掉能少佔 80～170MB 記憶體（重新啟動後生效）',
+      accurateGrabDesc: '截到的一定是螢幕此刻的畫面：避免網頁裡開著的彈窗、選單偶爾沒被截進去。截圖後幾分鐘內會多佔 80～170MB 記憶體，閒置後自動釋放；關掉可省下這部分',
       gifFps: '動圖影格率',
       gifFpsDesc: 'GIF、APNG 動圖的影格率（截圖後點工具列上的「錄製」，Ctrl+G）。影格率越高越流暢，檔案也越大；錄螢幕操作 10 格就很順。最長錄 60 秒',
       gifCursor: 'GIF 錄進滑鼠游標',

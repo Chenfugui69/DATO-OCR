@@ -1169,7 +1169,7 @@ const enUS: Dict = {
       instantCursor: 'Include the mouse pointer in instant captures',
       instantCursorDesc: 'Draws the pointer as it looked at that moment',
       accurateGrab: 'Accurate screen grab',
-      accurateGrabDesc: 'Always captures what is on screen right now, so open dialogs and menus on web pages are not occasionally missing. Turning it off saves 80–170 MB of memory (after a restart)',
+      accurateGrabDesc: 'Always captures what is on screen right now, so open dialogs and menus on web pages are not occasionally missing. Uses an extra 80–170 MB of memory for a few minutes after each screenshot, released automatically when idle; turn it off to save that',
       gifFps: 'Animation frame rate',
       gifFpsDesc: 'Frame rate for GIF and APNG ("Record" on the capture toolbar, Ctrl+G). Higher is smoother but bigger; 10 fps is smooth enough for screen actions. Up to 60 seconds',
       gifCursor: 'Record the mouse pointer in GIFs',

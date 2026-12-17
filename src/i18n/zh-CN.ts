@@ -1207,7 +1207,7 @@ const zhCN = {
       instantCursor: '瞬间截屏带上鼠标指针',
       instantCursorDesc: '把当时的鼠标样子也画进截图',
       accurateGrab: '精确抓屏',
-      accurateGrabDesc: '截到的一定是屏幕此刻的画面：避免网页里开着的弹窗、菜单偶尔没被截进去。关掉能少占 80～170MB 内存（重启后生效）',
+      accurateGrabDesc: '截到的一定是屏幕此刻的画面：避免网页里开着的弹窗、菜单偶尔没被截进去。截图后几分钟内会多占 80～170MB 内存，闲置后自动释放；关掉可省下这部分',
       gifFps: '动图帧率',
       gifFpsDesc: 'GIF、APNG 动图的帧率（截图后点工具条上的"录制"，Ctrl+G）。帧率越高越流畅，文件也越大；录屏幕操作 10 帧就很顺。最长录 60 秒',
       gifCursor: 'GIF 录进鼠标指针',

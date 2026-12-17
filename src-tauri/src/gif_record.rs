@@ -696,6 +696,15 @@ fn run(ctx: &mut RecordCtx, mut recorder: ScreenRecorder) {
                 .compare_exchange(RUNNING, FINISH, Ordering::SeqCst, Ordering::SeqCst);
             break;
         }
+        // 显示器被拔掉、显卡设备丢了：再录也只是最后一帧定格，按"完成"收尾，录到的照常保存
+        if recorder.lost() {
+            tracing::warn!("录屏中断：显示器断开或显卡设备丢了");
+            wm::toast(&ctx.app, "error", "录屏中断（显示器断开或显卡出了问题），已保存录到的部分");
+            let _ = ctx
+                .stop
+                .compare_exchange(RUNNING, FINISH, Ordering::SeqCst, Ordering::SeqCst);
+            break;
+        }
         // 用户拖了把手：录制区域换到新位置（大小不变），下一帧从新位置抓
         // 顺便报个平安（心跳），卡住的话自愈路径据此收回
         let moved = ACTIVE.lock().as_mut().and_then(|a| {
