@@ -19,6 +19,11 @@ export function shotUrl(id: string, version?: number): string {
   return version === undefined ? base : `${base}?v=${version}`;
 }
 
+/** 同一张图的小方块预览：后端截成不超过 1:1.6 的一块、短边缩到 `side` 像素再给，不用为几十像素的方块取整张大图 */
+export function thumbUrl(id: string, side: number): string {
+  return `${convertFileSrc(id, 'shot')}?s=${side}`;
+}
+
 let dataDirCache: string | null = null;
 let dataDirPromise: Promise<string> | null = null;
 
@@ -79,4 +84,13 @@ export function shortcutLabel(shortcut: string): string {
 /** "主修饰键"按下了没有：Windows 的 Ctrl，macOS 的 ⌘（Ctrl 也认）。 */
 export function modKey(e: { ctrlKey: boolean; metaKey: boolean }): boolean {
   return e.ctrlKey || e.metaKey;
+}
+
+/**
+ * 这一下按键是不是输入法在用（比如按回车把拼音上屏）：是的话别当成「发送」。
+ * 只看 isComposing 不够：macOS 的 WebKit 里，确认拼音的那次回车先报「组字结束」再报按键，到按键时它已经是 false，
+ * 但 keyCode 仍是 229。
+ */
+export function isImeEnter(e: { nativeEvent: { isComposing?: boolean }; keyCode: number }): boolean {
+  return !!e.nativeEvent.isComposing || e.keyCode === 229;
 }

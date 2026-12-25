@@ -171,8 +171,16 @@
 .snippet-dialog {
   width: min(480px, calc(100vw - 48px));
 }
+/* 标题、上下的空和主窗口别的对话框一样 */
+.snippet-dialog .snippet-form__head {
+  margin-bottom: var(--cn-space-2);
+  font: var(--cn-text-title-2);
+}
 .snippet-dialog .snippet-form__text {
   height: 200px;
+}
+.snippet-dialog .snippet-form__actions {
+  margin-top: var(--cn-space-3);
 }
 .snippet-dialog__a11y {
   position: absolute;

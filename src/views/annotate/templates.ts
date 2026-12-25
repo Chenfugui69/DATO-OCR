@@ -87,9 +87,8 @@ function transformed(a: Annotation, dx: number, dy: number, k: number, to = { x:
     case 'highlightRect':
     case 'spotlight':
     case 'label':
-      return { ...a, rect: r(a.rect) };
     case 'mosaicRect':
-      return { ...a, rect: r(a.rect), cell: a.cell * k };
+      return { ...a, rect: r(a.rect) };
     case 'arrow':
       return { ...a, from: p(a.from), to: p(a.to), lineWidth: a.lineWidth * k };
     case 'pen':

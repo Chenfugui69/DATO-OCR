@@ -191,6 +191,13 @@ pub fn refocus(app: &AppHandle, monitor: MonitorId) {
     }
 }
 
+/// 键盘现在在不在遮罩上（任何一块屏的遮罩）
+pub fn is_foreground(app: &AppHandle) -> bool {
+    let mut found = false;
+    for_each(app, |w| found = found || platform::window_is_foreground(w));
+    found
+}
+
 /// 只显示遮罩（长截图模式：底图隐藏，露出真实桌面）。
 pub fn for_each(app: &AppHandle, mut f: impl FnMut(&WebviewWindow)) {
     for (label, window) in app.webview_windows() {

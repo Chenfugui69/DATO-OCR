@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use crate::error::{AppError, AppResult};
 use crate::platform::types::{MediaAccess, MediaKind};
 
-pub use camera::Camera;
+pub use camera::{camera_present, Camera};
 pub use video::{export as export_video, VideoWriter};
 
 /// 本线程进多线程套间（MF 的对象都是自由线程的），整个进程启动一次 MF

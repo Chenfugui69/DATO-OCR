@@ -1,0 +1,313 @@
+/* 输入框旁边的验证码小条。浮在别的程序、任意颜色的网页上：实底、一圈影子，不描边、不透 */
+html[data-view='codehint'],
+html[data-view='codehint'] body {
+  background: transparent !important;
+  overflow: hidden;
+}
+
+.ch {
+  position: fixed;
+  /* 宽和最高多少要和 code_hint/mod.rs 的 PANEL 一样：窗口是按那个大小开的 */
+  width: 320px;
+  max-height: 300px;
+  padding: 4px;
+  border-radius: var(--cn-radius-card);
+  background: var(--cn-bg-elevated);
+  /* 窗口四周只留了 28：影子要整个落在里面，伸出去的会被窗口的边切成一条直线 */
+  box-shadow: 0 0 1px rgba(16, 17, 20, 0.22), 0 2px 6px rgba(16, 17, 20, 0.08), 0 6px 20px rgba(16, 17, 20, 0.16);
+  color: var(--cn-label);
+  overflow: hidden;
+  user-select: none;
+  cursor: default;
+}
+/* 深色网页上影子看不出来，靠底色比网页亮一档分开 */
+[data-theme='dark'] .ch {
+  background: var(--cn-control);
+  box-shadow: 0 0 1px rgba(0, 0, 0, 0.7), 0 2px 6px rgba(0, 0, 0, 0.24), 0 6px 20px rgba(0, 0, 0, 0.42);
+}
+
+/* 出来：从输入框那边轻轻滑过来一点。量大小的时候还没有这个位移，量到的才准 */
+.ch[data-phase='measuring'] {
+  opacity: 0;
+}
+.ch[data-phase='open'] {
+  animation: ch-in 170ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ch[data-phase='leaving'] {
+  opacity: 0;
+  transition: opacity 130ms var(--cn-ease-out);
+  pointer-events: none;
+}
+@keyframes ch-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--from, -4px)) scale(0.985);
+  }
+}
+.ch[data-grow='up'] {
+  --from: 4px;
+}
+
+/* ── 一行 ── */
+.ch-line {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+}
+.ch-row {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  height: 44px;
+  border-radius: 10px;
+  transition: background-color 90ms;
+}
+.ch-row[data-on] {
+  background: var(--cn-bg-hover);
+}
+.ch-main {
+  flex: 1;
+  min-width: 0;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 6px 0 8px;
+  border-radius: 10px;
+  text-align: left;
+}
+.ch-main:active {
+  background: var(--cn-bg-hover);
+}
+.ch-badge {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--cn-control);
+  color: var(--cn-label-secondary);
+  font: 600 13px/1 var(--cn-font-sans);
+}
+[data-theme='dark'] .ch-badge {
+  background: var(--cn-control-hover);
+}
+.ch-line > .ch-badge {
+  margin: 0 10px 0 8px;
+}
+.ch-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.ch-text b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 14px/18px var(--cn-font-sans);
+}
+.ch-text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 400 12px/16px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+}
+/* 「填到 github.com」：网址放不下时省的是前半截 */
+.ch .ch-fill {
+  display: flex;
+  min-width: 0;
+  white-space: pre;
+}
+.ch-host {
+  min-width: 0;
+  display: flex;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+.ch-host > span {
+  flex: none;
+}
+.ch-host[data-cut] {
+  mask-image: linear-gradient(to right, transparent, #000 20px);
+}
+.ch-row[data-on] .ch-to,
+.ch-row[data-busy] .ch-text small {
+  color: var(--cn-accent);
+}
+
+/* ── 星号和数字 ── 一格一个，盖着点开一样宽 */
+.ch-code {
+  --step: 10px;
+  flex: none;
+  display: flex;
+  justify-content: space-between;
+  width: calc(var(--n, 6) * var(--step) + 6px);
+  font: 500 16px/20px var(--cn-font-sans);
+  font-variant-numeric: tabular-nums;
+  transition: color 200ms;
+}
+.ch-code > span {
+  display: flex;
+}
+.ch-code i {
+  display: grid;
+  place-items: center;
+  width: var(--step);
+  height: 20px;
+  font-style: normal;
+}
+/* 字母有宽有窄，用等宽的 */
+.ch-code[data-letters] {
+  font: 500 15px/20px var(--cn-font-mono);
+}
+.ch-code svg {
+  width: 9.5px;
+  height: 9.5px;
+  fill: none;
+  stroke: var(--cn-label);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+.ch-row[data-ending] .ch-code {
+  color: var(--cn-label-tertiary);
+}
+.ch-ring {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  transform: rotate(-90deg);
+  fill: none;
+  stroke-width: 2;
+  stroke: var(--cn-control-hover);
+}
+[data-theme='dark'] .ch-ring {
+  stroke: var(--cn-switch-off);
+}
+/* 周长 2π×7 = 43.98。从头顶开始，逆着时针收短 */
+.ch-ring circle + circle {
+  stroke: var(--cn-label-tertiary);
+  stroke-linecap: round;
+  stroke-dasharray: 43.98;
+  stroke-dashoffset: calc(-43.98px * (1 - var(--left, 1)));
+}
+
+/* ── 小按钮 ── */
+.ch-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-right: 4px;
+  border-radius: 8px;
+  color: var(--cn-label-secondary);
+  transition: background-color 90ms;
+}
+.ch-icon[data-on] {
+  background: var(--cn-bg-active);
+  color: var(--cn-label);
+}
+.ch-close {
+  width: 24px;
+  color: var(--cn-label-tertiary);
+}
+.ch-btn {
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-control);
+  font: 500 13px/28px var(--cn-font-sans);
+  white-space: nowrap;
+  transition: background-color 90ms;
+}
+.ch-btn[data-on],
+.ch-btn:active {
+  background: var(--cn-control-hover);
+}
+[data-theme='dark'] .ch-btn {
+  background: color-mix(in srgb, var(--cn-control-hover) 45%, var(--cn-switch-off));
+}
+[data-theme='dark'] .ch-btn[data-on] {
+  background: color-mix(in srgb, var(--cn-switch-off) 88%, var(--cn-label));
+}
+.ch-btn.ch-btn--main {
+  background: var(--cn-accent-solid);
+  color: var(--cn-label-on-accent);
+}
+.ch-btn.ch-btn--main[data-on],
+.ch-btn.ch-btn--main:active {
+  background: var(--cn-accent-solid-hover);
+}
+
+/* ── 几个里挑、没对上网站 ── */
+.ch-head {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  padding-left: 8px;
+}
+.ch-head--back {
+  padding-left: 2px;
+}
+.ch-head__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 400 12px/16px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+}
+.ch-say {
+  flex: 1;
+  min-width: 0;
+  margin: 6px 10px 6px 0;
+  font: 400 13px/18px var(--cn-font-sans);
+  overflow-wrap: anywhere;
+}
+/* 旁边有按钮、地方窄的那句：两行差不多长，不然「存过」会从中间断开 */
+.ch-say:has(+ .ch-btn) {
+  text-wrap: balance;
+}
+.ch-say small {
+  display: block;
+  font: 400 12px/16px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+}
+.ch-say:first-child {
+  margin-left: 10px;
+}
+.ch-line > .ch-btn {
+  margin-right: 4px;
+}
+.ch-confirm {
+  padding: 2px 8px 8px;
+}
+.ch-confirm p {
+  margin: 0 0 10px;
+  font: 400 13px/19px var(--cn-font-sans);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.ch-confirm .ch-warn {
+  color: var(--cn-red-on-control);
+}
+.ch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+/* 有警告时一个一行：主按钮是「不填」，和另外两个拉开 */
+.ch-actions[data-stack] {
+  flex-direction: column;
+  gap: 6px;
+}
+.ch[data-busy] .ch-row:not([data-busy]),
+.ch[data-busy] .ch-actions {
+  opacity: 0.45;
+}

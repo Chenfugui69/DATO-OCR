@@ -7,10 +7,12 @@
 pub mod ai;
 pub mod capture;
 pub mod clipboard;
+pub mod code_hint;
 pub mod library;
 pub mod sync;
 pub mod system;
 pub mod tools;
+pub mod totp;
 pub mod update;
 
 use serde::de::DeserializeOwned;

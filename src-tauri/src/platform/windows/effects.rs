@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use super::util::{handle_of, hwnd};
 use crate::error::AppResult;
 pub use crate::platform::generic::{
-    apply_theme, build_floating, cursor_in_window, frame_window, is_foreground, place_window, set_above_dock, start_resize_drag, take_focus, window_effects, window_placement,
+    apply_theme, build_floating, cursor_in_window, fade_window, frame_window, is_foreground, place_window, set_above_dock, set_window_material, start_resize_drag, take_focus, window_placement,
     OVER_DOCK_GAP,
 };
 use crate::platform::PhysicalRect;
@@ -121,7 +121,8 @@ pub fn set_backdrop_pad(window: &WebviewWindow, pad: u32) {
     });
 }
 
-fn compositor() -> windows::core::Result<Compositor> {
+/// 合成器（UI 线程上只有一个），贴图的画面（`pin_surface`）也用它
+pub(super) fn compositor() -> windows::core::Result<Compositor> {
     COMPOSITOR.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some((_, c)) = slot.as_ref() {

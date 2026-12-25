@@ -8,7 +8,7 @@ import './capture.css';
 import '@/views/annotate/annotate.css';
 
 import { Columns2, Copy, Eye, Languages, Lock, Move, X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -18,10 +18,11 @@ import { canvasToBlob, context2d, createCanvas } from '@/lib/canvas';
 import { formatColor, readableOn } from '@/lib/format';
 import { CONTENT_INTERVAL, useElementSize, useThrottled } from '@/lib/hooks';
 import { capture, gif, redact as redactIpc, reportError, system } from '@/lib/ipc';
-import { useSettingsStore } from '@/lib/settings';
-import { isMac, shotUrl, windowLabel } from '@/lib/platform';
-import { DEFAULT_GROUPS, MID_ACTIONS, TAIL_ACTIONS, type CaptureIntent, type CaptureTable, type CaptureTables, type FinishAction, type HandleStyle, type RegionRect, type FrameStyle, type SessionInfo, type TailAction } from '@/lib/types';
-import { notify } from '@/ui/overlays';
+import { useSettings, useSettingsStore } from '@/lib/settings';
+import { accelLabel, isMac, shotUrl, windowLabel } from '@/lib/platform';
+import { createStepper, wheelPx } from '@/lib/wheel';
+import { DEFAULT_GROUPS, MID_ACTIONS, TAIL_ACTIONS, type CaptureIntent, type CaptureTable, type CaptureTables, type CollageSettings, type FinishAction, type HandleStyle, type RegionRect, type FrameStyle, type SessionInfo, type TailAction } from '@/lib/types';
+import { notify, Tooltip } from '@/ui/overlays';
 import { AnnotationEngine, toolOf } from '@/views/annotate/engine';
 import { BRUSH_RANGE, PEN_RANGE, watermarkOf, type Tool } from '@/views/annotate/model';
 import { bmpSource, type PixelSource } from '@/views/annotate/pixels';
@@ -35,14 +36,17 @@ import {
   HANDLES,
   HANDLE_CURSORS,
   area,
+  besideSizeHint,
   bottom,
   clampMove,
   clampRect,
   contains,
+  dockToolbar,
   fromPoints,
   handlePoint,
   hitHandle,
   intersect,
+  overToast,
   placeSizeHint,
   placeToolbar,
   resizeByHandle,
@@ -51,6 +55,7 @@ import {
   snapEdges,
   snapLines,
   snapMove,
+  stretch,
   type Handle,
   type Point,
   type Rect,
@@ -60,8 +65,11 @@ import { CodeBadges, CodeResults } from './CodeResults';
 import { recordGlitch } from './glitch';
 import { candidatesAt, ElementCache, rectKey, tableMagnet, thresholds, withTable, type ElementLevel, type UiElement } from './elements';
 import { aiTableLayout, FormulasInPlace, mergeAiTable, TablesInPlace } from './InPlaceResult';
+import { activate, activeFrame, addFrame, frameAt, inFrames, MAX_FRAMES, MIN_FRAME, pushStep, readAreas, removeFrame, startMulti, thinOutline, undoesFrames, unionOf, withActive, type MultiFrames } from './multiFrames';
+import { CollageBar, MultiMask } from './CollageUI';
+import { cameraForRecord, recordKey, rightClickAction } from './recordGuard';
 import { EffectsPreview, LiveCapturable, LiveDrawRegion } from './RecordPreview';
-import { CameraFrame, Countdown, KeyHud, MoveHandle, PrepEdges, RecordHints, RecordToolbar, sendGlyphs, setRegion } from './RecordUI';
+import { CameraFrame, Countdown, KeyHud, MoveHandle, PrepEdges, RecordHints, RecordToolbar, resetRegions, sendGlyphs, setRegion } from './RecordUI';
 import { rememberSelection, SelectionPanel } from './SelectionPanel';
 import { saveTemplate } from '@/views/annotate/templates';
 import { GifUI } from './GifUI';
@@ -101,16 +109,22 @@ let elementLast = 0;
 let elementAsked: { handle: number; rect: Rect | null; at: number } | null = null;
 /** 正在问、本地又只找得到比刚才大得多的框时，先停在刚才那个框上（最多这么久），不往外跳 */
 let elementHoldUntil = 0;
-/** 滚轮切层级：触控板一次滑动会来一串小的滚动事件，攒够这么多才算一格 */
-let wheelAccum = 0;
-const WHEEL_STEP = 40;
+/** 滚轮切元素层级、调粗细：触控板一次滑动会来一串小的滚动事件，按滚过的量算，一格一档 */
+const wheelStep = createStepper();
 /** 问元素的最短间隔（毫秒）：每次都是十几次跨进程往返，鼠标快速划过时没必要每一下都问 */
 const ELEMENT_INTERVAL = 40;
 const ELEMENT_HOLD = 140;
 
 /** lasso：按着 Option / Alt 拖 = 自由画选区（`points` 是一路画下来的轨迹） */
 let press: { at: Point; hover: Rect | null; lasso: boolean; points: Point[] } | null = null;
-let drag: { kind: 'move' | 'resize'; handle?: Handle; at: Point; orig: Rect; shape?: Point[] | null } | null = null;
+/** `started`：拼图时按下先只是选中那个框，真的拖开了才算挪（才记一步撤销） */
+let drag: { kind: 'move' | 'resize'; handle?: Handle; at: Point; orig: Rect; shape?: Point[] | null; started?: boolean } | null = null;
+/** 拼图时手里拿着画图工具、按在了空处的哪一点：拖开了松手就提示一句（见 dropToolHint） */
+let strayPress: Point | null = null;
+/** 这次拼图已经提示过了 */
+let strayTold = false;
+/** 鼠标在工具条、面板这些上面（拼图时底下的窗口不高亮，点的不是它们） */
+let overUi = false;
 
 /** 一串点的外接矩形 */
 function boundsOf(points: Point[]): Rect {
@@ -121,6 +135,9 @@ function boundsOf(points: Point[]): Rect {
   return { x, y, width: Math.max(1, Math.ceil(Math.max(...xs)) - x), height: Math.max(1, Math.ceil(Math.max(...ys)) - y) };
 }
 let lines: SnapLines = { xs: [], ys: [] };
+/** 拼图时边还会吸到别的框上（几块对得齐，拼出来才好看）：开始拖的时候算一次。`all` 连窗口一起，`frames` 只有别的框 */
+let frameLines: { all: SnapLines; frames: SnapLines } | null = null;
+const activeLines = () => frameLines?.all ?? lines;
 let activeElsewhere: number | null = null;
 /** 正在打字时按了右键：已经在按下时提交了文字，紧跟着的 contextmenu 不能再当"退出截图" */
 let swallowMenu = false;
@@ -169,8 +186,7 @@ function scheduleChildren(handle: number) {
           .filter((r): r is Rect => r !== null);
         childCache.set(handle, local);
         childPending = null;
-        const { cursor, phase } = get();
-        if (cursor && phase === 'detect') set({ hover: hoverAt(cursor) });
+        refreshHover();
       })
       .catch((err) => {
         childCache.set(handle, []);
@@ -186,6 +202,22 @@ function scheduleChildren(handle: number) {
  */
 function hoverAt(p: Point, query = false): Rect | null {
   return isTextIntent(get().session?.intent) ? null : detect(p, query);
+}
+
+/** 鼠标现在要不要找底下能框的窗口 / 元素：检测态；拼图时没拿工具、鼠标又在空处（单击就加进来）也要 */
+function picking(): boolean {
+  const { phase, multi, tool, cursor } = get();
+  if (phase === 'detect') return true;
+  if (!multi || phase !== 'editing' || tool || !cursor || overUi || drag || engine.transforming) return false;
+  return !frameAt(multi, cursor, 7 * scale());
+}
+
+/** `hoverAt` 加上拼图的规矩：整块屏不算（在桌面空处点一下，不能把全屏加进来），已经框过的也不算 */
+function pickAt(p: Point, query = false): Rect | null {
+  const rect = hoverAt(p, query);
+  const { multi } = get();
+  if (!multi || !rect) return rect;
+  return area(rect) >= area(screenRect()) || multi.frames.some((f) => !f.shape && sameRect(f.rect, rect)) ? null : rect;
 }
 
 /** 鼠标下面可选的元素框（比窗口小的），由小到大 */
@@ -214,7 +246,7 @@ function scheduleElements(hit: { handle: number; rect: Rect }, p: Point) {
   const run = () => {
     elementLast = performance.now();
     const cursor = get().cursor;
-    if (cursor && get().phase === 'detect') void queryElements(hit.handle, cursor);
+    if (cursor && picking()) void queryElements(hit.handle, cursor);
   };
   elementHoldUntil = performance.now() + Math.max(0, wait) + ELEMENT_HOLD;
   if (wait <= 0) run();
@@ -241,7 +273,7 @@ async function queryElements(handle: number, p: Point) {
       const moved = !!now && Math.hypot(now.x - p.x, now.y - p.y) > 2;
       elementHoldUntil = moved ? performance.now() + ELEMENT_HOLD : 0;
       refreshHover();
-      if (moved && now && get().phase === 'detect') {
+      if (moved && now && picking()) {
         elementLast = performance.now();
         void queryElements(handle, now);
       }
@@ -260,26 +292,22 @@ async function queryElements(handle: number, p: Point) {
 
 /** 缓存变了：按鼠标现在的位置重挑预选框 */
 function refreshHover() {
-  const { cursor, phase } = get();
-  if (cursor && phase === 'detect') set({ hover: hoverAt(cursor) });
+  const { cursor } = get();
+  if (cursor && picking()) set({ hover: pickAt(cursor) });
 }
 
 /** 检测态里滚轮：在鼠标下面的元素层级之间切换（往上滚 = 外面一层，往下滚 = 里面一层） */
-function stepElementLevel(deltaY: number) {
+function stepElementLevel(dir: 1 | -1) {
   const { cursor, session } = get();
   if (!cursor || !session?.settings.detectChildWindows) return;
   const hit = windowsLocal.find((w) => contains(w.rect, cursor));
   if (!hit) return;
   // 比窗口小的那些元素，再加上窗口本身（最外面一层）
   const levels = elementCandidates(hit, cursor).length + 1;
-  wheelAccum += deltaY;
-  if (Math.abs(wheelAccum) < WHEEL_STEP) return;
-  const dir = wheelAccum < 0 ? 1 : -1;
-  wheelAccum = 0;
   const next = Math.max(0, Math.min(levels - 1, elementLevel + dir));
   if (next === elementLevel) return;
   elementLevel = next;
-  set({ hover: hoverAt(cursor) });
+  set({ hover: pickAt(cursor) });
 }
 
 /** 命中判定：按 Z 序从上到下取第一个包含鼠标的窗口；再细分到鼠标下面的界面元素 / 子控件。
@@ -362,6 +390,8 @@ async function startSession() {
   activeElsewhere = null;
   press = null;
   drag = null;
+  frameLines = null;
+  overUi = false;
   const origin = info.monitor.bounds;
   const screen = { x: 0, y: 0, width: origin.width, height: origin.height };
   const toLocal = (r: { x: number; y: number; width: number; height: number }) =>
@@ -465,6 +495,9 @@ async function glassOf(bmp: ImageBitmap): Promise<string> {
 }
 
 function endSession() {
+  resetRegions();
+  // 倒数到一半会话被收掉（截图热键、托盘菜单）：别接着数，数完会去录下一次的会话
+  window.clearInterval(countdownTimer);
   // 还在识字找敏感信息：结果不要了（截图都结束了）
   cancelRedact(true);
   pendingMove = null;
@@ -491,11 +524,186 @@ function cancel() {
 
 /** `shape`：自由选区的轮廓。不传 = 普通矩形选区（输入宽高、套比例、Ctrl+A 之类都会变回矩形） */
 function setSelection(sel: Rect | null, phase = get().phase, shape: Point[] | null = null) {
+  const st = get();
+  // 拼图：改的是正在调的那个框，写回列表里
+  const multi = st.multi && sel ? withActive(st.multi, sel, shape) : null;
   // 选区一动，二维码的框和结果就对不上了，收起来
-  // 识别表格 / 公式的卡片也一样（正在识别的，结果回来时发现对不上就丢掉）
-  set(get().codes || get().structured ? { selection: sel, phase, shape, codes: null, structured: null } : { selection: sel, phase, shape });
-  engine.setClip(sel);
+  // 识别表格 / 公式的卡片也一样（正在识别的，结果回来时发现对不上就丢掉，扫光也得一起收，不然一直停在原处）
+  set({
+    selection: sel,
+    phase,
+    shape,
+    multi,
+    ...(st.codes || st.structured ? { codes: null, structured: null, trLoading: st.translating ? st.trLoading : null } : null),
+  });
+  syncClip();
 }
+
+/** 标注裁到选区里；拼图时裁到每一块里，画到它们之间空处的不会留下。自由画的轮廓也告诉引擎：打码不看圈外面是什么颜色 */
+function syncClip() {
+  const { multi, selection, shape } = get();
+  if (multi) engine.setClip(unionOf(multi.frames), multi.frames);
+  else engine.setClip(selection, selection && shape ? [{ rect: selection, shape }] : null);
+}
+
+/** 在选区里（拼图时：在任何一个框里） */
+function inSelection(p: Point): boolean {
+  const { multi, selection } = get();
+  return multi ? inFrames(multi, p) : !!selection && contains(selection, p);
+}
+
+// ───────────────────────── 多选框拼图 ─────────────────────────
+//
+// 点工具条上的「拼图」（B）进来，现在的选区就是第一个框；在空处接着拖、或者单击一个窗口，就再加一个。
+// `selection` / `shape` 一直是正在调的那个框，所以拖动、改大小、方向键、尺寸面板都照旧（见 multiFrames.ts）。
+
+/** 这么久之内连着按方向键、连着改尺寸面板，只记一步撤销（毫秒） */
+const NUDGE_MERGE_MS = 800;
+let lastNudge = { key: '', at: -Infinity };
+
+/** 动框之前调一次：记下现在的样子。`merge`：连着做的同一种小改动并成一步 */
+function recordPick(merge = '') {
+  const { multi, selection, shape, pickHistory } = get();
+  const now = performance.now();
+  const again = !!merge && lastNudge.key === merge && now - lastNudge.at < NUDGE_MERGE_MS && pickHistory[pickHistory.length - 1]?.marks === engine.depth;
+  lastNudge = { key: merge, at: now };
+  if (!again) set({ pickHistory: pushStep(pickHistory, { multi, selection, shape, marks: engine.depth }) });
+}
+
+/** 换框（加、删、换着调、撤销）之后，跟着哪个框走的东西一起换 */
+const FRAME_SWITCHED = { ratio: null, sizePanel: false, codes: null, hover: null } as const;
+
+/** 列表换了：正在调的那个就是选区 */
+function showFrames(multi: MultiFrames) {
+  const f = activeFrame(multi);
+  set({ ...FRAME_SWITCHED, multi, selection: f.rect, shape: f.shape });
+  syncClip();
+}
+
+function enterCollage() {
+  const st = get();
+  if (st.multi || !st.selection || st.phase !== 'editing' || st.recordPrep || st.busy || st.session?.intent === 'longshot') return;
+  if (engine.text) engine.commitText();
+  engine.select(null);
+  // 译文、原位的表格是盖在单个选区上的，拼图时没有它们的位置（译文去掉也算一步撤销）
+  engine.removeGroup(TRANSLATION_GROUP);
+  recordPick();
+  strayTold = false;
+  set({
+    ...FRAME_SWITCHED,
+    multi: startMulti(st.selection, st.shape),
+    tool: null,
+    toolbarGroup: null,
+    structured: null,
+    structureHint: null,
+    trLoading: null,
+    showOriginal: false,
+    compare: false,
+    moveLabels: false,
+    translatedBlocks: [],
+    cursorStyle: 'default',
+  });
+  syncClip();
+}
+
+/** 退出拼图：只留正在调的那个框，别的框 ⌘Z 能拿回来 */
+function leaveCollage() {
+  if (!get().multi) return;
+  if (engine.text) engine.commitText();
+  engine.select(null);
+  recordPick();
+  set({ ...FRAME_SWITCHED, multi: null, toolbarGroup: null });
+  syncClip();
+}
+
+function toggleCollage() {
+  if (get().multi) leaveCollage();
+  else enterCollage();
+}
+
+/** 加一个框。满了就提示，返回加没加上 */
+function pickFrame(rect: Rect, shape: Point[] | null = null): boolean {
+  const { multi } = get();
+  if (!multi) return false;
+  if (multi.frames.length >= MAX_FRAMES) {
+    notify.info(i18n.t('capture.multi.tooMany', { count: MAX_FRAMES }));
+    return false;
+  }
+  recordPick();
+  showFrames(addFrame(multi, rect, shape));
+  return true;
+}
+
+/** 去掉正在调的框。只剩这一个时等于取消选区重新来；画过标注就不动，取消了找不回来 */
+function dropFrame() {
+  const { multi } = get();
+  if (!multi) return;
+  const left = removeFrame(multi, multi.active);
+  if (left) {
+    recordPick();
+    showFrames(left);
+  } else if (!engine.annotations.length) clearSelection();
+}
+
+/** 退回上一步框的样子 */
+function undoPick() {
+  const { pickHistory } = get();
+  const step = pickHistory[pickHistory.length - 1];
+  if (!step) return;
+  lastNudge = { key: '', at: -Infinity };
+  set({ ...FRAME_SWITCHED, structured: null, phase: 'editing', multi: step.multi, selection: step.selection, shape: step.shape, pickHistory: pickHistory.slice(0, -1) });
+  syncClip();
+}
+
+/** 撤销（⌘Z、工具条）：框和标注谁改得晚就先退谁 */
+function undo() {
+  if (undoesFrames(get().pickHistory, engine.depth, engine.canUndo)) undoPick();
+  else engine.undo();
+}
+
+/** 长截图、录制、表格、公式要的是一整块矩形，拼图时做不了：说一声，不然按了快捷键没反应 */
+function refuseInCollage(): boolean {
+  if (!get().multi) return false;
+  notify.info(i18n.t('capture.multi.refused'));
+  return true;
+}
+
+/** 拼图时拿着画图工具在空处拖：多半是想再框一块，可是工具还在手里，什么也不会发生。松手时说一句，一次拼图只说一次 */
+function dropToolHint() {
+  const from = strayPress;
+  strayPress = null;
+  const { multi, tool, cursor } = get();
+  if (!from || strayTold || !multi || !tool || !cursor || Math.hypot(cursor.x - from.x, cursor.y - from.y) / scale() < DRAG_THRESHOLD_CSS) return;
+  strayTold = true;
+  notify.info(i18n.t('capture.multi.dropTool'));
+}
+
+/** 正在画新框时按 Esc：这一下不算，回到画之前 */
+function cancelNewFrame() {
+  press = null;
+  frameLines = null;
+  if (get().phase === 'selecting') undoPick();
+  else set({ phase: 'editing' });
+}
+
+/** 拖框拖到一半按 Esc：放回原处 */
+function cancelFrameDrag() {
+  const moved = drag?.started;
+  drag = null;
+  frameLines = null;
+  set({ frameDragging: false });
+  if (moved) undoPick();
+}
+
+/** 开始拖一个框、画一个框：边除了吸窗口，也吸别的框（`skip` = 正在拖的那个，不吸自己） */
+function snapToFrames(skip: number | null) {
+  const { multi } = get();
+  const others = multi?.frames.filter((f) => f.id !== skip).map((f) => f.rect) ?? [];
+  frameLines = { all: snapLines([...windowsLocal.map((w) => w.rect), ...others], screenRect()), frames: snapLines(others, screenRect()) };
+}
+
+/** 拼图条上改的和设置里是同一份；会话里那份是开始截图时的，只在设置还没读到时用 */
+const collageLook = (): CollageSettings | undefined => useSettingsStore.getState().settings?.capture.collage ?? get().session?.settings.collage;
 
 const isTextIntent = (intent: CaptureIntent | undefined) => intent === 'ocr' || intent === 'translate';
 
@@ -513,7 +721,7 @@ function enterEditing(sel: Rect, shape: Point[] | null = null) {
 function clearSelection() {
   cancelRedact(true);
   engine.reset();
-  set({ selection: null, phase: 'detect', tool: null, hover: get().cursor ? hoverAt(get().cursor!) : null });
+  set({ selection: null, shape: null, multi: null, pickHistory: [], phase: 'detect', tool: null, hover: get().cursor ? hoverAt(get().cursor!) : null });
   const s = get().session;
   if (s) void broadcast('capture-active-monitor', { sessionId: s.sessionId, monitorId: null });
 }
@@ -523,7 +731,7 @@ function intentAction(intent: CaptureIntent): FinishAction {
 }
 
 async function finish(action: FinishAction | 'cancel'): Promise<boolean> {
-  const { session, selection, busy } = get();
+  const { session, selection, busy, multi } = get();
   if (!session) return false;
   // 取消排在"忙"前面：正在出结果（识字、导出卡住）时点工具条的取消也得能退出
   if (action === 'cancel') {
@@ -532,19 +740,30 @@ async function finish(action: FinishAction | 'cancel'): Promise<boolean> {
   }
   if (busy) return false;
   if (!selection) return false;
+  if ((action === 'longshot' || action === 'record') && refuseInCollage()) return false;
   if (engine.text) engine.commitText();
-  rememberSelection(MONITOR_ID, selection);
+  // 只有一个框就是普通截图
+  const frames = multi && multi.frames.length > 1 ? multi.frames : null;
+  // 拼图的外接矩形不是用户框出来的，不当成"上一次选区"
+  if (!frames) rememberSelection(MONITOR_ID, selection);
   set({ busy: true, sizePanel: false });
   try {
+    // 标注按现在的框裁一遍再导出：打码块要盖满每一块里该盖的地方
+    syncClip();
     const layer = await engine.exportLayer();
     await capture.finish(
       {
         sessionId: session.sessionId,
         monitorId: MONITOR_ID,
-        rect: selection,
+        rect: frames ? unionOf(frames) : selection,
         action,
         annotationAt: layer?.at ?? null,
-        shape: get().shape?.map((q): [number, number] => [q.x, q.y]) ?? null,
+        shape: frames ? null : (get().shape?.map((q): [number, number] => [q.x, q.y]) ?? null),
+        ...(frames && {
+          frames: frames.map((f) => ({ rect: f.rect, shape: f.shape ? thinOutline(f.shape).map((q): [number, number] => [q.x, q.y]) : null })),
+          collage: collageLook(),
+        }),
+        camera: action === 'record' ? cameraForRecord(get().cameraState, get().cameraAsked, useSettingsStore.getState().settings?.record.camera) : undefined,
       },
       layer?.png ?? new Uint8Array(),
     );
@@ -565,37 +784,53 @@ function onAction(id: ActionId) {
   else if (id === 'translate') void translateInPlace();
   else if (id === 'qr') void scanCodes();
   else if (id === 'table' || id === 'formula') void recognizeStructure(id);
-  else if (id === 'undo') engine.undo();
+  else if (id === 'undo') undo();
+  else if (id === 'collage') toggleCollage();
   else if (id === 'record') enterRecordPrep();
-  else if (id === 'redact') void autoRedact();
   else void finish(id === 'cancel' ? 'cancel' : id === 'save' ? 'save' : id);
 }
 
 /**
- * 自动打码：识选区里的字，手机号、邮箱、身份证号这些原地盖上矩形马赛克（和手动画的是同一种标注，
+ * 自动打码（「马赛克」的二级菜单里）：识选区里的字，手机号、邮箱、身份证号这些原地盖上打码块（和框选的是同一种标注，
  * 能单独删、拖、改，整批算一步撤销）。正在识的时候再点一下取消
  */
 async function autoRedact() {
-  const { session, selection } = get();
+  const { session, selection, multi } = get();
   if (!session || !selection) return;
-  const sel = { ...selection };
-  await runRedact({
+  const sel = multi ? unionOf(multi.frames) : { ...selection };
+  // 拼图时一块一块识，挨着的几块一起识（见 readAreas）；字不在任何一个框里的不要，盖了也看不见
+  const frames = multi?.frames.map((f) => f.rect);
+  const areas = multi ? readAreas(multi.frames, 8 * scale()) : [sel];
+  const added = await runRedact({
     engine,
-    fetch: () => redactIpc.captureBlocks(session.sessionId, MONITOR_ID, sel),
+    fetch: async () => {
+      const found = [];
+      // 识字引擎只有一个，同时发过去也是排队
+      for (const r of areas) found.push(...(await redactIpc.captureBlocks(session.sessionId, MONITOR_ID, r)));
+      return frames ? found.filter((b) => frames.some((f) => intersect(f, b))) : found;
+    },
     // 设置窗口里刚改的勾选也算上（会话里那份是开始截图时的）
     kinds: useSettingsStore.getState().settings?.capture.redactKinds ?? session.settings.redactKinds,
     clip: sel,
     scale: scale(),
-    mosaic: get().options.mosaic,
-    blurReady: () => get().bitmapReady,
+    mosaic: () => get().options.mosaic,
     stillValid: () => get().session?.sessionId === session.sessionId && !!get().selection,
   });
+  // 切回框选：涂抹时点不中已有的打码块，框选时每一块都能直接点选、拖、删
+  const o = get().options;
+  if (added && get().session?.sessionId === session.sessionId) set({ options: { ...o, mosaic: { ...o.mosaic, shape: 'rect' } } });
 }
 
 /** 点了「录制」：先进录制准备（工具条换成录制的、下面一条录制栏），点开始才录 */
 function enterRecordPrep() {
+  if (refuseInCollage()) return;
   if (engine.text) engine.commitText();
   engine.select(null);
+  // 译文是照着冻结的画面盖上去的，录制时底下是活的：留着会一直浮在上面、还会录进去，录制的工具条上又没有地方去掉它。
+  // 还在识字的自动打码也不等了，结果回来时画面已经变了
+  cancelRedact(true);
+  engine.removeGroup(TRANSLATION_GROUP);
+  set({ trLoading: null, showOriginal: false, compare: false, moveLabels: false, translatedBlocks: [] });
   set({ recordPrep: true, recordQuiet: true, tool: null, toolbarGroup: null, codes: null, structured: null, sizePanel: false, recordPanel: null });
   // 截图框变成录制框：不压暗、露出真实桌面，除了录制的控制条这些以外鼠标都穿过去（底下的程序照常用）
   const s = get().session;
@@ -607,13 +842,95 @@ let countdownTimer: number | undefined;
 /** 倒数时再点一下开始 / 按 Esc：不录了，录制框还在 */
 function cancelCountdown() {
   window.clearInterval(countdownTimer);
-  set({ countdown: null });
+  set({ countdown: null, recordSwitchedAt: performance.now() });
+}
+
+/** 关掉录制框（不退回截图）。同时告诉后端要关了：万一会话对不上、没关成，它一秒后自己收 */
+function exitRecordPrep() {
+  void gif.prepClosing().catch(() => {});
+  cancel();
+}
+
+/** 录制准备里开着的弹层（录制栏的、选区尺寸的）：有就收起来，返回收了没有 */
+function closePrepPanels(): boolean {
+  const { recordPanel, sizePanel } = get();
+  if (!recordPanel && !sizePanel) return false;
+  set({ recordPanel: null, sizePanel: false });
+  return true;
+}
+
+/** 录制准备里的 Esc：先收起弹层，再停掉倒数，再放下画图工具，再按一次整个关掉（不退回截图） */
+function escapeRecordPrep() {
+  if (closePrepPanels()) return;
+  const st = get();
+  if (st.countdown != null) cancelCountdown();
+  else if (st.tool) set({ tool: null });
+  else exitRecordPrep();
+}
+
+/** 页面自己最近一次收到 Esc 按键的时刻 */
+let escKeyAt = -Infinity;
+/** 归下拉列表收的那一下 Esc：列表一收就从页面上拿掉了，这个按键还会接着传到 `onKeyDown`，那边别再退一层 */
+let menuEscape: KeyboardEvent | null = null;
+
+/**
+ * 录制准备里的 Esc，在捕获阶段先看一眼。录制栏的弹层会拦下自己里面的按键（输入框里打字不能当成快捷键），
+ * 焦点落在弹层的开关、单选、数字框上时，下面的 `onKeyDown` 收不到 Esc，按多少次都没反应（选区尺寸的面板也一样）。
+ * 下拉列表开着时留给它自己收
+ */
+function onPrepEscape(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || e.isComposing) return;
+  escKeyAt = performance.now();
+  const st = get();
+  if (!st.recordPrep) {
+    // 拼图条的取色面板开着：这一下 Esc 归它，面板收了就完了，别接着把拼图也退了
+    if (st.multi && document.querySelector('.cn-color')) menuEscape = e;
+    return;
+  }
+  // 按住不放：只算第一下，不然一层接一层地退，录制框跟着没了
+  if (!e.repeat) {
+    if (document.querySelector('.cn-select-menu')) {
+      menuEscape = e;
+      return;
+    }
+    if (!closePrepPanels()) return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+}
+
+/**
+ * 后端转来的 Esc（全局监听看到的）：焦点在别的程序上时页面收不到按键，靠它退。遮罩就在前台、页面自己
+ * 收得到的，由按键那边处理，这里只回一声 —— 不然一下退两层。
+ * 不在录制准备就不回：页面重新加载过、不认识这次准备了，回了的话后端以为有人处理，录制框再也收不掉
+ */
+function onForwardedEsc(seq: number, foreground: boolean) {
+  if (!get().recordPrep) return;
+  void gif.escAck(seq).catch(() => {});
+  if ((foreground && document.hasFocus()) || performance.now() - escKeyAt < 300) return;
+  escapeRecordPrep();
+}
+
+/**
+ * 后端转来的开始录制快捷键：焦点在哪个程序上都能按，页面自己收不到这个键。和点开始按钮一样：开着的弹层收起来，
+ * 没在倒数就开始，正在倒数就取消（停止不经过这里，后端直接停）。
+ * 不在录制准备就不回，理由同上：后端等不到回应才会收掉录制框、告诉用户，不然按了没反应也没提示
+ */
+function onForwardedStart(seq: number) {
+  const what = recordKey(get());
+  if (what === 'nothing') return;
+  void gif.startAck(seq).catch(() => {});
+  closePrepPanels();
+  if (what === 'cancelCountdown') cancelCountdown();
+  else if (what === 'start') startRecording();
 }
 
 /** 开始录：设置里有倒数就先倒数（选区正中一个大数字），再开始 */
 function startRecording() {
   const st = get();
-  if (!st.recordPrep || st.countdown != null) return;
+  // recordGo：已经点过、正在开始（连点两下、点完又按回车）。再来一次会报"已经在录了"，
+  // 失败的那次把准备时的提示、摄像头框又放出来，正好录进开头几帧
+  if (!st.recordPrep || st.recordGo || st.countdown != null) return;
   const settings = useSettingsStore.getState().settings;
   // 播放时间用的字形先给 Rust（它画进动图时用）
   if (settings?.record.progress === 'time') sendGlyphs();
@@ -622,12 +939,13 @@ function startRecording() {
     // 选区里准备时才有的东西（格式提示、效果预览、摄像头的位置框）先撤掉、画到屏上，再开始录：一帧也别录进去
     flushSync(() => set({ countdown: null, recordPanel: null, recordGo: true }));
     requestAnimationFrame(() =>
-      requestAnimationFrame(() => void finish('record').then((ok) => !ok && set({ recordGo: false }))),
+      // 没开成、还在准备状态：把提示放回来（已经在录了就别动）
+      requestAnimationFrame(() => void finish('record').then((ok) => !ok && get().recordPrep && set({ recordGo: false }))),
     );
   };
   const n = settings?.record.countdown ?? 0;
   if (n <= 0) return go();
-  set({ countdown: n, recordPanel: null });
+  set({ countdown: n, recordPanel: null, recordSwitchedAt: performance.now() });
   countdownTimer = window.setInterval(() => {
     const left = (get().countdown ?? 1) - 1;
     if (left <= 0) go();
@@ -649,12 +967,19 @@ function saveCurrentTemplate(): boolean {
 
 /** 识别选区里的二维码 / 条码，结果显示在选区旁边的卡片里 */
 async function scanCodes() {
-  const { session, selection, scanning } = get();
+  const { session, selection, scanning, multi } = get();
   if (!session || !selection || scanning) return;
+  const area = multi ? unionOf(multi.frames) : selection;
   set({ scanning: true, codes: null });
   try {
-    const codes = await capture.scanCodes(session.sessionId, MONITOR_ID, selection);
+    const found = await capture.scanCodes(session.sessionId, MONITOR_ID, area);
     if (get().session?.sessionId !== session.sessionId) return;
+    // 扫的是没打码的原图：盖住的码不列出来。拼图扫的是外接矩形，只要框里的
+    const masks = engine.maskedAreas(area);
+    const codes = found.filter((c) => {
+      const middle = { x: c.x + c.width / 2, y: c.y + c.height / 2 };
+      return (!multi || inFrames(multi, middle)) && !masks.some((m) => contains(m, middle));
+    });
     if (!codes.length) notify.info(i18n.t('capture.noCode'));
     else set({ codes });
   } catch (err) {
@@ -674,7 +999,7 @@ async function scanCodes() {
  */
 async function recognizeStructure(kind: 'table' | 'formula', wanted?: 'local' | 'ai') {
   const { session, selection, structured } = get();
-  if (!session || !selection || structured?.status === 'running') return;
+  if (!session || !selection || structured?.status === 'running' || refuseInCollage()) return;
   if (engine.text) engine.commitText();
   // 和原位翻译盖在同一块地方：先把译文去掉
   if (engine.hasGroup(TRANSLATION_GROUP)) {
@@ -708,16 +1033,18 @@ async function recognizeStructure(kind: 'table' | 'formula', wanted?: 'local' | 
   /** 选区图里的一块 → 屏幕上的范围 */
   const abs = (r: RegionRect): Rect => ({ x: selection.x + r.x, y: selection.y + r.y, width: r.width, height: r.height });
   const whole: RegionRect = { x: 0, y: 0, width: selection.width, height: selection.height };
+  // 打过码的地方先抹掉再认：认出来的字会摆在上面、能复制，用 AI 认时图还会发出去
+  const masks = engine.maskedAreas(selection);
   /** AI 认一张表（只看这张表的范围），套回原位（对得上就只换字，对不上就按原来的范围画一张） */
   const aiTable = async (area: RegionRect, base?: CaptureTable, colors?: { background: string; color: string }) => {
-    const html = await capture.structure(session.sessionId, MONITOR_ID, abs(area), 'table', 'ai');
+    const html = await capture.structure(session.sessionId, MONITOR_ID, abs(area), 'table', 'ai', masks);
     const table = (base && mergeAiTable(base, html)) ?? aiTableLayout(html, area, colors, base);
     if (!table) throw new Error(i18n.t('capture.structured.notFound'));
     return table;
   };
   /** 本地一张表都没认出（或还没有原位的表）：整个选区交给 AI */
   const aiWhole = async () => {
-    const style = await capture.regionStyle(session.sessionId, MONITOR_ID, selection);
+    const style = await capture.regionStyle(session.sessionId, MONITOR_ID, selection, masks);
     const table = await aiTable(whole, undefined, style);
     return { tables: [table], source: style.source };
   };
@@ -725,7 +1052,7 @@ async function recognizeStructure(kind: 'table' | 'formula', wanted?: 'local' | 
     if (kind === 'table' && how === 'local') {
       let found: CaptureTables;
       try {
-        found = await capture.table(session.sessionId, MONITOR_ID, selection);
+        found = await capture.table(session.sessionId, MONITOR_ID, selection, masks);
       } catch (local) {
         if (stale()) return;
         // 本地没认出（没有格子线、字太乱）：换 AI 认，光接着扫
@@ -756,8 +1083,8 @@ async function recognizeStructure(kind: 'table' | 'formula', wanted?: 'local' | 
       // 公式：先找出像公式的几块（再认时沿用上次的几块），每块分别交给 AI
       const found = prev?.formulas
         ? { regions: prev.formulas.items, source: prev.formulas.source }
-        : await capture.formulaRegions(session.sessionId, MONITOR_ID, selection);
-      const results = await Promise.allSettled(found.regions.map((r) => capture.structure(session.sessionId, MONITOR_ID, abs(r.rect), 'formula', how)));
+        : await capture.formulaRegions(session.sessionId, MONITOR_ID, selection, masks);
+      const results = await Promise.allSettled(found.regions.map((r) => capture.structure(session.sessionId, MONITOR_ID, abs(r.rect), 'formula', how, masks)));
       const items = found.regions.flatMap((r, i) => {
         const res = results[i]!;
         return res.status === 'fulfilled' && res.value.trim() ? [{ rect: r.rect, background: r.background, color: r.color, text: res.value }] : [];
@@ -817,21 +1144,30 @@ const revealDelay = (y: number, sel: Rect) => Math.round(Math.min(1, Math.max(0,
  *  等待时：先整块选区上一道光扫过；识别完，要翻的每一行换成和原图同色的占位条，光从条上扫过；
  *  翻完：占位条从上往下化开，译文一行行由虚到实浮上来（TranslateLoading + engine.revealGroup）。 */
 async function translateInPlace() {
-  const { session, selection, translating } = get();
+  const { session, selection, translating, multi } = get();
   if (!session || !selection || translating) return;
+  // 拼图没有"原来的位置"可以盖：拼好的整张拿去识字窗口里翻（打过码的地方已经盖在图上了）
+  if (multi) return void (await finish('translate'));
   if (engine.text) engine.commitText();
   // 和原位的表格 / 公式盖在同一块地方：先去掉
   set({ translating: true, structured: null, trLoading: { rect: selection, lines: [], done: false } });
+  // 等译文的时候截图结束了、进了拼图、点了录制：都不要了
+  const moot = () => {
+    const now = get();
+    return now.session?.sessionId !== session.sessionId || !!now.multi || now.recordPrep || now.phase !== 'editing';
+  };
   try {
-    const r = await capture.translateRegion({ sessionId: session.sessionId, monitorId: MONITOR_ID, rect: selection }, (rows) => {
-      if (get().session?.sessionId !== session.sessionId || !get().translating) return;
+    // 打过码的地方不识、不送去翻译：不然号码会跟着译文重新写出来，位置一变，盖在上面的码也遮不住
+    const request = { sessionId: session.sessionId, monitorId: MONITOR_ID, rect: selection, masks: engine.maskedAreas(selection) };
+    const r = await capture.translateRegion(request, (rows) => {
+      if (moot() || !get().translating) return;
       const lines = rows.map(([x, y, width, height]): LoadingLine => {
         const c = pixels ? lineColors(pixels, { x, y, width, height }) : null;
         return { x, y, width, height, bg: c?.bg ?? null, fg: c?.fg ?? null, light: c?.light ?? true };
       });
       set({ trLoading: { rect: selection, lines, done: false } });
     });
-    if (get().session?.sessionId !== session.sessionId) return;
+    if (moot()) return;
     engine.removeGroup(TRANSLATION_GROUP);
     engine.addAll(buildLabels(r.blocks, pixels, scale(), selection));
     // 默认锁着：鼠标在译文上是选字，打开"移动"才能拖
@@ -841,7 +1177,7 @@ async function translateInPlace() {
     const compare = useSettingsStore.getState().settings?.translate.regionCompare !== false;
     set({ showOriginal: false, compare, moveLabels: false, translatedBlocks: r.blocks, translatedText: r.blocks.map((b) => b.text).join('\n') });
   } catch (err) {
-    notify.error(err);
+    if (!moot()) notify.error(err);
   } finally {
     // 同一次更新里转入收尾：分两步的话加载层会先消失一帧再出现，所有动画从头再放一遍
     const cur = get().trLoading;
@@ -884,6 +1220,8 @@ function onPointerDown(e: React.PointerEvent) {
   const st = get();
   if (!st.session) return strayOverlay();
   if (st.busy) return;
+  // 拼图条的取色面板开着：这一下只是收起它（它自己会收），不能顺手画出一个框
+  if (st.multi && document.querySelector('.cn-color')) return;
   // 选区面板、按钮组的二级条开着时点别处：先收起（它们自己的点击不会冒泡到这里）
   if (st.sizePanel || st.toolbarGroup) set({ sizePanel: false, toolbarGroup: null });
   if (e.button === 2) {
@@ -946,7 +1284,7 @@ function onPointerDown(e: React.PointerEvent) {
     engine.beginTransform(p, ah);
     return;
   }
-  if (canPick(st.tool, st.options) && contains(sel, p)) {
+  if (canPick(st.tool, st.options) && inSelection(p)) {
     // 单击已有标注（包括文字）= 选中，可拖动、拖控制点缩放；双击文字才进入编辑
     const hit = engine.hit(p, 4 * scale());
     if (hit) {
@@ -955,12 +1293,29 @@ function onPointerDown(e: React.PointerEvent) {
       return;
     }
   }
+  const hadPicked = !!engine.selected;
   engine.select(null);
   if (st.tool) {
     // 录制框外面也能画（画淡一点，录不进去）；截图时只在选区里画
-    if (!contains(sel, p) && !st.recordPrep) return;
+    if (!inSelection(p) && !st.recordPrep) {
+      if (st.multi) strayPress = p;
+      return;
+    }
     if (st.tool === 'text') engine.startText(p, st.options);
     else engine.begin(st.tool, p, st.options);
+    return;
+  }
+  if (st.multi) {
+    const hit = frameAt(st.multi, p, handleRadius);
+    if (!hit) {
+      // 空处：拖就是再框一块，单击是把高亮的窗口加进来。原来选着标注的话，单击只是放开它
+      press = { at: p, hover: hadPicked ? null : st.hover, lasso: e.altKey, points: [p] };
+      snapToFrames(null);
+      set({ phase: 'pressing' });
+      return;
+    }
+    if (hit.frame.id !== st.multi.active) showFrames(activate(st.multi, hit.frame.id));
+    drag = hit.handle ? { kind: 'resize', handle: hit.handle, at: p, orig: hit.frame.rect } : { kind: 'move', at: p, orig: hit.frame.rect, shape: hit.frame.shape };
     return;
   }
   const h = hitHandle(sel, p, handleRadius);
@@ -989,7 +1344,10 @@ let moveFrame = 0;
  * 遮罩的话，低配机的主线程跟不上，拖起来一顿一顿的。画笔 / 手绘马赛克要每一个点（不然线条变成折线），不合并。
  */
 function onPointerMove(e: React.PointerEvent) {
+  overUi = e.target !== e.currentTarget;
   const input = { clientX: e.clientX, clientY: e.clientY, shiftKey: e.shiftKey, altKey: e.altKey };
+  // 录制准备时遮罩会变回穿透，松开那一下可能收不到：没按着键却还在拖，就是早就松开了
+  if (drag && e.buttons === 0 && get().recordPrep) return onPointerUp();
   const phase = get().phase;
   if ((phase === 'editing' || phase === 'gif') && engine.drawing) {
     flushMove();
@@ -1034,6 +1392,12 @@ function handleMove(e: MoveInput) {
       if (!press) return;
       const moved = Math.hypot(p.x - press.at.x, p.y - press.at.y) / scale();
       if (moved < DRAG_THRESHOLD_CSS) return;
+      // 拼图：先把新框加进去、换成正在调的，下面改的才是它，不是上一个框
+      if (st.multi && !pickFrame(fromPoints(press.at, p))) {
+        press = null;
+        set({ phase: 'editing' });
+        return;
+      }
       if (press.lasso) {
         press.points.push(p);
         setSelection(boundsOf(press.points), 'selecting', [...press.points]);
@@ -1049,8 +1413,11 @@ function handleMove(e: MoveInput) {
         setSelection(clampRect(boundsOf(press.points), screenRect()), 'selecting', [...press.points]);
         return;
       }
-      const raw = fromPoints(press.at, p);
-      const sel = snapEdges(raw, { l: p.x <= press.at.x, r: p.x > press.at.x, t: p.y <= press.at.y, b: p.y > press.at.y }, lines, snapThreshold(e));
+      let raw = fromPoints(press.at, p);
+      const moving = { l: p.x <= press.at.x, r: p.x > press.at.x, t: p.y <= press.at.y, b: p.y > press.at.y };
+      // 拼图：起笔的那两条边也吸到别的框上，连着框一排时顶边、底边才对得齐
+      if (frameLines) raw = snapEdges(raw, { l: !moving.l, r: !moving.r, t: !moving.t, b: !moving.b }, frameLines.frames, snapThreshold(e));
+      const sel = snapEdges(raw, moving, activeLines(), snapThreshold(e));
       setSelection(clampRect(sel, screenRect()));
       return;
     }
@@ -1063,9 +1430,19 @@ function handleMove(e: MoveInput) {
         engine.updateTransform(p, e.shiftKey);
         return;
       }
+      // 拼图：按下先是选中这个框，拖开一点才算挪，免得点一下就歪一两个像素
+      if (drag && st.multi && !drag.started) {
+        if (Math.hypot(p.x - drag.at.x, p.y - drag.at.y) / scale() < DRAG_THRESHOLD_CSS) return;
+        drag.started = true;
+        // 从这里开始跟手，不会先跳一下
+        if (drag.kind === 'move') drag.at = p;
+        recordPick();
+        snapToFrames(st.multi.active);
+        set({ frameDragging: true, sizePanel: false });
+      }
       if (drag?.kind === 'move') {
         const moved = { ...drag.orig, x: drag.orig.x + p.x - drag.at.x, y: drag.orig.y + p.y - drag.at.y };
-        const next = clampMove(snapMove(moved, lines, snapThreshold(e)), screenRect());
+        const next = clampMove(snapMove(moved, activeLines(), snapThreshold(e)), screenRect());
         // 自由选区：轮廓跟着外接矩形一起平移
         const dx = next.x - drag.orig.x;
         const dy = next.y - drag.orig.y;
@@ -1085,7 +1462,7 @@ function handleMove(e: MoveInput) {
         const sel = snapEdges(
           raw,
           { l: raw.x !== o.x, r: right(raw) !== right(o), t: raw.y !== o.y, b: bottom(raw) !== bottom(o) },
-          lines,
+          activeLines(),
           snapThreshold(e),
         );
         setSelection(clampRect(sel, screenRect()));
@@ -1096,13 +1473,21 @@ function handleMove(e: MoveInput) {
       let cursor = 'default';
       const ah = engine.hitHandle(p, 7 * scale());
       if (ah) cursor = handleCursor(ah);
-      else if (sel && contains(sel, p) && canPick(st.tool, st.options) && engine.hit(p, 4 * scale())) cursor = 'move';
-      else if (st.tool) cursor = sel && contains(sel, p) ? 'tool' : 'default';
-      else if (sel) {
+      else if (inSelection(p) && canPick(st.tool, st.options) && engine.hit(p, 4 * scale())) cursor = 'move';
+      else if (st.tool) cursor = inSelection(p) ? 'tool' : 'default';
+      else if (st.multi) {
+        const hit = frameAt(st.multi, p, 7 * scale());
+        // 空处是十字：接着拖就是下一块
+        cursor = overUi ? 'default' : hit ? (hit.handle ? HANDLE_CURSORS[hit.handle] : 'move') : 'crosshair';
+      } else if (sel) {
         const h = hitHandle(sel, p, 7 * scale());
         cursor = h ? HANDLE_CURSORS[h] : contains(sel, p) && !st.recordPrep ? 'move' : 'default';
       }
       if (cursor !== st.cursorStyle) set({ cursorStyle: cursor });
+      if (st.multi) {
+        const hover = !ah && picking() ? pickAt(p, true) : null;
+        if (!sameRect(hover, st.hover)) set({ hover });
+      }
       return;
     }
     default:
@@ -1110,20 +1495,38 @@ function handleMove(e: MoveInput) {
   }
 }
 
+/** 按着的时候被系统取消了：录制时当成松开，不然框一直跟着鼠标走 */
+function onPointerCancel() {
+  if (get().recordPrep || get().phase === 'gif') onPointerUp();
+}
+
 function onPointerUp() {
   flushMove();
+  dropToolHint();
   const st = get();
   if (st.phase === 'pressing') {
     // 单击（移动 < 4px）= 采纳当前高亮区域。截图识字没有高亮区域，单击不算数，接着等用户拖
-    const target = press?.hover ?? (isTextIntent(st.session?.intent) ? null : screenRect());
+    const target = press?.hover ?? (st.multi || isTextIntent(st.session?.intent) ? null : screenRect());
     press = null;
-    if (target) enterEditing(target);
+    frameLines = null;
+    if (st.multi) {
+      set({ phase: 'editing' });
+      if (target && pickFrame(target)) set({ cursorStyle: 'move' });
+    } else if (target) enterEditing(target);
     else set({ phase: 'detect' });
     return;
   }
   if (st.phase === 'selecting' && st.selection) {
     const lasso = press?.lasso ? press.points : null;
     press = null;
+    frameLines = null;
+    if (st.multi) {
+      // 太小的是手抖，不留。不走 enterEditing：识字、翻译发起的截图在那里会马上出结果
+      const min = MIN_FRAME * scale();
+      if ((lasso && lasso.length < 3) || st.selection.width < min || st.selection.height < min) undoPick();
+      else setSelection(st.selection, 'editing', lasso);
+      return;
+    }
     // 自由画的轮廓太小（几乎没拖）就当没画，回到等待框选
     if (lasso && (lasso.length < 3 || st.selection.width < 8 || st.selection.height < 8)) {
       setSelection(null, 'detect');
@@ -1135,18 +1538,23 @@ function onPointerUp() {
   if (engine.drawing) engine.end();
   if (engine.transforming) engine.endTransform();
   drag = null;
+  frameLines = null;
+  if (st.frameDragging) set({ frameDragging: false });
 }
 
 /** 画笔 / 手绘马赛克时滚轮调粗细，指针的圆圈跟着变 */
 function onWheel(e: React.WheelEvent) {
   const st = get();
-  if (st.phase === 'detect') {
-    stepElementLevel(e.deltaY);
+  const pick = picking();
+  if (!pick && (st.phase !== 'editing' || !st.tool)) return;
+  const moved = wheelStep(wheelPx(e).y);
+  if (!moved) return;
+  const dir = moved < 0 ? 1 : -1;
+  if (pick) {
+    stepElementLevel(dir);
     return;
   }
-  if (st.phase !== 'editing' || !st.tool) return;
   const o = st.options;
-  const dir = e.deltaY < 0 ? 1 : -1;
   const clamp = (v: number, [lo, hi]: [number, number]) => Math.max(lo, Math.min(hi, v));
   if (st.tool === 'pen') set({ options: { ...o, pen: { ...o.pen, lineWidth: clamp(o.pen.lineWidth + dir, PEN_RANGE) } } });
   else if (st.tool === 'mosaic' && o.mosaic.shape === 'brush') {
@@ -1163,7 +1571,8 @@ function onDoubleClick(e: React.MouseEvent) {
     engine.editText(hit.id);
     return;
   }
-  if (!st.tool && !hit && contains(st.selection, toPx(e))) void finish(st.session.intent === 'translate' ? 'copy' : intentAction(st.session.intent));
+  // 拼图时要用回车或「完成」：轮着点几个框很容易点成双击，一下就完成了
+  if (!st.tool && !hit && !st.multi && contains(st.selection, toPx(e))) void finish(st.session.intent === 'translate' ? 'copy' : intentAction(st.session.intent));
 }
 
 function onContextMenu(e: React.MouseEvent) {
@@ -1180,22 +1589,33 @@ function onContextMenu(e: React.MouseEvent) {
     engine.commitText();
     return;
   }
-  // 默认右键什么都不做；设置里可改成"直接退出"（微信）或"先取消选区、再右键才退出"（Snipaste）
-  const mode = st.session.settings.rightClick;
-  if (mode === 'none') return;
-  if (mode === 'cancelSelection' && st.selection) clearSelection();
-  else cancel();
+  // 默认右键什么都不做；设置里可改成"直接退出"（微信）或"先取消选区、再右键才退出"（Snipaste）。
+  // 录制中、录制准备里另算（见 recordGuard.ts）
+  const action = rightClickAction(st.session.settings.rightClick, { live: isLive(st.phase), recordPrep: st.recordPrep, selected: !!st.selection, collage: !!st.multi });
+  if (action === 'closeRecord') exitRecordPrep();
+  else if (action === 'leaveCollage') {
+    // 正画着、正拖着时按到右键：和 Esc 一样只取消这一下。这时退出拼图的话，左键还按着，
+    // 松手会按普通截图把画到一半的框当成选区（翻译的截图还会马上翻起来）
+    if (st.phase === 'pressing' || st.phase === 'selecting') cancelNewFrame();
+    else if (drag) cancelFrameDrag();
+    else leaveCollage();
+  } else if (action === 'clearSelection') clearSelection();
+  else if (action === 'exit') cancel();
 }
 
 // ───────────────────────── 键盘 ─────────────────────────
 
 function nudge(dx: number, dy: number, resize: boolean) {
-  const sel = get().selection;
+  const { selection: sel, shape, multi } = get();
   if (!sel) return;
-  const next = resize
-    ? clampRect({ ...sel, width: Math.max(1, sel.width + dx), height: Math.max(1, sel.height + dy) }, screenRect())
-    : clampMove({ ...sel, x: sel.x + dx, y: sel.y + dy }, screenRect());
-  setSelection(next);
+  if (multi) recordPick('nudge');
+  if (resize) {
+    setSelection(clampRect({ ...sel, width: Math.max(1, sel.width + dx), height: Math.max(1, sel.height + dy) }, screenRect()));
+    return;
+  }
+  const next = clampMove({ ...sel, x: sel.x + dx, y: sel.y + dy }, screenRect());
+  // 自由画的轮廓跟着平移，不能挪一下就变回矩形
+  setSelection(next, undefined, shape?.map((q) => ({ x: q.x + next.x - sel.x, y: q.y + next.y - sel.y })) ?? null);
 }
 
 function onKeyDown(e: KeyboardEvent) {
@@ -1222,17 +1642,20 @@ function onKeyDown(e: KeyboardEvent) {
 
   if (key === 'Escape') {
     e.preventDefault();
-    // 录制准备：先收起弹层，再停掉倒数，再放下画图工具，再按一次整个关掉（不退回截图）
     if (st.recordPrep) {
-      if (st.recordPanel) set({ recordPanel: null });
-      else if (st.countdown != null) cancelCountdown();
-      else if (st.tool) set({ tool: null });
-      else cancel();
+      if (e !== menuEscape) escapeRecordPrep();
       return;
     }
-    // 先收起二维码结果 / 选区面板，再取消选中的标注，再按一次才退出截图
+    if (e === menuEscape) return;
+    // 拼图时正画着、正拖着：只取消这一下
+    if (st.multi && (st.phase === 'pressing' || st.phase === 'selecting')) return cancelNewFrame();
+    if (st.multi && drag) return cancelFrameDrag();
+    if (st.multi && engine.draft) return engine.cancelDraft();
+    // 先收起二维码结果 / 选区面板，再取消选中的标注，再按一次才退出截图。拼图时中间多两层：放下工具、退出拼图
     if (st.codes || st.sizePanel || st.structured || st.toolbarGroup) set({ codes: null, sizePanel: false, structured: null, toolbarGroup: null });
     else if (engine.selected) engine.select(null);
+    else if (st.multi && st.tool) set({ tool: null });
+    else if (st.multi) leaveCollage();
     else cancel();
     return;
   }
@@ -1246,17 +1669,21 @@ function onKeyDown(e: KeyboardEvent) {
   }
   if (key === 'Enter') {
     e.preventDefault();
+    // 拼图时新框才画到一半：等松手
+    if (st.multi && st.phase !== 'editing') return;
     if (st.phase === 'detect' && st.hover) enterEditing(st.hover);
     if (get().selection) void finish(st.session.intent === 'translate' ? 'copy' : intentAction(st.session.intent));
     return;
   }
-  if ((key === 'Delete' || key === 'Backspace') && st.phase === 'editing' && engine.selected) {
+  if ((key === 'Delete' || key === 'Backspace') && st.phase === 'editing' && (engine.selected || st.multi)) {
     e.preventDefault();
-    engine.deleteSelected();
+    if (engine.selected) engine.deleteSelected();
+    else if (!drag) dropFrame();
     return;
   }
   if (ctrl && key.toLowerCase() === 'a') {
     e.preventDefault();
+    if (st.multi) return;
     enterEditing(screenRect());
     return;
   }
@@ -1277,7 +1704,7 @@ function onKeyDown(e: KeyboardEvent) {
 
   if (ctrl && key.toLowerCase() === 'z') {
     e.preventDefault();
-    engine.undo();
+    if (!drag) undo();
     return;
   }
   // 选中的标注调图层：⌘] 上移、⌘[ 下移，加 Shift 直接到最上 / 最下
@@ -1313,6 +1740,12 @@ function onKeyDown(e: KeyboardEvent) {
     nudge(dir[0] * step, dir[1] * step, ctrl);
     return;
   }
+  if (!ctrl && !e.altKey && key.toLowerCase() === 'b') {
+    e.preventDefault();
+    // 手里正拖着东西（框、标注）时不理，松手再说
+    if (!e.repeat && !drag && !engine.drawing && !engine.transforming) toggleCollage();
+    return;
+  }
   if (!ctrl && !e.altKey) {
     const tool = (Object.keys(TOOL_KEYS) as Tool[]).find((t) => TOOL_KEYS[t] === key.toUpperCase());
     if (tool) {
@@ -1336,15 +1769,6 @@ function onKeyDown(e: KeyboardEvent) {
 //
 // Chromium（Windows）扛得住原来的写法；WebKit（macOS）在 4K / 5K、高刷新率的屏上会掉帧。
 // 坐标都是物理像素换算过来的，正好落在设备像素上，四块拼缝处不会有亮线。
-
-/**
- * 拉伸用的底块边长（CSS 像素，和 capture.css 里 .cap-mask / .cap-edge--fill 的宽高一致）。
- * 不能是 1：150% 缩放下 1 个 CSS 像素是 1.5 个物理像素，底块被对齐成 2×2，拉伸之后整块大三分之一，
- * 遮罩和框线全部错位。100 在 125% / 150% / 175% 下都是整数个物理像素。
- */
-const STRETCH_BASE = 100;
-/** 把底块拉成 w×h（CSS 像素）的 scale 写法 */
-const stretch = (w: number, h: number) => `scale(${Math.max(0, w) / STRETCH_BASE}, ${Math.max(0, h) / STRETCH_BASE})`;
 
 /** 压暗遮罩。`hole` 是不压暗的那块（选区或悬停高亮的窗口），本屏局部物理坐标。 */
 function Mask({
@@ -1406,17 +1830,16 @@ function Mask({
 
 /**
  * 自由选区：外接矩形里、轮廓外面的部分也压暗（矩形外面已经由 Mask 压暗了），再沿轮廓描一圈框色。
- * 用一个盖住外接矩形的 SVG：矩形加轮廓按奇偶规则填充，正好填的是"矩形减轮廓"。
+ * 用 SVG 画：矩形加轮廓按奇偶规则填充，正好填的是"矩形减轮廓"。在整块屏的坐标里画，不按矩形摆位置：
+ * 摆在半个像素上时浏览器会把它挪到整像素，和 Mask 之间露出一条线。
  */
 function ShapeOutline({ shape, rect, s, opacity }: { shape: Point[]; rect: Rect; s: number; opacity: number }) {
-  const ox = rect.x;
-  const oy = rect.y;
-  const pts = shape.map((q) => `${((q.x - ox) / s).toFixed(1)},${((q.y - oy) / s).toFixed(1)}`).join(' L');
-  const w = rect.width / s;
-  const h = rect.height / s;
+  const pts = shape.map((q) => `${(q.x / s).toFixed(1)},${(q.y / s).toFixed(1)}`).join(' L');
+  const x = rect.x / s;
+  const y = rect.y / s;
   return (
-    <svg className="cap-shape" style={{ left: ox / s, top: oy / s, width: w, height: h }} viewBox={`0 0 ${w} ${h}`}>
-      {opacity > 0 && <path d={`M0,0 H${w} V${h} H0 Z M${pts} Z`} fill={`rgba(0,0,0,${opacity})`} fillRule="evenodd" />}
+    <svg className="cap-shape">
+      {opacity > 0 && <path d={`M${x},${y} H${x + rect.width / s} V${y + rect.height / s} H${x} Z M${pts} Z`} fill={`rgba(0,0,0,${opacity})`} fillRule="evenodd" />}
       <path d={`M${pts} Z`} className="cap-shape__line" />
     </svg>
   );
@@ -1424,6 +1847,8 @@ function ShapeOutline({ shape, rect, s, opacity }: { shape: Point[]; rect: Rect;
 
 /** 框外面那圈暗边的宽度（CSS 像素）。2x 屏上正好一个物理像素 */
 const HALO = 0.5;
+/** 拼图里没在调的框、单击会加进来的窗口：细一档的线，一眼看得出现在调的是哪个 */
+const THIN_FRAME = 1.5;
 
 /**
  * 选区框 / 悬停高亮框。`inside`：框画在矩形内侧（悬停高亮）；否则画在外侧，不遮住选区边缘的真实像素。
@@ -1548,13 +1973,27 @@ function FrameBox({
   );
 }
 
+/** 拼图里没在调的框：范围没变就不重画，拖别的框时这些一动不动 */
+const StillFrame = memo(FrameBox);
+
+/** 框的颜色和工具条的底差不多（识字、翻译的框默认是白的，浅色工具条也是白的）：完成按钮再用它，就看不出那是个按钮了 */
+function lostOnBar(color: string): boolean {
+  const hex = /^#([0-9a-f]{6})/i.exec(color)?.[1];
+  if (!hex) return false;
+  const rgb = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  return document.documentElement.dataset.theme === 'dark' ? Math.max(...rgb) < 72 : Math.min(...rgb) > 216;
+}
+
 /** 选区框样式 → CSS 变量（选区框、悬停框、拖柄共用）。 */
 function frameVars(f: FrameStyle | undefined): React.CSSProperties {
   const style = f ?? { color: 'accent', width: 3, style: 'solid', radius: 0, handles: 'bar' };
+  const accentDone = style.color === 'accent' || lostOnBar(style.color);
   return {
     '--cap-frame-color': style.color === 'accent' ? 'var(--cn-accent)' : style.color,
-    // 完成按钮用框的颜色当底色，上面的勾按底色深浅选黑或白
-    '--cap-frame-fg': style.color === 'accent' || readableOn(style.color) === 'white' ? '#fff' : 'rgba(0,0,0,0.85)',
+    // 完成按钮用框的颜色当底色。框是主题色时换成主色的实底：深色主题的主题色是给文字、图标用的亮蓝，压白勾看不清
+    '--cap-done-color': accentDone ? 'var(--cn-accent-solid)' : style.color,
+    // 上面的勾按底色深浅选黑或白
+    '--cap-frame-fg': accentDone || readableOn(style.color) === 'white' ? '#fff' : 'rgba(0,0,0,0.85)',
     '--cap-frame-width': `${style.width}px`,
     // 四角样式的角块也是实线画的
     '--cap-frame-style': style.style === 'corners' ? 'solid' : style.style,
@@ -1567,12 +2006,15 @@ function SizeHint({
   s,
   viewport,
   interactive,
+  onRemove,
 }: {
   rect: Rect;
   s: number;
   viewport: { width: number; height: number };
   /** 编辑态：点它打开选区面板 */
   interactive?: boolean;
+  /** 拼图里有好几个框时：后面多一个叉，去掉这一个 */
+  onRemove?: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const size = useElementSize(ref, { width: 90, height: 22 });
@@ -1595,6 +2037,20 @@ function SizeHint({
     >
       {ratio !== null && interactive && <Lock size={9} strokeWidth={2} className="cap-size__lock" aria-hidden />}
       {text}
+      {onRemove && (
+        <button
+          type="button"
+          className="cap-size__x"
+          title={i18n.t('capture.multi.remove')}
+          aria-label={i18n.t('capture.multi.remove')}
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemove();
+          }}
+        >
+          <X size={12} strokeWidth={2} />
+        </button>
+      )}
       {interactive && panel && session && (
         <div className={clsx('cap-panel-anchor', !below && 'cap-panel-anchor--above')}>
           <SelectionPanel
@@ -1602,7 +2058,10 @@ function SizeHint({
             bounds={screenRect()}
             monitor={MONITOR_ID}
             ratio={ratio}
-            onChange={(r) => setSelection(r)}
+            onChange={(r) => {
+              if (get().multi) recordPick('panel');
+              setSelection(r);
+            }}
             onRatio={(r) => set({ ratio: r })}
           />
         </div>
@@ -1656,7 +2115,7 @@ const HOLD_MS = 280;
 let originalPress: { at: number; was: boolean } | null = null;
 
 /** 原位翻译后浮在选区右上角的小条（左上角是尺寸提示）：译文 / 原文切换、复制译文、去掉译文 */
-function TranslationBar({ css }: { css: { x: number; y: number; width: number } }) {
+function TranslationBar({ css, viewport }: { css: { x: number; y: number; width: number }; viewport: { width: number } }) {
   const { t } = useTranslation();
   useEngineVersion(engine);
   const showOriginal = useOverlay((x) => x.showOriginal);
@@ -1664,8 +2123,10 @@ function TranslationBar({ css }: { css: { x: number; y: number; width: number } 
   const compare = useOverlay((x) => x.compare);
   const text = useOverlay((x) => x.translatedText);
   const ref = useRef<HTMLDivElement>(null);
-  const size = useElementSize(ref, { width: 220, height: 34 });
-  if (!engine.hasGroup(TRANSLATION_GROUP)) return null;
+  const shown = engine.hasGroup(TRANSLATION_GROUP);
+  // 有译文了条才出现：那时要重新量，不然一直按默认宽度摆，选区靠右时后两个按钮伸到屏幕外面
+  const size = useElementSize(ref, { width: 260, height: 34 }, [shown]);
+  if (!shown) return null;
   const setOriginal = (v: boolean) => {
     if (get().showOriginal === v) return;
     engine.setGroupHidden(TRANSLATION_GROUP, v);
@@ -1691,79 +2152,88 @@ function TranslationBar({ css }: { css: { x: number; y: number; width: number } 
       ref={ref}
       className="cap-trbar cn-glass"
       // left / top 定位，入场的 scale 才是以条自己为中心（见 InPlaceResult 的 StructuredBar）
-      style={{ left: Math.max(0, css.x + css.width - size.width), top: Math.max(0, css.y - size.height - 6) }}
+      style={{ left: besideSizeHint(css, size.width, viewport.width), top: Math.max(0, css.y - size.height - 6) }}
       onPointerDown={(e) => e.stopPropagation()}
     >
       <button type="button" className={showOriginal ? '' : 'is-on'} onClick={() => setOriginal(false)}>
         <Languages size={14} strokeWidth={1.75} />
         {t('capture.translated')}
       </button>
-      <button
-        type="button"
-        className={showOriginal ? 'is-on' : ''}
-        title={t('capture.originalTip')}
-        onPointerDown={originalDown}
-        onPointerUp={originalUp}
-        onPointerCancel={originalUp}
-        // 键盘（回车 / 空格）没有按下松开：直接切换
-        onClick={(e) => e.detail === 0 && setOriginal(!get().showOriginal)}
-      >
-        <Eye size={14} strokeWidth={1.75} />
-        {t('capture.original')}
-      </button>
+      <Tooltip content={t('capture.originalTip')} side="top">
+        <button
+          type="button"
+          className={showOriginal ? 'is-on' : ''}
+          onPointerDown={originalDown}
+          onPointerUp={originalUp}
+          onPointerCancel={originalUp}
+          // 键盘（回车 / 空格）没有按下松开：直接切换
+          onClick={(e) => e.detail === 0 && setOriginal(!get().showOriginal)}
+        >
+          <Eye size={14} strokeWidth={1.75} />
+          {t('capture.original')}
+        </button>
+      </Tooltip>
       {/* 默认鼠标在字上是选字；打开这个才能拖动译文挪位置（看原文时没有可挪的） */}
-      <button
-        type="button"
-        className={moveLabels && !showOriginal ? 'is-on' : ''}
-        title={t('capture.moveLabels')}
-        aria-pressed={moveLabels}
-        disabled={showOriginal}
-        onClick={() => {
-          engine.setGroupLocked(TRANSLATION_GROUP, moveLabels);
-          set({ moveLabels: !moveLabels });
-        }}
-      >
-        <Move size={14} strokeWidth={1.75} />
-      </button>
-      <button
-        type="button"
-        className={compare ? 'is-on' : ''}
-        title={t('capture.compareTip')}
-        aria-pressed={compare}
-        onClick={() => {
-          set({ compare: !compare });
-          // 记住：下次翻译按这次的开关来
-          void useSettingsStore
-            .getState()
-            .update((d) => void (d.translate.regionCompare = !compare))
-            .catch(() => {});
-        }}
-      >
-        <Columns2 size={14} strokeWidth={1.75} />
-      </button>
+      <Tooltip content={t('capture.moveLabels')} side="top">
+        <button
+          type="button"
+          className={moveLabels && !showOriginal ? 'is-on' : ''}
+          aria-label={t('capture.moveLabels')}
+          aria-pressed={moveLabels}
+          disabled={showOriginal}
+          onClick={() => {
+            engine.setGroupLocked(TRANSLATION_GROUP, moveLabels);
+            set({ moveLabels: !moveLabels });
+          }}
+        >
+          <Move size={14} strokeWidth={1.75} />
+        </button>
+      </Tooltip>
+      <Tooltip content={t('capture.compareTip')} side="top">
+        <button
+          type="button"
+          className={compare ? 'is-on' : ''}
+          aria-label={t('capture.compareTip')}
+          aria-pressed={compare}
+          onClick={() => {
+            set({ compare: !compare });
+            // 记住：下次翻译按这次的开关来
+            void useSettingsStore
+              .getState()
+              .update((d) => void (d.translate.regionCompare = !compare))
+              .catch(() => {});
+          }}
+        >
+          <Columns2 size={14} strokeWidth={1.75} />
+        </button>
+      </Tooltip>
       <span className="cap-trbar__sep" />
-      <button
-        type="button"
-        title={t('capture.copyTranslation')}
-        onClick={() =>
-          void capture
-            .writeText(text)
-            .then(() => notify.success(t('capture.translationCopied')))
-            .catch(notify.error)
-        }
-      >
-        <Copy size={14} strokeWidth={1.75} />
-      </button>
-      <button
-        type="button"
-        title={t('capture.removeTranslation')}
-        onClick={() => {
-          engine.removeGroup(TRANSLATION_GROUP);
-          set({ showOriginal: false, compare: false, moveLabels: false, translatedBlocks: [] });
-        }}
-      >
-        <X size={14} strokeWidth={1.75} />
-      </button>
+      <Tooltip content={t('capture.copyTranslation')} side="top">
+        <button
+          type="button"
+          aria-label={t('capture.copyTranslation')}
+          onClick={() =>
+            void capture
+              .writeText(text)
+              .then(() => notify.success(t('capture.translationCopied')))
+              .catch(notify.error)
+          }
+        >
+          <Copy size={14} strokeWidth={1.75} />
+        </button>
+      </Tooltip>
+      <Tooltip content={t('capture.removeTranslation')} side="top">
+        <button
+          type="button"
+          aria-label={t('capture.removeTranslation')}
+          onClick={() => {
+            engine.removeGroup(TRANSLATION_GROUP);
+            set({ showOriginal: false, compare: false, moveLabels: false, translatedBlocks: [] });
+          }}
+        >
+          <X size={14} strokeWidth={1.75} />
+        </button>
+      </Tooltip>
     </div>
   );
 }
@@ -1779,7 +2249,7 @@ function OriginalCompare({ rect, s, viewport }: { rect: Rect; s: number; viewpor
   const compare = useOverlay((x) => x.compare);
   const bitmapReady = useOverlay((x) => x.bitmapReady);
   const ref = useRef<HTMLCanvasElement>(null);
-  useEngineVersion(engine);
+  const version = useEngineVersion(engine);
   const on = compare && bitmapReady && engine.hasGroup(TRANSLATION_GROUP);
   useEffect(() => {
     const canvas = ref.current;
@@ -1788,7 +2258,12 @@ function OriginalCompare({ rect, s, viewport }: { rect: Rect; s: number; viewpor
     canvas.width = Math.max(1, Math.round(rect.width));
     canvas.height = Math.max(1, Math.round(rect.height));
     ctx.drawImage(bitmap, rect.x, rect.y, rect.width, rect.height, 0, 0, canvas.width, canvas.height);
-  }, [on, rect.x, rect.y, rect.width, rect.height]);
+    // 打过码的地方在对照图上也盖住：旁边摆着没打码的原图，打了等于没打。打码块加了、挪了、撤销了都跟着变（version）
+    ctx.save();
+    ctx.translate(-rect.x, -rect.y);
+    engine.drawMasks(ctx, { x: rect.x, y: rect.y, width: rect.width, height: rect.height });
+    ctx.restore();
+  }, [on, rect.x, rect.y, rect.width, rect.height, version]);
   if (!on) return null;
   const css = { x: rect.x / s, y: rect.y / s, width: rect.width / s, height: rect.height / s };
   const right = viewport.width - (css.x + css.width) - COMPARE_GAP - COMPARE_EDGE;
@@ -1890,8 +2365,18 @@ function selectedTranslationText(): string {
   return el?.closest('.cap-trtext') ? text : '';
 }
 
-/** 选区左上角留给尺寸提示的宽度（CSS 像素），够放下 "3840 × 2160" */
-const SIZE_HINT_ROOM = 96;
+/** 自动识别出来的码上的小图标。打码盖住的不出（和「识别二维码」一样）：盖住了又冒出一个能点开的图标，像是没盖住 */
+function AutoCodeBadges({ s, viewport }: { s: number; viewport: { width: number; height: number } }) {
+  const version = useEngineVersion(engine);
+  const autoCodes = useOverlay((x) => x.autoCodes);
+  const codes = useMemo(() => {
+    const masks = engine.maskedAreas(screenRect());
+    return masks.length ? autoCodes.filter((c) => !masks.some((m) => contains(m, { x: c.x + c.width / 2, y: c.y + c.height / 2 }))) : autoCodes;
+    // version：打码块加了、挪了、撤销了
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoCodes, version]);
+  return codes.length > 0 ? <CodeBadges codes={codes} s={s} viewport={viewport} onDone={cancel} /> : null;
+}
 
 /** 表格相关的界面元素角色（macOS 辅助功能、Windows UI Automation）：选区框住的正好是表格时直接认为有表格 */
 const TABLE_ROLES = new Set(['AXTable', 'AXGrid', 'AXOutline', 'Table', 'DataGrid']);
@@ -1903,11 +2388,15 @@ const TABLE_ROLES = new Set(['AXTable', 'AXGrid', 'AXOutline', 'Table', 'DataGri
 function useRecognizeHints(rect: Rect): { icon?: ActionIcon; hints: string[]; direct?: 'table' | 'formula' } {
   const autoCodes = useOverlay((x) => x.autoCodes);
   const hint = useOverlay((x) => x.structureHint);
+  const multi = useOverlay((x) => x.multi);
   return useMemo(() => {
-    const qr = autoCodes.some((c) => contains(rect, { x: c.x + c.width / 2, y: c.y + c.height / 2 }));
+    const qr = autoCodes.some((c) => {
+      const middle = { x: c.x + c.width / 2, y: c.y + c.height / 2 };
+      return multi ? inFrames(multi, middle) : contains(rect, middle);
+    });
     const hints = [...(qr ? ['qr'] : []), ...(hint ? [hint] : [])];
     return { icon: qr ? ACTION_ICONS.qr : hint ? ACTION_ICONS[hint] : undefined, hints, direct: qr ? undefined : (hint ?? undefined) };
-  }, [autoCodes, hint, rect]);
+  }, [autoCodes, hint, rect, multi]);
 }
 
 /** 选区停下来之后看看里面是表格还是公式：先看框住的界面元素是不是表格，再让后端看（格子线、分数线、数学符号） */
@@ -1915,8 +2404,10 @@ function useStructureDetection() {
   const selection = useOverlay((x) => x.selection);
   const phase = useOverlay((x) => x.phase);
   const session = useOverlay((x) => x.session);
+  // 拼图时不认表格、公式
+  const collage = useOverlay((x) => !!x.multi);
   useEffect(() => {
-    if (phase !== 'editing' || !selection || !session) {
+    if (phase !== 'editing' || !selection || !session || collage) {
       if (get().structureHint) set({ structureHint: null });
       return;
     }
@@ -1941,7 +2432,7 @@ function useStructureDetection() {
       stale = true;
       window.clearTimeout(timer);
     };
-  }, [selection, phase, session]);
+  }, [selection, phase, session, collage]);
 }
 
 function intersectArea(a: Rect, b: Rect): number {
@@ -1978,28 +2469,40 @@ function Toolbars({
   const scanning = useOverlay((x) => x.scanning);
   const options = useOverlay((x) => x.options);
   const pixelsReady = useOverlay((x) => x.pixelsReady);
-  const bitmapReady = useOverlay((x) => x.bitmapReady);
   const intent = useOverlay((x) => x.session?.intent ?? 'normal');
   const hasStructured = useOverlay((x) => !!x.structured);
+  const multi = useOverlay((x) => x.multi);
+  const collage = !!multi;
   const redacting = useRedactBusy();
   const barRef = useRef<HTMLDivElement>(null);
   const subRef = useRef<HTMLDivElement>(null);
   const bar = useElementSize(barRef, { width: 540, height: 40 });
   const picked0 = engine.selectedAnnotation;
   const hasSub = !!(tool ?? (picked0 ? toolOf(picked0) : null));
-  const sub = useElementSize(subRef, { width: 300, height: 40 }, [hasSub]);
-  const intentRef = useRef<HTMLDivElement>(null);
-  const intentSize = useElementSize(intentRef, { width: 170, height: 26 });
   const openGroup = useOverlay((x) => x.toolbarGroup);
+  // 展开按钮组时二级条先让开，收起后是新的一条，要重新量：不然宽度一直是 0，二级条歪到按钮右边去
+  const sub = useElementSize(subRef, { width: 300, height: 40 }, [hasSub, openGroup]);
+  const showIntent = intent !== 'normal' && !engine.hasGroup(TRANSLATION_GROUP) && !hasStructured && !collage;
+  const intentRef = useRef<HTMLDivElement>(null);
+  // 去掉译文、退出拼图后它是重新出来的，也要重新量
+  const intentSize = useElementSize(intentRef, { width: 170, height: 26 }, [showIntent]);
   const groupRef = useRef<HTMLDivElement>(null);
   const groupSize = useElementSize(groupRef, { width: 240, height: 40 }, [openGroup]);
   const recognize = useRecognizeHints(rect);
+  // 拼图时画新框、拖框：工具条（固定在屏幕底下）和它上面那条先让开。只是看不见、点不到，不卸掉，不然拖到的位置就丢了
+  const away = useOverlay((x) => !!x.multi && (x.phase === 'selecting' || x.frameDragging));
+  const canUndoPick = useOverlay((x) => x.pickHistory.length > 0);
+  const look = useSettings()?.capture.collage ?? get().session?.settings.collage;
+  const clickable = useOverlay((x) => !isTextIntent(x.session?.intent) && x.session?.settings.detectWindows !== false);
+  const collageRef = useRef<HTMLDivElement>(null);
+  const collageSize = useElementSize(collageRef, { width: 520, height: 40 }, [collage, hasSub, openGroup]);
 
   const css = { x: rect.x / s, y: rect.y / s, width: rect.width / s, height: rect.height / s };
   // 用户拖过工具条：就停在拖到的地方（不再跟着选区走），换一次截图才回到自动摆放
   const sessionId = useOverlay((x) => x.session?.sessionId ?? 0);
   const [moved, setMoved] = useState<{ x: number; y: number; session: number } | null>(null);
-  const auto = placeToolbar(css, bar, viewport);
+  const docked = dockToolbar(bar, viewport);
+  const auto = collage ? { ...docked, inside: false } : placeToolbar(css, bar, viewport);
   const pos =
     moved && moved.session === sessionId
       ? {
@@ -2025,7 +2528,8 @@ function Toolbars({
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
   }).current;
-  const above = !pos.inside && pos.y < css.y;
+  // 二级条放在工具条外侧。拼图时工具条在屏幕底下，都往上放（拖到顶上去了才往下）
+  const above = collage ? pos.y >= 48 : !pos.inside && pos.y < css.y;
 
   let subY = above ? pos.y - 4 - sub.height : pos.y + bar.height + 4;
   if (subY + sub.height > viewport.height || subY < 0) subY = above ? pos.y + bar.height + 4 : pos.y - 4 - sub.height;
@@ -2036,8 +2540,9 @@ function Toolbars({
   if (groupY + groupSize.height > viewport.height || groupY < 0) groupY = above ? pos.y + bar.height + 4 : pos.y - 4 - groupSize.height;
   const groupX = Math.max(4, Math.min(pos.x + (groupAnchor ?? bar.width / 2) - groupSize.width / 2, viewport.width - groupSize.width - 4));
 
-  // 长截图入口只在这块屏的选区足够大时有意义；模糊需要位图到位
-  const blurPending = tool === 'mosaic' && options.mosaic.mode === 'blur' && !bitmapReady;
+  const collageX = Math.max(4, Math.min(pos.x + bar.width / 2 - collageSize.width / 2, viewport.width - collageSize.width - 4));
+  const collageY = above ? pos.y - 4 - collageSize.height : pos.y + bar.height + 4;
+
   // 选中了已有标注：二级工具条显示它的样式，改了直接作用到它身上
   const picked = engine.selectedAnnotation;
   const pickedTool = picked ? toolOf(picked) : null;
@@ -2051,7 +2556,7 @@ function Toolbars({
   // 工具条本身只在内容真的变了（换工具、撤销栈、按钮顺序、能不能点）时才重画 —— 165Hz 的屏上每帧只有 6ms，
   // 每动一下都把整条工具条重画一遍是拖动时最大的一笔开销。
   const barClass = clsx(pos.inside && 'cap-toolbar--inside');
-  const canUndo = engine.canUndo;
+  const canUndo = engine.canUndo || canUndoPick;
   const pickTool = (next: Tool | null) => {
     if (engine.text) engine.commitText();
     engine.select(null);
@@ -2062,9 +2567,12 @@ function Toolbars({
   const groupDirect = recognize.direct
     ? { recognize: { action: recognize.direct, label: t('capture.structured.directTip', { name: t(`actions.${recognize.direct}`) }) } }
     : undefined;
-  // 自动打码在识字：按钮转圈，再点一下取消；马赛克要等画面像素到位才画得出来
-  const busyActions = redacting ? { redact: t('redact.busy') } : undefined;
-  const disabledActions = { translate: translating, qr: scanning, redact: !pixelsReady && !redacting };
+  // 长截图、录制、表格、公式要一整块矩形，拼图时用不了
+  const disabledActions = { translate: translating, qr: scanning, table: collage, formula: collage, longshot: collage, record: collage };
+  // 截图时按识字、长截图的全局快捷键就是对这个选区做（见 capture-hotkey），提示上写用户现在设的键
+  const ocrKey = useSettings()?.hotkeys.ocr ?? '';
+  const longshotKey = useSettings()?.hotkeys.longshot ?? '';
+  const hotkeys = { ocr: accelLabel(ocrKey), longshot: accelLabel(longshotKey) };
   const toolbar = useMemo(
     () => (
       <Toolbar
@@ -2079,21 +2587,37 @@ function Toolbars({
         groupHints={groupHints}
         groupDirect={groupDirect}
         canUndo={canUndo}
-        onUndo={() => engine.undo()}
+        onUndo={undo}
         tools={tools}
         hidden={hidden}
         actions={[mid?.length ? mid : MID_ACTIONS, order?.length ? order : TAIL_ACTIONS]}
         onAction={onAction}
         disabledTools={{ mosaic: !pixelsReady }}
         disabledActions={disabledActions}
-        busyActions={busyActions}
+        activeAction={collage ? 'collage' : null}
+        redacting={redacting}
+        hotkeys={hotkeys}
+        maxWidth={viewport.width}
         onDragStart={dragBar}
       />
     ),
     // version：撤销栈、选中的标注变了工具条上的状态可能跟着变
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [barClass, tool, canUndo, tools, mid, order, groups, openGroup, recognize.icon, recognize.hints.length, recognize.direct, pixelsReady, translating, scanning, redacting, version],
+    [barClass, tool, canUndo, tools, mid, order, groups, openGroup, recognize.icon, recognize.hints.length, recognize.direct, pixelsReady, translating, scanning, redacting, ocrKey, longshotKey, collage, version, viewport.width],
   );
+  // 进出拼图时工具条要挪到屏幕底下 / 挪回选区旁边：滑过去，看得出它去了哪。别的时候跟着选区走，不能有过渡
+  const wasCollage = useRef(collage);
+  useLayoutEffect(() => {
+    const el = barRef.current;
+    if (!el || wasCollage.current === collage) return;
+    wasCollage.current = collage;
+    el.dataset.glide = '';
+    const timer = window.setTimeout(() => delete el.dataset.glide, 260);
+    return () => {
+      window.clearTimeout(timer);
+      delete el.dataset.glide;
+    };
+  }, [collage]);
   // 位置：重画之后、上屏之前写上去（重画不会动这个内联样式，但第一次出现时要有）
   useLayoutEffect(() => {
     const el = barRef.current;
@@ -2104,7 +2628,7 @@ function Toolbars({
     el.style.setProperty('--gy', `${pos.y}px`);
   });
   return (
-    <>
+    <div className="cap-bars" data-docked={collage || undefined} data-low={(!collage && overToast(pos.y, bar.height, viewport.height)) || undefined} data-away={away || undefined}>
       {toolbar}
       {group && (
         <GroupBar
@@ -2115,7 +2639,8 @@ function Toolbars({
           hidden={hidden}
           hints={recognize.hints}
           disabledActions={disabledActions}
-          busyActions={busyActions}
+          activeAction={collage ? 'collage' : null}
+          redacting={redacting}
           disabledTools={{ mosaic: !pixelsReady }}
           onTool={pickTool}
           onAction={onAction}
@@ -2129,29 +2654,47 @@ function Toolbars({
           tool={subTool}
           options={subOptions}
           onChange={(o) => {
-            if (picked && pickedTool) engine.applyOptions(o);
+            // 选着一块框选的打码时点「涂抹」：是要接着涂，不是改这一块
+            if (pickedTool === 'mosaic' && o.mosaic.shape === 'brush') pickTool('mosaic');
+            else if (picked && pickedTool) engine.applyOptions(o);
             set({ options: o });
           }}
+          redact={{ busy: redacting, disabled: !pixelsReady && !redacting, onRun: () => void autoRedact() }}
           onSaveTemplate={saveCurrentTemplate}
         />
       )}
-      <TranslationBar css={css} />
+      {multi && look && !subTool && !group && (
+        <CollageBar
+          ref={collageRef}
+          style={{ transform: `translate(${collageX}px, ${collageY}px)`, ...glassAt(collageX, collageY) }}
+          frames={multi.frames}
+          s={s}
+          look={look}
+          clickable={clickable}
+          onLook={(patch) =>
+            void useSettingsStore
+              .getState()
+              .update((d) => void Object.assign(d.capture.collage, patch))
+              .catch(notify.error)
+          }
+        />
+      )}
+      <TranslationBar css={css} viewport={viewport} />
       <OriginalCompare rect={rect} s={s} viewport={viewport} />
       <TranslateLoading s={s} />
-      {intent !== 'normal' && !engine.hasGroup(TRANSLATION_GROUP) && !hasStructured && (
+      {showIntent && (
         // 选区左上角是尺寸提示，这条提示靠右上角放；选区太窄就排在尺寸提示右边，不压在它上面
         <div
           ref={intentRef}
           className="cap-intent cn-glass-thin"
           style={{
-            transform: `translate(${Math.max(0, Math.min(Math.max(css.x + SIZE_HINT_ROOM, css.x + css.width - intentSize.width), viewport.width - intentSize.width))}px, ${Math.max(0, css.y - 6 - intentSize.height)}px)`,
+            transform: `translate(${besideSizeHint(css, intentSize.width, viewport.width)}px, ${Math.max(0, css.y - 6 - intentSize.height)}px)`,
           }}
         >
           {t(`capture.intent.${intent}`)}
         </div>
       )}
-      {blurPending && <div className="cap-intent cn-glass-thin">{t('capture.preparing')}</div>}
-    </>
+    </div>
   );
 }
 
@@ -2167,8 +2710,9 @@ export default function CaptureView() {
   const recordQuiet = useOverlay((x) => x.recordQuiet);
   const recordGo = useOverlay((x) => x.recordGo);
   const glass = useOverlay((x) => x.glass);
-  const autoCodes = useOverlay((x) => x.autoCodes);
   const shape = useOverlay((x) => x.shape);
+  const multi = useOverlay((x) => x.multi);
+  const collageSettings = useSettings()?.capture.collage;
   useStructureDetection();
   const hover = useOverlay((x) => x.hover);
   const cursorStyle = useOverlay((x) => x.cursorStyle);
@@ -2210,18 +2754,20 @@ export default function CaptureView() {
       on('longshot-state', (p) => {
         if (!p.active) return;
         if (p.monitorId === MONITOR_ID) {
-          set({ phase: 'longshot', selection: p.rect, tool: null, longshot: null });
+          set({ phase: 'longshot', selection: p.rect, multi: null, tool: null, longshot: null });
           engine.reset();
         } else set({ phase: 'longshot-other' });
       }),
       on('longshot-progress', (p) => set({ longshot: p })),
       on('gif-state', (p) => {
         if (!p.active) {
+          // 录制中开的截图和录制前后脚结束：截图那次的会话已经收掉了，准备要用的是录制的
+          if (p.prep && !get().session && recordingSession) set({ session: recordingSession });
           recordingSession = null;
           // 录完回到录制准备：录制框留着（Rust 已经把遮罩换回准备时的穿透），接着录 / 打开文件夹 / Esc 关掉
           if (p.prep && get().session) {
             if (p.monitorId === MONITOR_ID) {
-              set({ phase: 'editing', selection: p.rect, gif: null, recordPrep: true, recordQuiet: true, recordGo: false, countdown: null, recordPanel: null });
+              set({ phase: 'editing', selection: p.rect, gif: null, recordPrep: true, recordQuiet: true, recordGo: false, countdown: null, recordPanel: null, recordSwitchedAt: performance.now() });
             } else set({ phase: 'passive', recordQuiet: true });
           }
           return;
@@ -2230,8 +2776,21 @@ export default function CaptureView() {
         if (!get().session && recordingSession) set({ session: recordingSession });
         recordingSession = null;
         if (p.monitorId === MONITOR_ID) {
-          // 准备时画的演示标注、选着的演示工具都留着（录进去）
-          set({ phase: 'gif', selection: p.rect, gif: null, recordPrep: false, recordGo: false, countdown: null, recordPanel: null });
+          // 准备时画的演示标注、选着的演示工具都留着（录进去）。
+          // 不压暗要重新记上：录制中开的截图把它清掉了，截完回来选区外面会一直黑着。
+          // 摄像头框已经撤了：点了开始之后检测才回来的，别留着"摆位置"，录完回来它会拦住那一块的鼠标
+          set({
+            phase: 'gif',
+            selection: p.rect,
+            gif: null,
+            recordPrep: false,
+            recordQuiet: true,
+            recordGo: false,
+            countdown: null,
+            recordPanel: null,
+            cameraPlacing: false,
+            recordSwitchedAt: performance.now(),
+          });
         } else set({ phase: 'gif-other' });
       }),
       on('gif-progress', (p) => set({ gif: p })),
@@ -2239,23 +2798,27 @@ export default function CaptureView() {
       on('record-prep', (p) => {
         if (p.monitorId !== MONITOR_ID) set({ recordQuiet: p.active });
       }),
+      on('record-prep-esc', (p) => onForwardedEsc(p.seq, p.foreground)),
+      on('record-prep-start', (p) => onForwardedStart(p.seq)),
+      on('record-camera', (ok) => {
+        if (!ok) set({ cameraState: 'off' });
+      }),
       on('capture-hotkey', (intent) => {
-        // 录 GIF 时再按一次截图热键 = 录完
-        if (get().phase === 'gif') {
-          void gif.finish();
-          return;
-        }
-        // 遮罩打开时按 F2/F3：对当前选区直接长截图/识字（全局热键先被系统截走了，由 Rust 转发过来）
+        // 录制中按热键由 Rust 直接开一次截图，不会转过来；转来的是换界面那一瞬间的，这里不理，更不能停掉录制
+        if (get().phase === 'gif') return;
+        // 遮罩打开时按 F2/F3：对当前选区直接长截图/识字（全局热键先被系统截走了，由 Rust 转发过来）。拼图时长截图做不了，finish 里会说
         if (intent !== 'normal' && get().phase === 'editing') void finish(intent);
       }),
     ];
     // 页面加载晚于热键时补上会话
     void startSession();
     const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener('keydown', onPrepEscape, true);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', onResize);
     return () => {
       for (const u of unsubs) void u.then((fn) => fn());
+      window.removeEventListener('keydown', onPrepEscape, true);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResize);
     };
@@ -2284,6 +2847,11 @@ export default function CaptureView() {
   const frameSolid = (frame?.style ?? 'solid') === 'solid';
   const frameCorners = frame?.style === 'corners';
   const cfg = session?.settings;
+  // 拼图时按下、画新框也还在编辑态里：工具条、标注这些不能卸掉
+  const editing = phase === 'editing' || (!!multi && (phase === 'pressing' || phase === 'selecting'));
+  // 圆角只是框的样子，几个框挨着、叠着时四个角没法都补上，拼图时一律直角
+  const corner = multi ? 0 : radius;
+  const look = collageSettings ?? cfg?.collage;
   const pw = session?.monitor.bounds.width ?? 1;
   const ph = session?.monitor.bounds.height ?? 1;
 
@@ -2306,36 +2874,68 @@ export default function CaptureView() {
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onPointerCancel={onPointerCancel}
       onDoubleClick={onDoubleClick}
       onContextMenu={onContextMenu}
     >
-      {showMask && <Mask hole={hole} s={s} radius={radius} opacity={opacity} viewport={viewport} />}
+      {showMask &&
+        (multi ? (
+          <MultiMask frames={multi.frames} s={s} opacity={opacity} viewport={viewport} look={multi.frames.length > 1 && look ? look : null} />
+        ) : (
+          <Mask hole={hole} s={s} radius={radius} opacity={opacity} viewport={viewport} />
+        ))}
       <canvas ref={committed} className="cap-canvas" width={pw} height={ph} />
       <canvas ref={drafting} className="cap-canvas" width={pw} height={ph} />
 
-      {(phase === 'detect' || phase === 'pressing') && hover && (
+      {!multi && (phase === 'detect' || phase === 'pressing') && hover && (
         <>
           <FrameBox rect={hover} s={s} width={frameWidth + 0.5} radius={radius} solid={frameSolid} corners={frameCorners} inside />
           <SizeHint rect={hover} s={s} viewport={viewport} />
         </>
       )}
-      {(phase === 'selecting' || phase === 'editing') && selection && (
+      {/* 拼图时单击会加进来的那个窗口：只描一圈细虚线，不提亮 —— 亮着的才是已经框住的 */}
+      {multi && hover && (phase === 'editing' || phase === 'pressing') && (
+        <div className="cap-candidate">
+          <FrameBox rect={hover} s={s} width={2} radius={0} solid={false} inside />
+        </div>
+      )}
+      {multi && multi.frames.length > 1 && (
+        <div className="cap-others" style={{ '--cap-frame-width': `${THIN_FRAME}px` } as React.CSSProperties}>
+          {multi.frames.map((f) =>
+            f.id === multi.active ? null : f.shape ? (
+              <ShapeOutline key={f.id} shape={f.shape} rect={f.rect} s={s} opacity={0} />
+            ) : (
+              <StillFrame key={f.id} rect={f.rect} s={s} width={THIN_FRAME} radius={0} solid />
+            ),
+          )}
+        </div>
+      )}
+      {(phase === 'selecting' || editing) && selection && (
         <>
           {shape ? (
-            <ShapeOutline shape={shape} rect={selection} s={s} opacity={opacity} />
+            // 拼图时轮廓外面由 MultiMask 压暗，这里只描线
+            <ShapeOutline shape={shape} rect={selection} s={s} opacity={multi ? 0 : opacity} />
           ) : (
-            <FrameBox rect={selection} s={s} width={frameWidth} radius={radius} solid={frameSolid} corners={frameCorners} />
+            <FrameBox rect={selection} s={s} width={frameWidth} radius={corner} solid={frameSolid} corners={frameCorners} />
           )}
           {/* 拖柄从开始拖选区就跟着显示，不是松手才冒出来。四角样式的框本身就是四个角，不再叠拖柄 */}
           {!frameCorners && !engine.drawing && !shape && (
-            <Handles rect={selection} s={s} radius={radius} kind={recordPrep ? (cfg?.recordHandles ?? 'halfBar') : (frame?.handles ?? 'bar')} />
+            <Handles rect={selection} s={s} radius={corner} kind={recordPrep ? (cfg?.recordHandles ?? 'halfBar') : (frame?.handles ?? 'bar')} />
           )}
-          <SizeHint rect={selection} s={s} viewport={viewport} interactive={phase === 'editing'} />
+          <SizeHint
+            rect={selection}
+            s={s}
+            viewport={viewport}
+            interactive={phase === 'editing'}
+            onRemove={phase === 'editing' && multi && multi.frames.length > 1 ? dropFrame : undefined}
+          />
         </>
       )}
-      {phase === 'editing' && selection && (
+      {editing && selection && (
         <>
           <TranslationTextLayer s={s} />
+          {/* 排在工具条前面：码正好在工具条底下时，小图标不能盖住按钮。录制准备时画面是活的、鼠标穿过去，图标点不到，不出 */}
+          {!recordPrep && !codes && !multi && !tool && <AutoCodeBadges s={s} viewport={viewport} />}
           <div className="cap-text-layer">
             <SelectionOverlay engine={engine} displayScale={s} />
             <TextEditor engine={engine} displayScale={s} />
@@ -2354,10 +2954,10 @@ export default function CaptureView() {
                 engine={engine}
                 onStart={startRecording}
                 onCancelCountdown={cancelCountdown}
-                onExit={cancel}
+                onExit={exitRecordPrep}
               />
-              <MoveHandle rect={selection} s={s} viewport={viewport} live={false} />
-              {!recordGo && <RecordHints rect={selection} s={s} />}
+              <MoveHandle rect={selection} s={s} viewport={viewport} />
+              {!recordGo && <RecordHints rect={selection} s={s} viewport={viewport} />}
               {!recordGo && <CameraFrame rect={selection} s={s} />}
               <Countdown rect={selection} s={s} />
             </>
@@ -2370,6 +2970,8 @@ export default function CaptureView() {
               hidden={[
                 ...(cfg?.toolbarHidden ?? []),
                 ...(session?.recording ? ['record', 'longshot'] : []),
+                // 长截图的热键发起的截图只框一块去滚，没有拼图的事
+                ...(session?.intent === 'longshot' ? ['collage'] : []),
                 // 没设置上传接口：上传按钮不放出来（点了也只能提示去设置）
                 ...(cfg?.upload?.endpoint?.trim() ? [] : ['upload']),
               ]}
@@ -2380,11 +2982,9 @@ export default function CaptureView() {
           )}
         </>
       )}
-      {autoCodes.length > 0 && !codes && (phase === 'detect' || (phase === 'editing' && !tool)) && (
-        <CodeBadges codes={autoCodes} s={s} viewport={viewport} onDone={cancel} />
-      )}
+      {phase === 'detect' && <AutoCodeBadges s={s} viewport={viewport} />}
       {phase === 'editing' && selection && codes && (
-        <CodeResults codes={codes} selection={selection} s={s} viewport={viewport} onClose={() => set({ codes: null })} onDone={cancel} />
+        <CodeResults codes={codes} selection={multi ? unionOf(multi.frames) : selection} s={s} viewport={viewport} onClose={() => set({ codes: null })} onDone={cancel} />
       )}
       {phase === 'editing' && selection && structured && <StructuredResultLayer state={structured} selection={selection} s={s} viewport={viewport} />}
       {phase === 'longshot' && selection && <LongshotUI rect={selection} s={s} viewport={viewport} />}
@@ -2392,7 +2992,7 @@ export default function CaptureView() {
         <>
           <GifUI rect={selection} s={s} />
           <RecordToolbar rect={selection} s={s} viewport={viewport} live engine={engine} onStart={() => {}} onCancelCountdown={() => {}} onExit={() => void gif.cancel()} />
-          <MoveHandle rect={selection} s={s} viewport={viewport} live />
+          <MoveHandle rect={selection} s={s} viewport={viewport} />
           <KeyHud rect={selection} s={s} />
           <LiveDrawRegion s={s} viewport={viewport} report={(id, r) => setRegion(id, r, s)} />
           <LiveCapturable engine={engine} />

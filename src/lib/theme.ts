@@ -35,6 +35,11 @@ export async function initTheme(): Promise<void> {
   }).catch(() => undefined);
 }
 
+/** 现在的主色（#RRGGBB，深浅色不一样）：给取色弹层当起点用，它只认十六进制，认不得 var(--cn-accent) */
+export function accentHex(): string {
+  return getComputedStyle(document.documentElement).getPropertyValue('--cn-accent').trim().toUpperCase();
+}
+
 export function currentVisuals(): VisualCapabilities | null {
   return visuals;
 }

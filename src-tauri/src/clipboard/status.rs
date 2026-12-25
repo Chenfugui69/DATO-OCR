@@ -23,8 +23,8 @@ static PAUSE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 顺序粘贴：还没粘的几条（剪贴板记录 ID，按要粘的顺序）
 static QUEUE: Mutex<VecDeque<i64>> = Mutex::new(VecDeque::new());
 /// 同一时间只粘一条：连着快按几下热键时，前一条的"写剪贴板 → 模拟粘贴"做完才轮到下一条，
-/// 不然两条交错，目标程序可能读到的都是后一条
-static PASTING: Mutex<()> = Mutex::new(());
+/// 不然两条交错，目标程序可能读到的都是后一条。一个一个贴（`one_by_one`）的时候也拿着它
+pub(super) static PASTING: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

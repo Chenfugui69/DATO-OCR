@@ -1,13 +1,16 @@
-// AI 设置顶上的新手教程：没用过 AI 接口的人不知道"模型""token""密钥"是什么，也不知道去哪弄。
+// AI 设置里的新手教程：没用过 AI 接口的人不知道"模型""token""密钥"是什么，也不知道去哪弄。
 // 这里只讲怎么做（去智谱开放平台注册、拿密钥、回来填上），每一步带能直接点开的网页链接，操作让用户自己来。
-// 还没添加任何 AI 服务时默认展开，加过之后收成一行，想看再点开。
+// 平时不占页面：点「服务」右边的「教程」、或者还没有服务时的「免费开通教程」打开。
 
-import { BookOpen, ChevronDown, ExternalLink } from 'lucide-react';
-import { Fragment, useState, type ReactNode } from 'react';
+import { ExternalLink, Plus } from 'lucide-react';
+import { Fragment, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { system } from '@/lib/ipc';
 import { notify } from '@/ui/overlays';
+
+import { AI_PRESETS } from './aiPresets';
+import { SettingsDialog } from './settingsParts';
 
 /** 注册 / 登录，登录完直接到 API Keys 页面 */
 const REGISTER_URL = 'https://bigmodel.cn/login?redirect=%2Fapikey%2Fplatform';
@@ -30,58 +33,49 @@ function Link({ href, children }: { href: string; children?: ReactNode }) {
       }}
     >
       {children}
-      <ExternalLink size={11} strokeWidth={2} />
+      <ExternalLink size={12} strokeWidth={2} />
     </a>
   );
 }
 
-export function AiGuide({ hasProvider }: { hasProvider: boolean }) {
+/** `onAdd`：第三步直接点就加一个智谱服务、打开填密钥的弹窗，不用回去找菜单 */
+export function AiGuideDialog({ onClose, onAdd, returnTo }: { onClose: () => void; onAdd: () => void; returnTo?: () => HTMLElement | null | undefined }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(!hasProvider);
   const code = (s: string) => <code className="ai-guide__code cn-selectable">{s}</code>;
+  const names = { text: code('glm-4.7-flash'), vision: code('glm-4.6v-flash') };
+  const steps: { title: string; body: ReactNode; link: ReactNode }[] = [
+    { title: t('settings.ai.guide.s1'), body: t('settings.ai.guide.s1d'), link: <Link href={REGISTER_URL}>{t('settings.ai.guide.s1link')}</Link> },
+    { title: t('settings.ai.guide.s2'), body: t('settings.ai.guide.s2d'), link: <Link href={API_KEYS_URL}>{t('settings.ai.guide.s2link')}</Link> },
+    {
+      title: t('settings.ai.guide.s3'),
+      body: fill(t('settings.ai.guide.s3d'), { url: code(AI_PRESETS.find((p) => p.brand === 'glm')!.baseUrl) }),
+      link: (
+        <button type="button" className="ai-guide__link" onClick={onAdd}>
+          <Plus size={12} strokeWidth={2.5} />
+          {t('settings.ai.guide.s3link')}
+        </button>
+      ),
+    },
+    { title: t('settings.ai.guide.s4'), body: fill(t('settings.ai.guide.s4d'), names), link: null },
+    { title: t('settings.ai.guide.s5'), body: fill(t('settings.ai.guide.s5d'), names), link: null },
+  ];
   return (
-    <div className="ai-guide" data-open={open || undefined}>
-      <button type="button" className="ai-guide__head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <BookOpen size={15} strokeWidth={1.75} />
-        <span className="ai-guide__title">{t('settings.ai.guide.title')}</span>
-        <span className="ai-guide__sub">{t('settings.ai.guide.sub')}</span>
-        <ChevronDown size={14} className="ai-guide__chev" />
-      </button>
-      {open && (
-        <div className="ai-guide__body">
-          <p className="ai-guide__intro">{t('settings.ai.guide.intro')}</p>
-          <ol className="ai-guide__steps">
-            <li>
-              <b>{t('settings.ai.guide.s1')}</b>
-              <span>
-                {t('settings.ai.guide.s1d')} <Link href={REGISTER_URL}>{t('settings.ai.guide.s1link')}</Link>
-              </span>
-            </li>
-            <li>
-              <b>{t('settings.ai.guide.s2')}</b>
-              <span>
-                {t('settings.ai.guide.s2d')} <Link href={API_KEYS_URL}>{t('settings.ai.guide.s2link')}</Link>
-              </span>
-            </li>
-            <li>
-              <b>{t('settings.ai.guide.s3')}</b>
-              <span>{fill(t('settings.ai.guide.s3d'), { url: code('https://open.bigmodel.cn/api/paas/v4') })}</span>
-            </li>
-            <li>
-              <b>{t('settings.ai.guide.s4')}</b>
-              <span>{fill(t('settings.ai.guide.s4d'), { text: code('glm-4.7-flash'), vision: code('glm-4.6v-flash') })}</span>
-            </li>
-            <li>
-              <b>{t('settings.ai.guide.s5')}</b>
-              <span>{fill(t('settings.ai.guide.s5d'), { text: code('glm-4.7-flash'), vision: code('glm-4.6v-flash') })}</span>
-            </li>
-          </ol>
-          <p className="ai-guide__more">
-            {t('settings.ai.guide.more')} <Link href={PRICING_URL}>{t('settings.ai.guide.pricing')}</Link>
-            <Link href={DOCS_URL}>{t('settings.ai.guide.docs')}</Link>
-          </p>
-        </div>
-      )}
-    </div>
+    <SettingsDialog open onClose={onClose} title={t('settings.ai.guide.title')} returnTo={returnTo}>
+      <p className="ai-guide__intro">{t('settings.ai.guide.intro')}</p>
+      <ol className="ai-guide__steps">
+        {steps.map((s) => (
+          <li key={s.title}>
+            <b>{s.title}</b>
+            <span>
+              {s.body} {s.link}
+            </span>
+          </li>
+        ))}
+      </ol>
+      <p className="ai-guide__more">
+        {t('settings.ai.guide.more')} <Link href={PRICING_URL}>{t('settings.ai.guide.pricing')}</Link>
+        <Link href={DOCS_URL}>{t('settings.ai.guide.docs')}</Link>
+      </p>
+    </SettingsDialog>
   );
 }

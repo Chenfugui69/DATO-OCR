@@ -26,7 +26,12 @@ const RELEASE_AFTER: &[(&str, Duration)] = &[
         Duration::from_secs(300),
     ),
     (crate::ocr::WINDOW, Duration::from_secs(120)),
+    (crate::code_hint::WINDOW, Duration::from_secs(120)),
 ];
+
+/// 划词面板里还留着对话（聊过，或者有没发出去的字和图）时多留一会儿：半小时内又划同一段，要能回到原样。
+/// 比页面自己算的半小时长一点，由页面先收拾（放掉图、存好历史）再轮到这里
+const RELEASE_CHAT_AFTER: Duration = Duration::from_secs(1860);
 
 /// 巡检间隔
 const SWEEP_EVERY: Duration = Duration::from_secs(10);
@@ -125,6 +130,18 @@ where
     });
 }
 
+/// 马上可能要用这个窗口：不在就先建好等着，不显示；在的话重新开始算闲置时间，免得正要用时被巡检销毁。
+/// 之后照常走 `when_ready`（还没加载完它会等）。**只能在 UI 线程调用**
+pub fn warm(app: &AppHandle, label: &str, create: fn(&AppHandle)) {
+    if let Some(hidden) = HIDDEN_SINCE.lock().as_mut() {
+        hidden.remove(label);
+    }
+    if app.get_webview_window(label).is_none() {
+        create(app);
+        tracing::debug!(label, "窗口提前建好等着");
+    }
+}
+
 /// 后台巡检：藏着超过时限的窗口销毁掉，把它的 WebView 进程连同内存一起还给系统。
 pub fn start(app: &AppHandle) {
     let app = app.clone();
@@ -152,6 +169,8 @@ fn sweep(app: &AppHandle) {
             hidden.remove(label);
             continue;
         }
+        let holds = label == crate::translate::selection::WINDOW && crate::translate::selection::holds_chat();
+        let after = if holds { RELEASE_CHAT_AFTER } else { after };
         let since = *hidden.entry(label.to_string()).or_insert(now);
         if now.duration_since(since) >= after {
             hidden.remove(label);

@@ -118,6 +118,7 @@ fn recognize_one(image: &RgbaImage) -> AppResult<Vec<SysOcrLine>> {
                 y: (1.0 - b.origin.y - b.size.height) * h,
                 width: b.size.width * w,
                 height: b.size.height * h,
+                confidence: best.confidence(),
             });
         }
         Ok(lines)

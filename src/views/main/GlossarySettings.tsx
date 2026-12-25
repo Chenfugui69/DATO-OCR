@@ -10,34 +10,50 @@ import { useTranslation } from 'react-i18next';
 
 import { useEvent } from '@/lib/events';
 import { glossary } from '@/lib/ipc';
-import type { GlossaryEntry, GlossaryInput, Settings } from '@/lib/types';
+import type { GlossaryEntry, GlossaryInput } from '@/lib/types';
 import { Button, IconButton, SearchField, Select, Switch, TextField } from '@/ui/controls';
 import { confirmDialog, notify } from '@/ui/overlays';
 import { LANGS } from '@/views/translate/TranslateBox';
 
-import { Group, Row } from './settingsParts';
-
-type SetFn = (mutate: (d: Settings) => void) => void;
+import { Group, Row, type SettingsPageProps } from './settingsParts';
 
 /** 保留天数能选的几档；0 = 永久 */
 const KEEP_DAYS = [7, 30, 90, 180, 365, 0];
 
-export function TranslateHistoryGroup({ settings, set }: { settings: Settings; set: SetFn }) {
+/** 「不保存」和保留几天并成一个下拉：选不保存只关掉保存，记着原来的天数，重新选天数时再打开 */
+const OFF = 'off';
+
+export function TranslateHistoryGroup({ settings, set }: SettingsPageProps) {
   const { t } = useTranslation();
   const tr = settings.translate;
   const days = tr.historyDays ?? 90;
+  // 手改配置写了别的天数：补进去，不然下拉框显示不出当前值
   const choices = KEEP_DAYS.includes(days) ? KEEP_DAYS : [...KEEP_DAYS.slice(0, -1), days, 0].sort((a, b) => (a === 0 ? 1 : b === 0 ? -1 : a - b));
   return (
     <Group id="translate-history" title={t('translateHistory.settingsTitle')}>
-      <Row title={t('translateHistory.save')} desc={t('translateHistory.saveDesc')}>
-        <Switch checked={tr.saveHistory ?? true} onChange={(v) => set((d) => void (d.translate.saveHistory = v))} />
-      </Row>
-      <Row title={t('translateHistory.keep')} desc={t('translateHistory.keepDesc')}>
+      <Row
+        title={t('translateHistory.save')}
+        hint={
+          <>
+            {t('translateHistory.saveDesc')}
+            <br />
+            {t('translateHistory.keepDesc')}
+          </>
+        }
+        search={t('translateHistory.keep')}
+      >
         <Select
-          value={String(days)}
-          disabled={!(tr.saveHistory ?? true)}
-          options={choices.map((n) => ({ value: String(n), label: n === 0 ? t('translateHistory.forever') : t('translateHistory.days', { count: n }) }))}
-          onChange={(v) => set((d) => void (d.translate.historyDays = Number(v)))}
+          value={(tr.saveHistory ?? true) ? String(days) : OFF}
+          options={[
+            { value: OFF, label: t('settings.page.dontSave') },
+            ...choices.map((n) => ({ value: String(n), label: n === 0 ? t('translateHistory.forever') : t('translateHistory.days', { count: n }) })),
+          ]}
+          onChange={(v) =>
+            set((d) => {
+              d.translate.saveHistory = v !== OFF;
+              if (v !== OFF) d.translate.historyDays = Number(v);
+            })
+          }
         />
       </Row>
     </Group>
@@ -46,7 +62,7 @@ export function TranslateHistoryGroup({ settings, set }: { settings: Settings; s
 
 const EMPTY: GlossaryInput = { id: null, source: '', target: '', lang: '', caseSensitive: false, enabled: true };
 
-export function GlossaryGroup({ settings, set }: { settings: Settings; set: SetFn }) {
+export function GlossaryGroup({ settings, set }: SettingsPageProps) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const list = useQuery({ queryKey: ['glossary'], queryFn: glossary.list });
@@ -86,8 +102,8 @@ export function GlossaryGroup({ settings, set }: { settings: Settings; set: SetF
   const ANY = '__any__';
 
   return (
-    <Group id="glossary" title={t('glossary.title')} note={t('glossary.note')}>
-      <Row title={t('glossary.enabled')} desc={t('glossary.enabledDesc')}>
+    <Group id="glossary" title={t('glossary.title')} hint={t('glossary.note')}>
+      <Row title={t('glossary.enabled')} hint={t('glossary.enabledDesc')}>
         <Switch checked={enabled} onChange={(v) => set((d) => void (d.translate.glossaryEnabled = v))} />
       </Row>
       <div className="set-row gl-bar">
@@ -97,7 +113,7 @@ export function GlossaryGroup({ settings, set }: { settings: Settings; set: SetF
         <Button size="sm" icon={FileInput} onClick={() => setImporting((v) => !v)}>
           {t('glossary.importOpen')}
         </Button>
-        <Button size="sm" variant="primary" icon={Plus} onClick={() => setDraft({ ...EMPTY })}>
+        <Button size="sm" icon={Plus} onClick={() => setDraft({ ...EMPTY })}>
           {t('glossary.add')}
         </Button>
       </div>
@@ -131,21 +147,24 @@ export function GlossaryGroup({ settings, set }: { settings: Settings; set: SetF
       )}
       <style>{`
         .gl-bar { gap: 8px; justify-content: flex-start; }
-        .gl-count { font: var(--cn-text-footnote); color: var(--cn-label-tertiary); }
-        .gl-empty { justify-content: center; color: var(--cn-label-tertiary); font: var(--cn-text-callout); }
+        .gl-count { font: var(--cn-text-callout); color: var(--cn-label-secondary); }
+        .gl-empty { justify-content: center; color: var(--cn-label-secondary); font: var(--cn-text-callout); }
         .gl-item { gap: 8px; justify-content: flex-start; }
         .gl-item[data-off] .gl-item__source, .gl-item[data-off] .gl-item__target { opacity: 0.45; }
         .gl-item__source { font: var(--cn-text-body); font-weight: 500; overflow-wrap: anywhere; min-width: 0; }
         .gl-item__arrow { color: var(--cn-label-tertiary); flex: none; }
         .gl-item__target { flex: 1; min-width: 0; font: var(--cn-text-body); overflow-wrap: anywhere; }
-        .gl-item__target[data-keep] { color: var(--cn-label-tertiary); font-style: italic; }
+        .gl-item__target[data-keep] { color: var(--cn-label-secondary); font-style: italic; }
         .gl-tag {
-          flex: none; height: 20px; padding: 0 8px; display: inline-grid; place-items: center; border-radius: 999px;
-          font: 500 11px/1 var(--cn-font-sans); color: var(--cn-label-secondary); background: var(--cn-fill-tertiary);
+          flex: none; height: 22px; padding: 0 9px; display: inline-grid; place-items: center; border-radius: 999px;
+          font: var(--cn-text-caption); color: var(--cn-label-secondary); background: var(--cn-control);
         }
         .gl-edit { gap: 8px; justify-content: flex-start; flex-wrap: wrap; }
-        .gl-edit .cn-field { width: 160px; }
-        .gl-import { flex-direction: column; align-items: stretch; gap: 8px; }
+        /* 两个输入框分剩下的宽，正好排成一行；真放不下时两个按钮一起换行，不会剩「保存」自己掉到左边 */
+        .gl-edit .cn-field { flex: 1 1 120px; width: auto; min-width: 0; }
+        .gl-edit__actions { flex: none; margin-left: auto; display: flex; gap: 8px; }
+        .gl-import { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 8px; }
+        .gl-import .set-row__label { flex: none; }
         .gl-import .set-textarea { width: 100%; min-height: 110px; box-sizing: border-box; }
         .gl-import__opts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
       `}</style>
@@ -196,13 +215,14 @@ function DraftRow({
       <button type="button" className="set-chip" data-on={draft.caseSensitive || undefined} title={t('glossary.caseSensitive')} onClick={() => setDraft({ ...draft, caseSensitive: !draft.caseSensitive })}>
         {t('glossary.caseShort')}
       </button>
-      <span className="page__spacer" />
-      <Button size="sm" onClick={() => setDraft(null)}>
-        {t('glossary.cancel')}
-      </Button>
-      <Button size="sm" variant="primary" disabled={!draft.source.trim()} onClick={submit}>
-        {t('glossary.save')}
-      </Button>
+      <span className="gl-edit__actions">
+        <Button size="sm" onClick={() => setDraft(null)}>
+          {t('glossary.cancel')}
+        </Button>
+        <Button size="sm" variant="primary" disabled={!draft.source.trim()} onClick={submit}>
+          {t('glossary.save')}
+        </Button>
+      </span>
     </div>
   );
 }

@@ -2,7 +2,7 @@
 
 import { Channel, invoke } from '@tauri-apps/api/core';
 
-import type { AiContext, AntigravityStatus, AppInfo, CaptureIntent, CaptureTables, ChatEvent, ChatRequest, ClipDetail, ClipGroup, ClipPage, ClipQuery, ClipSourceApp, ClipStats, ClipStatus, DavDevice, EditorAction, EditorDoc, EngineStatus, FinishAction, FormulaRegions, HotkeyStatus, MailCodeSettings, MailCodesStatus, McpStatus, MediaAccess, MediaKind, RecordEditInfo, OcrJob, RegionStyle, SmartSuggestion, OcrPage, Permissions, PhysicalRect, PinInfo, PinText, RegionRect, ScannedCode, ProviderInfo, RegionTranslation, SecretsStatus, SessionInfo, Settings, ShotPage, SyncStatus, UpdateStatus, ShotQuery, TranslateRequest, TranslateResult, VisualCapabilities,
+import type { AiContext, AntigravityStatus, AppInfo, CameraProbe, CaptureIntent, CaptureTables, ChatEvent, ChatRequest, ClipDetail, ClipGroup, ClipPage, ClipQuery, ClipSourceApp, ClipStats, ClipStatus, DavDevice, EditorAction, EditorDoc, EngineStatus, FinishAction, FormulaRegions, HotkeyStatus, MailCodeSettings, MailCodesStatus, McpStatus, MediaAccess, MediaKind, RecordEditInfo, OcrJob, RegionStyle, SmartSuggestion, OcrPage, Permissions, PhysicalRect, PinCorner, PinInfo, PinText, RegionRect, ScannedCode, ProviderInfo, RegionTranslation, SecretsStatus, SessionInfo, Settings, ShotPage, SyncStatus, UpdateBlocked, UpdateStatus, ShotQuery, TranslateRequest, TranslateResult, VisualCapabilities,
   PopItem,
   ClipItem,
   CleanResult,
@@ -13,6 +13,8 @@ import type { AiContext, AntigravityStatus, AppInfo, CaptureIntent, CaptureTable
 import type { AiChatDetail, AiChatPage, SaveAiChat } from './types';
 import type { GlossaryEntry, GlossaryImportResult, GlossaryInput, NewTranslateHistory, TranslateHistoryItem, TranslateHistoryPage } from './types';
 import type { OcrBatchProgress } from './types';
+import type { CollageFrame, CollageSettings } from './types';
+import type { CodeHint, CodeHintItem, OtpFound, OtpScan, TotpAddResult, TotpCode, TotpList, TotpManual } from './types';
 
 /** Rust 侧 AppError 的结构化形态。 */
 export class AppError extends Error {
@@ -73,14 +75,21 @@ export const capture = {
       annotationAt: [number, number] | null;
       /** 自由选区的轮廓（本屏局部物理坐标），普通矩形选区为 null */
       shape?: [number, number][] | null;
+      /** 多选框拼图：每一块（`rect` 是它们的外接矩形），两块以上才传 */
+      frames?: CollageFrame[];
+      /** 拼图的空处怎么填。设置是排队存的，刚换了颜色就完成时后端手里还是旧的，所以一起传 */
+      collage?: CollageSettings;
+      /** 录制：摄像头这次用不用，和录制栏上显示的一致（见 `cameraForRecord`）；不传 = 按设置 */
+      camera?: boolean;
     },
     annotationPng: Uint8Array,
   ) => callRaw<void>('capture_finish', meta, annotationPng),
   cancel: (sessionId: number) => call<void>('capture_cancel', { sessionId }),
   /** 截图工具条底下垫 / 撤掉系统的毛玻璃。rect：工具条在窗口里的位置（物理像素 x, y, 宽, 高），null = 撤掉 */
   /** 截图原位翻译：识别选区文字、整批翻译，返回每段的位置和译文。
+   *  masks：打过码的地方，识字之前先抹掉（不认、也不送去翻译）。
    *  onLines：识别完、开始翻译前收到要翻的每一行的位置（物理像素 x, y, 宽, 高） */
-  translateRegion: (request: { sessionId: number; monitorId: number; rect: PhysicalRect }, onLines?: (lines: [number, number, number, number][]) => void) => {
+  translateRegion: (request: { sessionId: number; monitorId: number; rect: PhysicalRect; masks?: PhysicalRect[] }, onLines?: (lines: [number, number, number, number][]) => void) => {
     const channel = new Channel<[number, number, number, number][]>();
     if (onLines) channel.onmessage = onLines;
     return call<RegionTranslation>('capture_translate', { request, onLines: channel });
@@ -100,27 +109,33 @@ export const capture = {
   /** 鼠标下的颜色贴到屏幕上（本屏局部物理坐标），截图随之结束 */
   pinColor: (sessionId: number, monitorId: number, x: number, y: number, rgb: [number, number, number]) =>
     call<void>('capture_pin_color', { sessionId, monitorId, x, y, rgb }),
-  /** 选区识别成表格 / 公式（AI） */
-  structure: (sessionId: number, monitorId: number, rect: PhysicalRect, kind: 'table' | 'formula', engine: 'local' | 'ai' = 'local') =>
-    call<string>('capture_structure', { sessionId, monitorId, rect, kind, engine }),
+  /** 选区识别成表格 / 公式（AI）。masks：打过码的地方，先抹掉再认、再交给 AI（下面几个一样） */
+  structure: (sessionId: number, monitorId: number, rect: PhysicalRect, kind: 'table' | 'formula', engine: 'local' | 'ai' = 'local', masks?: PhysicalRect[]) =>
+    call<string>('capture_structure', { sessionId, monitorId, rect, kind, engine, masks }),
   /** 选区里看起来有没有表格（格子线） */
   detectStructure: (sessionId: number, monitorId: number, rect: PhysicalRect) =>
     call<'table' | 'formula' | null>('capture_detect_structure', { sessionId, monitorId, rect }),
   /** 本地认出选区里的每张表，原位显示用：每格的位置、样式，字抹掉的底图和原图 */
-  table: (sessionId: number, monitorId: number, rect: PhysicalRect) => call<CaptureTables>('capture_table', { sessionId, monitorId, rect }),
+  table: (sessionId: number, monitorId: number, rect: PhysicalRect, masks?: PhysicalRect[]) => call<CaptureTables>('capture_table', { sessionId, monitorId, rect, masks }),
   /** 选区里像公式的几块（表格不算），每块分别交给 AI */
-  formulaRegions: (sessionId: number, monitorId: number, rect: PhysicalRect) => call<FormulaRegions>('capture_formula_regions', { sessionId, monitorId, rect }),
+  formulaRegions: (sessionId: number, monitorId: number, rect: PhysicalRect, masks?: PhysicalRect[]) => call<FormulaRegions>('capture_formula_regions', { sessionId, monitorId, rect, masks }),
   /** 选区的底色、字色和原图（原位显示公式用） */
   /** 记录现场（画面被挡住这类偶发问题）：真实画面、冻结的画面和页面状态存进日志文件夹，返回文件名开头 */
   recordGlitch: (sessionId: number, monitorId: number, page: string) => call<string>('capture_record_glitch', { sessionId, monitorId, page }),
-  regionStyle: (sessionId: number, monitorId: number, rect: PhysicalRect) => call<RegionStyle>('capture_region_style', { sessionId, monitorId, rect }),
+  regionStyle: (sessionId: number, monitorId: number, rect: PhysicalRect, masks?: PhysicalRect[]) => call<RegionStyle>('capture_region_style', { sessionId, monitorId, rect, masks }),
 };
 
 export const gif = {
-  /** 录制准备、录制中能点的区域（本屏局部物理坐标），别处鼠标穿透 */
-  setRegions: (regions: PhysicalRect[]) => call<void>('gif_set_regions', { regions }),
+  /** 录制准备、录制中能点的区域（本屏局部物理坐标），别处鼠标穿透。`seq` 一次比一次大：命令并发跑，后到的旧报告要丢掉 */
+  setRegions: (sessionId: number, seq: number, regions: PhysicalRect[]) => call<void>('gif_set_regions', { sessionId, seq, regions }),
   /** 进 / 出录制准备：不压暗、露出真实桌面、遮罩只在控制条这些地方收鼠标 */
   prep: (sessionId: number, monitorId: number, on: boolean) => call<void>('capture_record_prep', { sessionId, monitorId, on }),
+  /** 收到了 record-prep-esc：半秒没有这一声，后端当页面卡住、直接收掉录制框 */
+  escAck: (seq: number) => call<void>('record_prep_esc_ack', { seq }),
+  /** 收到了 record-prep-start（开始录制的快捷键）：一直没有这一声，后端当页面卡住，收掉录制框并提示 */
+  startAck: (seq: number) => call<void>('record_prep_start_ack', { seq }),
+  /** 要退出录制准备了：一秒后录制框还在的话，后端直接收掉 */
+  prepClosing: () => call<void>('record_prep_closing'),
   /** 录制中遮罩能不能被录进去（选区里有演示标注、按键显示时要能） */
   setCapturable: (on: boolean) => call<void>('gif_set_capturable', { on }),
   finish: () => call<void>('gif_finish'),
@@ -141,6 +156,8 @@ export const record = {
   mediaAccess: (kind: MediaKind) => call<MediaAccess>('media_access', { kind }),
   /** 还没问过就弹系统授权框，等用户点完 */
   mediaRequest: (kind: MediaKind) => call<MediaAccess>('media_request', { kind }),
+  /** 打开摄像头看看有没有画面，看完关掉（几百毫秒到几秒）。不弹授权框；要连授权一起问用 `lib/media` 的 `ensureMedia` */
+  cameraProbe: () => call<CameraProbe>('camera_probe'),
 };
 
 export const longshot = {
@@ -154,10 +171,22 @@ export const longshot = {
 
 export const pin = {
   info: (label: string) => call<PinInfo>('pin_info', { label }),
-  /** 图画好了，可以显示窗口了 */
+  /** 图画好了，可以显示窗口了（只在图由页面画时用） */
   ready: (label: string) => call<void>('pin_ready', { label }),
+  /** 淡出后关掉 */
   close: (label: string) => call<void>('pin_close', { label }),
-  setBounds: (x: number, y: number, width: number, height: number) => call<void>('pin_set_bounds', { x, y, width, height }),
+  /** 滚了几格（往上为正），以鼠标为准缩放；`direct` = 连续的小增量，直接跟手。只有 Windows 用，macOS 在原生层就接走了 */
+  zoomBy: (label: string, notches: number, direct: boolean) => call<void>('pin_zoom_by', { label, notches, direct }),
+  /** 同上，调不透明度 */
+  opacityBy: (label: string, notches: number) => call<void>('pin_opacity_by', { label, notches }),
+  /** 缩放到几倍（1 = 原始大小），中心不动 */
+  zoomTo: (label: string, zoom: number) => call<void>('pin_zoom_to', { label, zoom }),
+  /** 在一个角上按下了左键：之后跟着鼠标改大小，松开为止 */
+  resizeStart: (label: string, corner: PinCorner) => call<void>('pin_resize_start', { label, corner }),
+  setOpacity: (label: string, opacity: number) => call<void>('pin_set_opacity', { label, opacity }),
+  setCollapsed: (label: string, on: boolean) => call<void>('pin_set_collapsed', { label, on }),
+  /** 鼠标穿透：开的时候会调淡，关掉回到原来的不透明度 */
+  setThrough: (label: string, on: boolean) => call<void>('pin_set_through', { label, on }),
   /** 贴图里的文字和位置（第一次要时才识别） */
   text: (label: string) => call<PinText[]>('pin_text', { label }),
   scanCodes: (label: string) => call<ScannedCode[]>('pin_scan_codes', { label }),
@@ -183,10 +212,11 @@ export const pin = {
 /** 自己画的右键菜单（贴图用）：单独一个小窗口，菜单项交过去，选了哪项发 `popmenu-select` 回来 */
 export const popmenu = {
   open: (owner: string, items: PopItem[]) => call<void>('popmenu_open', { owner, items }),
-  items: () => call<{ owner: string; items: PopItem[] } | null>('popmenu_items'),
+  items: () => call<{ seq: number; owner: string; items: PopItem[] } | null>('popmenu_items'),
   place: (width: number, height: number, margin: number) => call<void>('popmenu_place', { width, height, margin }),
   pick: (id: string) => call<void>('popmenu_pick', { id }),
-  close: () => call<void>('popmenu_close'),
+  /** `seq`：页面上画着的是第几个菜单，已经换了新的就不关 */
+  close: (seq: number) => call<void>('popmenu_close', { seq }),
 };
 
 export const editor = {
@@ -254,6 +284,8 @@ export const clipboard = {
   get: (id: number) => call<ClipDetail>('clipboard_get', { id }),
   stats: () => call<ClipStats>('clipboard_stats'),
   paste: (id: number, plain = false) => call<void>('clipboard_paste', { id, plain }),
+  /** 勾上的几条按顺序全部粘贴 */
+  pasteMany: (ids: number[], plain = false) => call<void>('clipboard_paste_many', { ids, plain }),
   copy: (id: number, plain = false) => call<void>('clipboard_copy', { id, plain }),
   remove: (ids: number[]) => call<void>('clipboard_delete', { ids }),
   setPinned: (id: number, value: boolean) => call<void>('clipboard_set_pinned', { id, value }),
@@ -289,12 +321,77 @@ export const sync = {
   webdavDevices: () => call<DavDevice[]>('sync_webdav_devices'),
 };
 
+// ───────────────────────── 两步验证 ─────────────────────────
+
+/** 除了 `openImport`，别的只有主窗口能调。密钥从不经过页面（手动输入的那一次除外） */
+export const totp = {
+  /** `retry`：用户点了「重试」，macOS 上马上再问一次钥匙串（平时拒绝过之后一分钟内不再问） */
+  list: (retry = false) => call<TotpList>('totp_list', { retry }),
+  /** 正显示着的那几条的当前验证码，没在看的不要问 */
+  codes: (ids: number[]) => call<TotpCode[]>('totp_codes', { ids }),
+  /** 复制当前验证码：不进剪贴板历史，30 秒后清掉 */
+  copy: (id: number) => call<void>('totp_copy', { id }),
+  /** 按次数的：下一个 */
+  next: (id: number) => call<TotpCode>('totp_hotp_next', { id }),
+  /** 截图、贴图里点了「添加」：后端收掉截图、打开主窗口来确认。加过了的给 null，只打开那一页 */
+  openImport: (token: string | null) => call<void>('totp_import_open', { token }),
+  draft: (token: string) => call<OtpScan>('totp_draft', { token }),
+  /** 不加了：扫到的密钥马上从内存里丢掉 */
+  forget: (token: string) => call<void>('totp_draft_forget', { token }),
+  /** 主窗口让开、扫一遍屏幕；没找到是 null */
+  scanScreen: () => call<OtpScan | null>('totp_scan_screen'),
+  /** 挑几张图片（后端弹选文件框），取消了是 false。挑好的用 `readImages` 认 */
+  pickImages: () => call<boolean>('totp_images_pick'),
+  /** 认刚拖进来 / 刚挑好的图片。`token`：确认框还开着，认到的并进那一份 */
+  readImages: (token: string | null) => call<OtpFound>('totp_images_read', { token }),
+  /** 认剪贴板里的图片；没有图片是 null */
+  pasteImages: (token: string | null) => call<OtpFound | null>('totp_images_paste', { token }),
+  add: (token: string, picks: { index: number; issuer: string; account: string; hosts: string[] }[]) => call<TotpAddResult>('totp_add', { token, picks }),
+  addManual: (manual: TotpManual) => call<TotpAddResult>('totp_add_manual', { manual }),
+  update: (id: number, issuer: string, account: string, hosts: string[], apps?: string[]) =>
+    call<void>('totp_update', { id, issuer, account, hosts, apps: apps ?? null }),
+  reorder: (ids: number[]) => call<void>('totp_reorder', { ids }),
+  /** 挪进「最近删除」 */
+  remove: (id: number) => call<void>('totp_delete', { id }),
+  restore: (id: number) => call<void>('totp_restore', { id }),
+  purge: (id: number) => call<void>('totp_purge', { id }),
+  /** 导出带密码的备份文件（后端弹保存对话框）；取消了是 null */
+  exportBackup: (password: string) => call<{ path: string; count: number; locked: number } | null>('totp_export', { password }),
+  /** 挑一个备份文件（后端弹打开对话框），返回文件名；取消了是 null */
+  pickBackup: () => call<string | null>('totp_backup_pick'),
+  importBackup: (password: string) => call<TotpAddResult>('totp_backup_import', { password }),
+};
+
+// ───────────────────────── 输入框旁边的验证码 ─────────────────────────
+
+/** 只有小条自己的窗口能调。`token` 是第几次弹出的，对不上现在这一次后端就不理 */
+export const codeHint = {
+  /** 页面刚加载好时来取；没有要显示的是 null */
+  current: () => call<CodeHint | null>('code_hint_current'),
+  /** 量好大小了，要位置（第一次会把窗口显示出来）。`areas` 是点得到的几块 [左, 上, 宽, 高] */
+  place: (token: number, measured: { width: number; height: number; areas: [number, number, number, number][] }) =>
+    call<{ grow: 'down' | 'up' }>('code_hint_place', { token, measured }),
+  /** 点了眼睛：取那一个码 */
+  reveal: (token: number, item: string) => call<{ code: string; untilMs: number | null }>('code_hint_reveal', { token, item }),
+  cover: (token: number) => call<void>('code_hint_cover', { token }),
+  /** 点了「选一个…」：最近用过的几个 */
+  expand: (token: number) => call<CodeHintItem[]>('code_hint_expand', { token }),
+  /** 填进去。`remember`：以后这个网站直接推荐它 */
+  fill: (token: number, item: string, remember = false) => call<void>('code_hint_fill', { token, item, remember }),
+  close: (token: number) => call<void>('code_hint_close', { token }),
+};
+
 // ───────────────────────── 检查更新 ─────────────────────────
 
 export const update = {
   status: () => call<UpdateStatus>('update_status'),
   check: () => call<UpdateStatus>('update_check'),
-  install: () => call<void>('update_install'),
+  /** 开始下载，马上返回；进度走 update-status 事件 */
+  download: () => call<UpdateStatus>('update_download'),
+  /** 取消下载，下了一半的留着 */
+  cancel: () => call<void>('update_cancel'),
+  /** 换成新版本并重开。没被挡住的话程序马上就退出了。界面里别直接调，用 views/main/useUpdate 的 restartToUpdate */
+  restart: (force: boolean) => call<{ blocked: UpdateBlocked | null }>('update_restart', { force }),
   skip: (version: string) => call<void>('update_skip', { version }),
 };
 
@@ -358,7 +455,10 @@ export const ocrBatch = {
 
 export const translate = {
   text: (request: TranslateRequest) => call<TranslateResult>('translate_text', { request }),
+  /** 只说每一项填没填，不碰钥匙串 */
   providers: () => call<ProviderInfo[]>('translate_providers'),
+  /** 某个源填过的几项现在是什么：密钥是打码后的，应用 ID、区域是原样；解不开的不在里面。要解密，点开弹窗时才问 */
+  fieldValues: (provider: string) => call<Record<string, string>>('translate_field_values', { provider }),
   /** 存 / 清掉某个翻译源要填的一项（密钥、应用 ID、区域……）；value 为 null = 清掉 */
   setField: (provider: string, field: string, value: string | null) => call<void>('translate_set_field', { provider, field, value }),
   detect: (text: string) => call<string>('translate_detect', { text }),
@@ -373,6 +473,19 @@ export const translate = {
   popupReserve: () => call<number>('translate_popup_reserve'),
   /** 设置页调面板外观时的预览：在主窗口旁边亮出真的面板 / 收起 */
   popupPreview: (show: boolean) => call<void>('translate_popup_preview', { show }),
+  /** 收起划词面板（macOS 上窗口先淡出）；seq = 收的是第几次弹出的那个，中间又弹出来了就不收 */
+  popupHide: (seq: number | null) => call<void>('translate_popup_hide', { seq }),
+  /**
+   * 拿不准要不要为刚才那一下收起面板时问：是不是正在截图；`wait` 时还等左键松开，看是不是松在面板的窗口上（拖文件进来）。
+   * `at`：松在窗口的哪里（CSS 像素），只有 Windows 给，那边四周的透明边也算在窗口上
+   */
+  pressEnd: (wait: boolean) => call<{ capturing: boolean; onWindow: boolean; at: [number, number] | null }>('translate_press_end', { wait }),
+  /** 面板里有没有留着对话：有的话窗口藏起来以后多留一会儿再释放 */
+  hold: (on: boolean) => call<void>('translate_hold', { on }),
+  /** 收起输入翻译 */
+  spotlightHide: () => call<void>('spotlight_hide'),
+  /** 界面耗时，写进日志；名字只认固定几个 */
+  perf: (name: 'translate.first-text' | 'translate.longest-frame', ms: number) => call<void>('ui_perf', { name, ms }),
 };
 
 /** 翻译记录（划词翻译、输入翻译看到的结果）。设置里关了"保存翻译记录"时 save 什么都不存、返回 null */
@@ -399,8 +512,8 @@ export const glossary = {
 // ───────────────────────── 系统 ─────────────────────────
 
 export const ai = {
-  /** 用户自己加进对话的图片（PNG / JPEG 的 data URL）放进内存图库，返回图库 id */
-  attachImage: (data: string) => call<string>('ai_attach_image', { data }),
+  /** 用户自己加进对话的图片（PNG / JPEG 的 data URL）放进内存图库，返回图库 id 和缩好之后的大小 */
+  attachImage: (data: string) => call<{ id: string; w: number; h: number }>('ai_attach_image', { data }),
   /** 不要了的图从内存图库里放掉 */
   releaseImages: (ids: string[]) => call<void>('ai_release_images', { ids }),
   models: (providerId: string) => call<string[]>('ai_models', { providerId }),
@@ -412,7 +525,10 @@ export const ai = {
     return call<void>('ai_chat', { request, onEvent: channel });
   },
   cancel: (id: string) => call<void>('ai_cancel', { id }),
+  /** 每个服务的密钥（打码后的）。要解密、可能碰钥匙串，打开某个服务时才查 */
   keys: () => call<Record<string, string>>('ai_keys'),
+  /** 存过密钥的服务 id：只看有没有，不解密 */
+  keyIds: () => call<string[]>('ai_key_ids'),
   setKey: (providerId: string, key: string | null) => call<void>('ai_set_key', { providerId, key }),
   open: (context: Omit<AiContext, 'seq'>) => call<void>('ai_open', { context: { ...context, seq: 0 } }),
   context: () => call<AiContext | null>('ai_context'),

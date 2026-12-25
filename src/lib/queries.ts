@@ -24,6 +24,8 @@ export function useShots(query: Omit<ShotQuery, 'cursor' | 'limit'>, limit = 60)
     queryFn: ({ pageParam }) => library.query({ ...query, cursor: pageParam, limit }),
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.nextCursor,
+    // 同上：换筛选、边打字边搜时整页图不会先没了再出来
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -36,6 +38,7 @@ export function useOcrHistory(keyword: string, limit = 40) {
       const loaded = pages.reduce((n, p) => n + p.items.length, 0);
       return loaded < last.total ? loaded : undefined;
     },
+    placeholderData: keepPreviousData,
   });
 }
 

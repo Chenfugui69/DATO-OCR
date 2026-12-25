@@ -141,7 +141,7 @@ export function GlassDot({
           backdrop && <i className="selbtn__lens" style={{ backgroundImage: `url(${backdrop})` }} />
         ))}
       {!solid && <i className="selbtn__glass" />}
-      <BrandMark size={Math.round(size * 0.6)} mono />
+      <BrandMark size={Math.round(size * 0.6)} />
     </div>
   );
 }
@@ -158,7 +158,7 @@ export function GlassDotStyles() {
           position: relative; isolation: isolate; overflow: hidden;
           width: calc(100% - 24px); height: calc(100% - 24px); border-radius: 50%;
           display: grid; place-items: center;
-          color: rgba(50, 50, 56, 0.82);
+          color: rgba(16, 17, 20, 0.82);
           box-shadow: 0 0 0 var(--edge-w, 0.5px) var(--edge), 0 1px 2px rgba(0, 0, 0, calc(var(--drop) * 0.8)), 0 3px 8px rgba(0, 0, 0, var(--drop));
           transition: color 140ms var(--cn-ease-out), transform 160ms var(--cn-ease-out);
           /* 出场要快：选完字眼睛就在找它 */
@@ -169,7 +169,7 @@ export function GlassDotStyles() {
         .selbtn[data-style='liquid'][data-backdrop='yes'] > svg { filter: drop-shadow(0 0 1.2px rgba(255, 255, 255, 0.9)) drop-shadow(0 0 3px rgba(255, 255, 255, 0.55)); }
         [data-theme='dark'] .selbtn[data-style='liquid'][data-backdrop='yes']:not([data-tone='light']) > svg,
         .selbtn[data-style='liquid'][data-backdrop='yes'][data-tone='dark'] > svg { filter: drop-shadow(0 0 1.2px rgba(0, 0, 0, 0.85)) drop-shadow(0 0 3px rgba(0, 0, 0, 0.5)); }
-        .selbtn[data-style='liquid'][data-backdrop='yes'] { color: rgba(28, 28, 34, 0.92); }
+        .selbtn[data-style='liquid'][data-backdrop='yes'] { color: rgba(16, 17, 20, 0.92); }
         [data-theme='dark'] .selbtn[data-style='liquid'][data-backdrop='yes']:not([data-tone='light']),
         .selbtn[data-style='liquid'][data-backdrop='yes'][data-tone='dark'] { color: rgba(255, 255, 255, 0.96); }
         /* 透过玻璃看到的那块画面：和窗口一样大、对齐到窗口（圆点比窗口小 12px），再从中心放大一点 */
@@ -201,27 +201,26 @@ export function GlassDotStyles() {
         }
         .selbtn[data-style='frosted'] { --tint: rgba(255, 255, 255, 0.58); --hi: 0.7; --glow: 0.35; }
         /* 抓不到底下的画面：不透底，画实一点 */
-        .selbtn[data-backdrop='no'] { --tint: rgba(246, 246, 248, 0.82); }
-        .selbtn[data-backdrop='no'][data-style='frosted'] { --tint: rgba(246, 246, 248, 0.94); }
+        .selbtn[data-backdrop='no'] { --tint: rgba(255, 255, 255, 0.84); }
+        .selbtn[data-backdrop='no'][data-style='frosted'] { --tint: rgba(255, 255, 255, 0.94); }
 
         [data-theme='dark'] .selbtn:not([data-tone='light']), .selbtn[data-tone='dark'] {
           --tint: rgba(34, 34, 40, 0.34);
           --hi: 0.4; --glow: 0.16; --rim: 0.3; --edge: rgba(0, 0, 0, 0.5); --drop: 0.36;
-          color: rgba(240, 240, 248, 0.88);
+          color: rgba(242, 243, 245, 0.88);
         }
         [data-theme='dark'] .selbtn[data-style='frosted']:not([data-tone='light']), .selbtn[data-style='frosted'][data-tone='dark'] { --tint: rgba(40, 40, 46, 0.6); --hi: 0.28; }
-        [data-theme='dark'] .selbtn[data-backdrop='no']:not([data-tone='light']), .selbtn[data-backdrop='no'][data-tone='dark'] { --tint: rgba(52, 52, 58, 0.86); }
-        [data-theme='dark'] .selbtn[data-backdrop='no'][data-style='frosted']:not([data-tone='light']), .selbtn[data-backdrop='no'][data-style='frosted'][data-tone='dark'] { --tint: rgba(52, 52, 58, 0.95); }
+        [data-theme='dark'] .selbtn[data-backdrop='no']:not([data-tone='light']), .selbtn[data-backdrop='no'][data-tone='dark'] { --tint: rgba(43, 45, 50, 0.86); }
+        [data-theme='dark'] .selbtn[data-backdrop='no'][data-style='frosted']:not([data-tone='light']), .selbtn[data-backdrop='no'][data-style='frosted'][data-tone='dark'] { --tint: rgba(43, 45, 50, 0.95); }
 
         .selbtn:hover { color: rgba(0, 0, 0, 0.9); transform: scale(1.08); }
         [data-theme='dark'] .selbtn:not([data-tone='light']):hover, .selbtn[data-tone='dark']:hover { color: #fff; }
-        /* 纯色：一块实心的圆，图标用主题色；深色模式换成深灰底。放在最后、选择器写重一点，盖过上面玻璃的颜色规则 */
-        .selbtn.selbtn[data-style='solid'], .selbtn.selbtn[data-style='solid']:hover { background: var(--solid-bg, #fff); color: var(--solid-fg, var(--cn-accent)); --edge: rgba(0, 0, 0, 0.14); }
-        [data-theme='dark'] .selbtn.selbtn[data-style='solid'], [data-theme='dark'] .selbtn.selbtn[data-style='solid']:hover { background: var(--solid-bg, #2c2c2e); color: var(--solid-fg, var(--cn-accent)); --edge: rgba(0, 0, 0, 0.5); }
+        /* 纯色：一块实心的圆，图标用主题色；深色模式跟着换成深底、亮一点的边。放在最后、选择器写重一点，盖过上面玻璃的颜色规则 */
+        .selbtn.selbtn[data-style='solid'], .selbtn.selbtn[data-style='solid']:hover { background: var(--solid-bg, var(--cn-bg-elevated)); color: var(--solid-fg, var(--cn-accent)); --edge: var(--cn-edge); }
         /* 小圆点：外面那层不画任何东西，只留点击范围；点本身实心、默认强调色，可带一圈白边 */
         .selbtn.selbtn--dot, .selbtn.selbtn--dot:hover { background: none; box-shadow: none; overflow: visible; }
         .selbtn__pip {
-          display: block; border-radius: 50%; background: var(--cn-accent);
+          display: block; border-radius: 50%; background: var(--cn-accent-solid);
           box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
           transition: transform 160ms var(--cn-ease-out);
         }

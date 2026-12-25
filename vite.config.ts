@@ -31,5 +31,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['src/**/*.test.ts'],
+    // exFAT 盘上 macOS 会给每个文件生成 `._` 开头的伴生文件，名字也符合上面那条，但不是测试
+    exclude: ['**/node_modules/**', '**/._*'],
   },
 });

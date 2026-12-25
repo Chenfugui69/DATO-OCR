@@ -5,7 +5,6 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use tauri::utils::config::WindowEffectsConfig;
 use tauri::window::{Effect, EffectsBuilder};
 use tauri::{
     AppHandle, Manager, PhysicalPosition, PhysicalSize, Runtime, WebviewWindow,
@@ -80,6 +79,9 @@ pub fn cursor_in_window(_window: &WebviewWindow) -> bool {
     true
 }
 
+/// 见 `platform::fade_window`：Windows 的出场、收起是页面和背板自己做的。
+pub fn fade_window(_window: &WebviewWindow, _alpha: f64, _ms: u32) {}
+
 /// Windows 的置顶窗口本来就在任务栏上面。
 pub fn set_above_dock(_window: &WebviewWindow, _above: bool) {}
 
@@ -95,8 +97,13 @@ pub fn frame_window<'a, R: Runtime, M: Manager<R>>(
     builder
 }
 
-pub fn window_effects(glass: bool) -> Option<WindowEffectsConfig> {
-    glass.then(|| EffectsBuilder::new().effect(Effect::Mica).build())
+/// Windows 的 Mica 由系统铺满整个窗口，不能只垫一条；主窗口的内容区是网页自己画的实底，透出来的只有侧栏。
+/// 其余几个窗口页面整个是实底，材质照挂着：它们是透明窗口，去掉的话快速拖大小时会直接透到桌面。
+pub fn set_window_material(window: &WebviewWindow, glass: bool, _sidebar: Option<f64>) {
+    let effects = glass.then(|| EffectsBuilder::new().effect(Effect::Mica).build());
+    if let Err(err) = window.set_effects(effects) {
+        tracing::warn!(label = window.label(), "设置窗口材质失败：{err}");
+    }
 }
 
 /// 菜单项文字后面带上快捷键。`\t` 之后的部分 Windows 会靠右对齐显示。

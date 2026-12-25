@@ -4,14 +4,17 @@
 //! 广播消息，而 `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` / `WM_SETTINGCHANGE` 正是广播
 //! 给顶层窗口的。用了 HWND_MESSAGE 的话代码看着完全正常、永远不触发。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::RegisterPowerSettingNotification;
+use windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassExW,
-    TranslateMessage, MSG, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
     WM_SETTINGCHANGE, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
@@ -19,8 +22,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::platform::SystemEvent;
 
 static HANDLER: OnceLock<fn(SystemEvent)> = OnceLock::new();
+/// 上一次看到的省电模式是开是关
+static POWER_SAVER: AtomicBool = AtomicBool::new(false);
 
 const PBT_APMRESUMESUSPEND: usize = 0x7;
+const PBT_APMPOWERSTATUSCHANGE: usize = 0xA;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 const WM_DWMCOLORIZATIONCHANGED: u32 = 0x0320;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 
@@ -28,6 +35,7 @@ pub fn install(handler: fn(SystemEvent)) {
     if HANDLER.set(handler).is_err() {
         return;
     }
+    POWER_SAVER.store(power_saver(), Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name("system-events".into())
         .spawn(|| {
@@ -46,7 +54,7 @@ pub fn install(handler: fn(SystemEvent)) {
                 };
                 RegisterClassExW(&class);
                 // 不可见、不进任务栏的顶层窗口
-                if CreateWindowExW(
+                let Ok(hwnd) = CreateWindowExW(
                     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     class_name,
                     w!("DATO OCR System Events"),
@@ -59,11 +67,17 @@ pub fn install(handler: fn(SystemEvent)) {
                     None,
                     Some(module.into()),
                     None,
-                )
-                .is_err()
-                {
+                ) else {
                     tracing::warn!("创建系统事件监听窗口失败");
                     return;
+                };
+                // 省电模式的开关要单独订阅：不订阅的话系统只在插拔电源、电量变化时来说一声，切了省电模式不一定说
+                if let Err(err) = RegisterPowerSettingNotification(
+                    HANDLE(hwnd.0),
+                    &GUID_POWER_SAVING_STATUS,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                ) {
+                    tracing::warn!("订阅省电模式变化失败：{err}");
                 }
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -77,6 +91,10 @@ pub fn install(handler: fn(SystemEvent)) {
     }
 }
 
+fn power_saver() -> bool {
+    super::system_info::visuals().power_saver
+}
+
 fn fire(event: SystemEvent) {
     if let Some(handler) = HANDLER.get() {
         handler(event);
@@ -88,6 +106,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_DISPLAYCHANGE => fire(SystemEvent::DisplayChanged),
         WM_POWERBROADCAST if matches!(wparam.0, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) => {
             fire(SystemEvent::Resumed)
+        }
+        // 省电时毛玻璃自动停用，开关省电模式要重新读一遍。插拔电源、电量变化也会走到这里，
+        // 省电模式没变就不管：没必要过一会儿就把每个窗口的材质重设一遍、把页面都叫醒
+        WM_POWERBROADCAST
+            if matches!(wparam.0, PBT_APMPOWERSTATUSCHANGE | PBT_POWERSETTINGCHANGE) =>
+        {
+            let now = power_saver();
+            if POWER_SAVER.swap(now, Ordering::Relaxed) != now {
+                fire(SystemEvent::ThemeChanged);
+            }
         }
         WM_DWMCOLORIZATIONCHANGED => fire(SystemEvent::ThemeChanged),
         // 注销 / 关机：先问一声（QUERY），真要结束时再来一次 ENDSESSION（wparam 非 0）。

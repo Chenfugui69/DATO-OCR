@@ -272,7 +272,7 @@ pub async fn upload(app: &AppHandle, data: Vec<u8>, file_name: &str, mime: &str)
     if data.len() > MAX_FILE {
         return Err(AppError::msg(format!("文件太大，超过 {} MB", MAX_FILE / 1024 / 1024)));
     }
-    let token = st.db.with(|c| secrets::get(c, SECRET_TOKEN))?;
+    let token = secrets::get(&st.db, SECRET_TOKEN)?;
     let token = token.as_deref();
 
     let mut fields = Vec::new();
@@ -347,9 +347,16 @@ pub async fn upload_and_copy(
 pub fn upload_image_blocking(app: &AppHandle, image: &image::RgbaImage) -> AppResult<String> {
     let png = crate::imaging::encode_png(image)?;
     let settings = state(app).settings.read().capture.clone();
-    let name = format!("{}.png", crate::capture::file_name(&settings));
     wm::toast(app, "info", "正在上传…");
-    tauri::async_runtime::block_on(upload_and_copy(app, png, &name, "image/png"))
+    tauri::async_runtime::block_on(upload_and_copy(app, png, &png_name(&settings), "image/png"))
+}
+
+/// 传上去的文件叫什么：和存到本地的同一个样式，扩展名只有一个 `.png`。截图上传的总是无损的 PNG，
+/// 设置里的 JPG 管的是存成文件，所以选了 JPG 也不能叫 `.jpg`（有的图床照扩展名认类型）
+fn png_name(settings: &crate::settings::CaptureSettings) -> String {
+    let name = crate::capture::file_name(settings);
+    let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem);
+    format!("{stem}.png")
 }
 
 /// 文件扩展名 → MIME（截图库里有 PNG / JPG / GIF / APNG / WebP / MP4）
@@ -371,16 +378,14 @@ pub fn mime_of(path: &std::path::Path) -> &'static str {
 
 /// 设置页的状态：令牌存了没有（打码显示）
 pub fn token_masked(app: &AppHandle) -> Option<String> {
-    state(app)
-        .db
-        .with(|c| secrets::get(c, SECRET_TOKEN))
+    secrets::get(&state(app).db, SECRET_TOKEN)
         .ok()
         .flatten()
         .map(|s| secrets::masked(&s))
 }
 
 pub fn set_token(app: &AppHandle, value: Option<&str>) -> AppResult<()> {
-    state(app).db.with(|c| secrets::set(c, SECRET_TOKEN, value))
+    secrets::set(&state(app).db, SECRET_TOKEN, value)
 }
 
 /// 测试上传用的小图：16×16 的一块主题蓝
@@ -468,6 +473,21 @@ mod tests {
         assert_eq!(ascii_file_name("截图"), "image");
         assert_eq!(mime_of(std::path::Path::new("a/b.JPG")), "image/jpeg");
         assert_eq!(mime_of(std::path::Path::new("a/b.gif")), "image/gif");
+    }
+
+    /// `capture::file_name` 自己带扩展名：以前又接了一个，传上去是 `….png.png`、`….jpg.png`
+    #[test]
+    fn uploaded_screenshots_have_exactly_one_extension() {
+        let name = |format: &str| {
+            png_name(&crate::settings::CaptureSettings {
+                file_name_template: "shot v1.2".into(),
+                image_format: format.into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(name("png"), "shot v1.2.png");
+        assert_eq!(name("jpg"), "shot v1.2.png");
+        assert_eq!(ascii_file_name(&name("jpg")), "shot_v1.2.png");
     }
 
     #[test]

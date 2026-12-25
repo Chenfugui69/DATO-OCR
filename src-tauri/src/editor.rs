@@ -12,6 +12,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::error::{AppError, AppResult};
 use crate::platform::ClipboardPayload;
 use crate::state::state;
+use crate::totp::guard::{confirm_send, has_secret};
 use crate::{capture, events, imaging, ocr, pin, platform, wm};
 
 pub const WINDOW: &str = "editor";
@@ -127,7 +128,9 @@ pub fn open_shared(
             let max_w = f64::from(monitor.work_area.width) / s * 0.8;
             let max_h = f64::from(monitor.work_area.height) / s * 0.88;
             let ww = (f64::from(w) / s + 64.0).clamp(640.0, max_w.max(640.0));
-            let wh = (f64::from(h) / s + 160.0).clamp(420.0, max_h.max(420.0));
+            // 186 = 标题栏 44 + 图上边的留白 24 + 图下边让给工具条和二级菜单的 118（EditorView.tsx 的 bottomRoom）：
+            // 屏幕够高时一打开整张图都看得见
+            let wh = (f64::from(h) / s + 186.0).clamp(420.0, max_h.max(420.0));
             let _ = wm::place_on_monitor(&window, &monitor, ww, wh, wm::Anchor::Center);
         }
         let _ = ui_app.emit_to(WINDOW, events::EDITOR_OPEN, &doc);
@@ -173,16 +176,17 @@ pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> A
     if let Some((x, y)) = meta.annotation_at.filter(|_| !annotation_png.is_empty()) {
         imaging::composite_png(&mut image, &annotation_png, i64::from(x), i64::from(y))?;
     }
-    let settings = st.settings.read().capture.clone();
+    let settings = capture::settings_for(&st.settings.read().capture, &image);
     match meta.action {
         EditorAction::Copy => {
             if image.height() > 8000 {
                 // 超大图很多程序粘贴不了，提示一下但照样复制
                 wm::toast(app, "info", "图片很长，部分程序可能无法粘贴，建议保存");
             }
+            let png = imaging::alpha_png(&image, doc.scale)?;
             platform::clipboard_write(&ClipboardPayload::Image {
                 image,
-                png: None,
+                png,
                 scale: doc.scale,
             })?;
             wm::toast(app, "success", "已复制到剪贴板");
@@ -200,6 +204,8 @@ pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> A
             let y = wa.y + (wa.height as i32 - image.height() as i32).max(0) / 2;
             pin::create(app, Arc::new(image), (x, y), monitor.scale_factor, None)?;
         }
+        // 图里有两步验证的二维码，问过用户、不发了
+        EditorAction::Ai | EditorAction::Upload if has_secret(&image) && !confirm_send(app) => {}
         EditorAction::Ai => {
             let attached = crate::ai::store_image(app, Arc::new(image));
             crate::ai::open_window(

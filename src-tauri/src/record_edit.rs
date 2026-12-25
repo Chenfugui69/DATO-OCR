@@ -187,6 +187,7 @@ pub fn discard(app: &AppHandle, id: u64) {
         guard.take()
     };
     if let Some(p) = p {
+        crate::record_rescue::unmark(&p.tmp);
         let _ = std::fs::remove_file(&p.tmp);
     }
     close_window(app);
@@ -202,14 +203,14 @@ fn close_window(app: &AppHandle) {
 }
 
 /// 收尾：要剪辑的先剪，视频有两条音轨的混成一条（开了"独立音轨"就不混），动图要画进度条 / 播放时间的
-/// 重新编码一遍，然后保存。出错就提示，原文件尽量照样保存。
+/// 重新编码一遍，然后保存。出错就提示，原文件尽量照样保存。存下来了返回 true
 pub fn finalize(
     app: &AppHandle,
     tmp: &Path,
     format: RecordFormat,
     stats: &Stats,
     edit: Option<VideoEdit>,
-) {
+) -> bool {
     // 导出、保存要一会儿：这期间别被自动重启打断（见 `webview_env`）
     let _work = crate::webview_env::working(crate::webview_env::Work::Encode);
     // 剪辑范围是整段、1 倍速：当成没剪
@@ -226,8 +227,7 @@ pub fn finalize(
         || decor.is_some()
         || (format == RecordFormat::Mp4 && stats.audio_tracks > 1 && mix);
     if !needs_export {
-        report(app, gif_record::save(app, tmp, stats, format), format);
-        return;
+        return report(app, gif_record::save(app, tmp, stats, format), format);
     }
     let edit = edit.unwrap_or(VideoEdit {
         start_ms: 0,
@@ -279,21 +279,26 @@ pub fn finalize(
     );
     match result {
         Ok(new_stats) => {
+            // 从这儿起要留的是剪好的这份
+            crate::record_rescue::mark(&out);
+            crate::record_rescue::unmark(tmp);
             let _ = std::fs::remove_file(tmp);
-            report(app, gif_record::save(app, &out, &new_stats, format), format);
+            report(app, gif_record::save(app, &out, &new_stats, format), format)
         }
         Err(err) => {
             let _ = std::fs::remove_file(&out);
             tracing::error!("导出剪辑失败：{err}");
             wm::toast(app, "error", format!("剪辑失败，按原样保存：{err}"));
-            report(app, gif_record::save(app, tmp, stats, format), format);
+            report(app, gif_record::save(app, tmp, stats, format), format)
         }
     }
 }
 
-fn report(app: &AppHandle, result: AppResult<()>, format: RecordFormat) {
-    if let Err(err) = result {
+/// 没存成就提示一句。存成了返回 true
+fn report(app: &AppHandle, result: AppResult<()>, format: RecordFormat) -> bool {
+    if let Err(err) = &result {
         tracing::error!(?format, "保存录制失败：{err}");
         wm::toast(app, "error", format!("保存失败：{err}"));
     }
+    result.is_ok()
 }

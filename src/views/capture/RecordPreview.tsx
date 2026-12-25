@@ -13,6 +13,7 @@ import { useTranslation } from 'react-i18next';
 
 import { useEvent } from '@/lib/events';
 import { gif } from '@/lib/ipc';
+import { PRESET_BLUE } from '@/lib/presetColors';
 import { useSettings } from '@/lib/settings';
 import type { AnnotationEngine } from '@/views/annotate/engine';
 import type { Tool } from '@/views/annotate/model';
@@ -127,7 +128,7 @@ export function EffectsPreview({ rect, s }: { rect: Rect; s: number }) {
         }
         ctx.globalAlpha = 1;
       }
-      const accent = r.clickColor || '#1677ff';
+      const accent = r.clickColor || PRESET_BLUE;
       // 按着的鼠标键：指针右下一个小鼠标，按着的那半边上色
       if (r.mouseButtons && c && st.buttons) {
         const cx = c.x + 22;

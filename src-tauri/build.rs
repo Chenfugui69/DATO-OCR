@@ -1,3 +1,6 @@
+#[path = "src/brand_ids.rs"]
+mod brand_ids;
+
 fn main() {
     // macOS 在 exFAT / FAT / 网络盘上会给带扩展属性的文件生成 `._名字` 伴生文件。
     // tauri-build 把 capabilities/ 下的每个文件都当权限配置解析，读到它们就报
@@ -6,7 +9,31 @@ fn main() {
     for dir in ["capabilities", "../dist"] {
         remove_apple_double(std::path::Path::new(dir));
     }
-    tauri_build::build()
+    let windows = tauri_build::WindowsAttributes::new().append_rc_content(icon_resources());
+    let attributes = tauri_build::Attributes::new().windows_attributes(windows);
+    if let Err(error) = tauri_build::try_build(attributes) {
+        println!("{error:#}");
+        std::process::exit(1);
+    }
+}
+
+/// 几款配色的软件图标放进 exe 的资源里，运行时按资源号取（见 `platform/windows/brand_icon.rs`）。
+/// 只有给 Windows 编译时用得上，别的平台 tauri-build 不看这一段
+fn icon_resources() -> String {
+    let root = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let dir = std::path::Path::new(&root).join("icons").join("variants");
+    println!("cargo:rerun-if-changed=src/brand_ids.rs");
+    brand_ids::VARIANTS
+        .iter()
+        .zip(brand_ids::FIRST_RESOURCE..)
+        .map(|(id, number)| {
+            let file = dir.join(format!("{id}.ico"));
+            println!("cargo:rerun-if-changed={}", file.display());
+            // RC 文件的字符串里反斜杠要写两遍
+            let path = file.display().to_string().replace('\\', "\\\\");
+            format!("{number} ICON \"{path}\"\n")
+        })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]

@@ -175,6 +175,11 @@ pub fn point_to_physical_in(screens: &[Screen], p: CGPoint) -> (i32, i32) {
     }
 }
 
+/// 这个点（全局点坐标）所在的屏，一个点是几个像素
+pub fn scale_at(p: CGPoint) -> f64 {
+    screen_for_point(&screens(), p).map_or(1.0, |s| s.scale)
+}
+
 pub fn point_to_physical(p: CGPoint) -> (i32, i32) {
     point_to_physical_in(&screens(), p)
 }

@@ -12,6 +12,7 @@
 //! | 抓屏 | GDI / 自己开的 WGC 会话（xcap 只枚举显示器） | CGWindowListCreateImage，需「屏幕录制」权限 |
 //! | 窗口枚举 | EnumWindows + DWM 扩展边框 | CGWindowListCopyWindowInfo |
 //! | 冻结底图层 | 分层窗口 + UpdateLayeredWindow | NSWindow + CALayer |
+//! | 贴图的画面 | 合成视觉对象 + D3D11 表面 | CALayer |
 //! | 浮层窗口 | 置顶窗口 | 不激活应用的 NSPanel |
 //! | 剪贴板 | AddClipboardFormatListener | NSPasteboard changeCount 轮询 |
 //! | 输入模拟 | SendInput | CGEvent，需「辅助功能」权限 |
@@ -19,6 +20,8 @@
 //! | 密钥 | DPAPI | 钥匙串里的主密钥 + AES-GCM |
 //! | 系统 OCR | Windows.Media.Ocr | Vision.framework |
 
+mod asking;
+pub mod fields;
 mod generic;
 pub mod types;
 
@@ -38,10 +41,13 @@ use std::path::Path;
 use std::sync::mpsc::Sender;
 
 use image::RgbaImage;
-use tauri::utils::config::WindowEffectsConfig;
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow, WebviewWindowBuilder};
 
 use crate::error::AppResult;
+
+/// 运行时换软件图标：`apply`（程序坞 / 所有窗口和快捷方式）、`apply_to_window`（新建的窗口）、`tray`。
+/// 上层见 `crate::brand_icon`
+pub use sys::brand_icon;
 
 /// 进程启动最早期调用：声明 Per-Monitor V2 DPI 感知等。
 pub fn init_process() {
@@ -168,21 +174,14 @@ pub fn editable_at(x: i32, y: i32) -> Option<bool> {
     }
 }
 
-/// 现在选中的字在屏幕上的位置（划词按钮"跟着文段"用）。macOS 的划词监听自己就带着它，这里只有 Windows 要问
-pub fn selection_text_bounds(x: i32, y: i32) -> Option<TextBounds> {
-    #[cfg(windows)]
-    {
-        sys::elements::selection_bounds(x, y)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (x, y);
-        None
-    }
-}
-
-/// 摄像头画面（录视频时叠在角落）：`start(边长)` 之后 `latest` 随时取最新一帧（正方形、已镜像）
+/// 摄像头画面（录视频时叠在角落）：`start(边长, 回调)` 之后每来一帧（正方形、已镜像）调一次回调，
+/// drop 时关掉设备。什么时候开关、画面算不算数归 `record_camera` 管
 pub use sys::Camera;
+
+/// 电脑上有没有摄像头（只看设备在不在，不打开）
+pub fn camera_present() -> bool {
+    sys::camera_present()
+}
 
 /// 剪辑录好的视频：取一段、变速，按 `encoding` 重新编码；`mix` 时几条音轨混成一条，否则各自保留
 pub fn export_video(
@@ -299,9 +298,36 @@ pub fn app_info_of(window: WindowHandle) -> Option<AppInfo> {
     sys::window_enum::app_info_of(window)
 }
 
+/// 认程序用的名字，小写：Windows 是 exe 文件名（`code.exe`），macOS 是包标识（`com.microsoft.vscode`）
+pub fn app_id_of(window: WindowHandle) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        sys::window_enum::bundle_id_of(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let path = app_info_of(window)?.exe_path?;
+        Some(path.file_name()?.to_string_lossy().to_lowercase())
+    }
+}
+
 /// 把焦点还给指定窗口（绕过前台锁）。
 pub fn focus_window(window: WindowHandle) -> AppResult<()> {
     sys::input::focus_window(window)
+}
+
+/// 点了开始录制，把焦点交给选区下面的窗口。和 `focus_window` 的差别只在 Windows：不挂输入队列、
+/// 不等对方回应。底下多半是刚打开的资源管理器，它正忙的时候挂上去，我们的主线程会跟着停，而收录制框的
+/// 路（工具条、热键、托盘）全要经过主线程。用户刚点过我们的窗口，切前台本来就有权限，用不着绕
+pub fn hand_over_focus(window: WindowHandle) -> AppResult<()> {
+    #[cfg(windows)]
+    {
+        sys::input::hand_over_focus(window)
+    }
+    #[cfg(not(windows))]
+    {
+        focus_window(window)
+    }
 }
 
 /// 长截图：让滚轮发给这个窗口。Windows 上要把焦点交给它；macOS 的滚轮跟着鼠标走，不用动。
@@ -327,6 +353,12 @@ pub fn can_synthesize_scroll(prompt: bool) -> bool {
 pub const SCROLL_UNIT: (i32, f64) = (120, 100.0 / 120.0);
 #[cfg(target_os = "macos")]
 pub const SCROLL_UNIT: (i32, f64) = (1, 1.0);
+
+/// 长截图的输入钩子还吞不吞 Enter / Esc / Backspace。平时一直吞（装钩子时自动复位成吞）；采集线程卡住时
+/// 没人处理这些键，再吞下去整个系统的这三个键都失灵，先放行（见 `capture::session_watch`）
+pub fn set_longshot_keys_capture(on: bool) {
+    sys::hook::set_swallow_keys(on);
+}
 
 /// 长截图的输入钩子要不要吞掉空格（自动滚动进行中拿它当暂停键）。钩子卸载时自动复位
 pub fn set_longshot_space_capture(on: bool) {
@@ -431,6 +463,30 @@ pub fn unlock_frame_rate(window: &WebviewWindow) {
     sys::effects::unlock_frame_rate(window);
 }
 
+/// 鼠标滚轮平滑（设置 › 通用）：`smooth` 开关，`speed` 速度百分比。立即生效，哪个线程都能调。
+/// 只有 macOS 要做：WKWebView 对普通滚轮没有任何平滑；WebView2 自带，不再叠一层。
+pub fn set_wheel_feel(smooth: bool, speed: u32) {
+    #[cfg(target_os = "macos")]
+    sys::wheel::set_feel(smooth, speed);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (smooth, speed);
+}
+
+/// 装上滚轮平滑的监听，启动时调一次（见 `macos/wheel.rs`）。
+pub fn install_wheel() {
+    #[cfg(target_os = "macos")]
+    sys::wheel::install();
+}
+
+/// 登记一个网页窗口：滚轮在里面是干什么用的。没登记的窗口滚轮原样放行。
+/// 每个窗口的页面开始加载时调（`lib.rs` 的 `on_page_load`）。
+pub fn track_wheel(window: &WebviewWindow, usage: WheelUse) {
+    #[cfg(target_os = "macos")]
+    sys::wheel::track(window, usage);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, usage);
+}
+
 /// 结束这个窗口的网页进程（页面卡死时用，见 web_watch.rs）。结束了返回 true；macOS 之后系统会通知
 /// 网页进程没了、页面自动重新加载，Windows 要上层自己重新加载。做不到返回 false，由上层直接重新加载页面。
 pub fn kill_web_content(window: &WebviewWindow) -> bool {
@@ -459,6 +515,25 @@ pub fn track_webview_idle(window: &WebviewWindow) {
 /// 让窗口永远不被激活（点它、显示它都不抢焦点）。悬浮按钮这类"浮在别人上面"的窗口用。
 pub fn set_no_activate(window: &WebviewWindow) {
     sys::effects::set_no_activate(window);
+}
+
+/// 浮在别的程序上的小窗口（验证码小条）只有 `areas` 那几块点得到，别处点下去落到底下的程序里。
+/// `None` = 哪儿都点不到（正在收起）。**只能在 UI 线程调用**
+///
+/// macOS：点击由页面自己收，`pressed` 不会被调。Windows：WebView2 被点时可能把键盘焦点抢走，
+/// 所以点击在系统监听里就吞掉，点了第几块交给 `pressed`。
+pub fn set_click_areas(window: &WebviewWindow, areas: Option<&ClickAreas>, pressed: fn(&AppHandle, usize)) {
+    #[cfg(windows)]
+    sys::hint_hook::set(window, areas, pressed);
+    #[cfg(not(windows))]
+    {
+        let _ = pressed;
+        // 四周留给阴影的那圈正盖在输入框上，不能挡住它
+        let part = areas.map_or((0, 0, 0, 0), |a| {
+            (a.panel.x - a.window.x, a.panel.y - a.window.y, a.panel.width as i32, a.panel.height as i32)
+        });
+        sys::effects::set_rect_region(window, Some(part));
+    }
 }
 
 /// 建一个浮层窗口：能浮在别的程序（包括全屏的）上面，收键盘时不把用户正在用的程序切走。
@@ -504,9 +579,10 @@ pub fn frame_window<'a, R: Runtime, M: Manager<R>>(
     sys::effects::frame_window(builder)
 }
 
-/// 主窗口这类窗口的系统材质；`glass` 为 false 时不用材质。
-pub fn window_effects(glass: bool) -> Option<WindowEffectsConfig> {
-    sys::effects::window_effects(glass)
+/// "正经窗口"的底。`sidebar` = 左边多宽（逻辑像素）是系统的侧栏材质，`None` = 整窗实底；`glass` 为 false
+/// 时不用材质。Windows 的 Mica 只能铺满整个窗口，`sidebar` 不起作用，露哪一块由页面决定。只能在 UI 线程调用。
+pub fn set_window_material(window: &WebviewWindow, glass: bool, sidebar: Option<f64>) {
+    sys::effects::set_window_material(window, glass, sidebar);
 }
 
 /// 一次同时改窗口位置和大小（屏幕物理像素，和 `MonitorInfo` 同一套坐标）。
@@ -536,12 +612,9 @@ pub fn set_round_region(window: &WebviewWindow, radius: u32) {
     sys::effects::set_round_region(window, radius);
 }
 
-/// 毛玻璃背板铺满时四周留出的边（物理像素），页面在这圈里画阴影。只有 Windows 有；只能在 UI 线程调用
+/// 毛玻璃背板铺满时四周留出的边（物理像素），页面在这圈里画阴影。只能在 UI 线程调用
 pub fn set_backdrop_pad(window: &WebviewWindow, pad: u32) {
-    #[cfg(windows)]
     sys::effects::set_backdrop_pad(window, pad);
-    #[cfg(not(windows))]
-    let _ = (window, pad);
 }
 
 /// 毛玻璃背板：`Some(物理像素半径)` 挂上 / 更新，`None` 去掉（见 windows/effects.rs）。只能在 UI 线程调用。
@@ -595,9 +668,137 @@ pub fn draw_cursor(image: &mut image::RgbaImage, origin: (i32, i32)) {
     sys::cursor::draw_cursor(image, origin);
 }
 
+/// 整个窗口淡到 `alpha`（`ms` = 0 立刻）。只有 macOS 做：那里毛玻璃和页面是一层窗口，一起淡不用对帧。
+/// Windows 是空操作：出场、收起一直由页面的动画加 `fade_backdrop` 做。
+pub fn fade_window(window: &WebviewWindow, alpha: f64, ms: u32) {
+    sys::effects::fade_window(window, alpha, ms);
+}
+
 /// 原生隐藏（配合 `show_without_activate` 用）。
 pub fn hide_window(window: &WebviewWindow) {
     sys::effects::hide_window(window);
+}
+
+// ───────────────────────── 贴图的画面 ─────────────────────────
+//
+// 贴图的图片由原生图层画（macOS 是 CALayer，Windows 是合成视觉对象），垫在网页下面；网页只画上面的文字层、按钮。
+// 网页的画面比窗口晚一两帧，图让它画的话，缩放时鼠标底下的点每一帧都在晃。图层挂不上时退回网页画。
+//
+// 位置和大小用"屏幕单位"：macOS 是点，Windows 是物理像素；原点左上、y 向下。上层只管算，不用知道是哪种。
+// **除了 `scaled`，以下函数只能在 UI 线程调用**。
+
+pub mod pins {
+    use super::*;
+    use crate::pin_zoom::Rect;
+    use std::sync::Arc;
+
+    /// 贴图这一刻长什么样
+    #[derive(Clone, Copy, Debug)]
+    pub struct Shape {
+        /// 图片（收起时是小圆点）在屏幕上的矩形
+        pub rect: Rect,
+        /// 四周给阴影留的边
+        pub margin: f64,
+        /// 所在的屏一个单位是几个设备像素（Windows 上恒为 1，用不上）
+        #[cfg_attr(windows, allow(dead_code))]
+        pub px: f64,
+        /// 收成小圆点了
+        pub dot: bool,
+    }
+
+    /// 贴图上的一次滚轮、捏合，已经换算成"滚了几格"（往上为正，可以是零点几格）
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Input {
+        /// 缩放。`direct`：触控板、平滑滚动软件发的连续小增量，要跟手；false 是鼠标的一整格，要补上过程
+        Zoom { notches: f64, direct: bool },
+        /// 按着 ⌘ / Ctrl 滚：调不透明度
+        Opacity { notches: f64 },
+        /// 触控板捏合：这一下放大了多少（0.1 = 放大 10%）
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        Pinch { by: f64 },
+    }
+
+    /// 挂在窗口网页底下的图片。丢掉就摘下来、放掉像素
+    pub use sys::pin_surface::Surface;
+    /// 跟着屏幕刷新率走的时钟
+    pub use sys::pin_surface::FrameClock;
+
+    /// 在缩放是 `scale` 的屏上截的图，几个像素合一个单位
+    pub fn px_per_unit(scale: f64) -> f64 {
+        sys::pin_surface::px_per_unit(scale)
+    }
+
+    /// 四周留的边（`logical` 是逻辑像素；`scale_factor` 是窗口所在屏的缩放）
+    pub fn margin(logical: f64, scale_factor: f64) -> f64 {
+        sys::pin_surface::margin(logical, scale_factor)
+    }
+
+    /// 一个 CSS 像素是几个单位
+    pub fn css_unit(scale_factor: f64) -> f64 {
+        sys::pin_surface::css_unit(scale_factor)
+    }
+
+    /// 屏幕物理坐标（图片左上角）→ 单位
+    pub fn to_units(at: (i32, i32), width: u32, height: u32) -> (f64, f64) {
+        sys::pin_surface::to_units(at, width, height)
+    }
+
+    /// 这个位置所在的屏，一个单位是几个设备像素
+    pub fn pixel_scale(rect: Rect) -> f64 {
+        sys::pin_surface::pixel_scale(rect)
+    }
+
+    pub fn cursor() -> (f64, f64) {
+        sys::pin_surface::cursor()
+    }
+
+    /// 窗口外框现在的位置和大小
+    pub fn window_rect(window: &WebviewWindow) -> Option<Rect> {
+        sys::pin_surface::window_rect(window)
+    }
+
+    /// 图和窗口一次摆好。返回图片左上角离窗口左上角多远；窗口没了返回 `None`
+    pub fn place(
+        window: &WebviewWindow,
+        surface: Option<&Surface>,
+        shape: &Shape,
+    ) -> Option<(f64, f64)> {
+        sys::pin_surface::place(window, surface, shape)
+    }
+
+    /// 刚摆好的画面马上交给系统
+    pub fn flush() {
+        sys::pin_surface::flush()
+    }
+
+    /// `f` 里改的东西同一帧上屏
+    pub fn together<R>(f: impl FnOnce() -> R) -> R {
+        sys::pin_surface::together(f)
+    }
+
+    /// 高质量缩成正好 `width`×`height`。`opaque`：图里没有透明的地方。大图要几十毫秒，放后台线程做
+    pub fn scaled(
+        image: &Arc<RgbaImage>,
+        width: u32,
+        height: u32,
+        opaque: bool,
+    ) -> Option<RgbaImage> {
+        sys::pin_surface::scaled(image, width, height, opaque)
+    }
+
+    /// 等这一轮事件处理完再做（窗口库会把刚建好的窗口再摆一次，摆在它后面才算数）
+    pub fn next_turn(f: impl FnOnce() + Send + 'static) {
+        sys::pin_surface::next_turn(f)
+    }
+
+    /// 贴图上的滚轮、捏合交给 `handler(标签, 输入)`，返回 false = 不要。启动时调一次。
+    /// Windows 没有这条路（WebView2 自己收滚轮），由页面报上来（`pin_zoom_by`、`pin_opacity_by`）
+    pub fn on_input(handler: fn(&str, Input) -> bool) {
+        #[cfg(target_os = "macos")]
+        sys::pin_surface::on_input(handler);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handler;
+    }
 }
 
 // ───────────────────────── 冻结底图层 ─────────────────────────
@@ -648,11 +849,23 @@ pub fn start_clipboard_listener(tx: Sender<ClipboardSnapshot>) -> AppResult<()> 
 }
 
 pub fn clipboard_write(payload: &ClipboardPayload) -> AppResult<()> {
-    sys::clipboard::write(payload)?;
+    sys::clipboard::write(payload, false)?;
     if matches!(payload, ClipboardPayload::Image { .. }) {
         OWN_IMAGE.store(u64::from(sys::clipboard::sequence_number()), std::sync::atomic::Ordering::SeqCst);
     }
     Ok(())
+}
+
+/// 写带密钥的内容（两步验证码、框住了两步验证二维码的图）：照样能粘贴，但标上「别记」，
+/// 守规矩的剪贴板工具不会留下它，也不经通用剪贴板 / 云剪贴板传到别的设备。
+/// 只写系统剪贴板；要让自己的历史也不记，用 `clipboard::write_secret`
+pub fn clipboard_write_secret(payload: &ClipboardPayload) -> AppResult<()> {
+    sys::clipboard::write(payload, true)
+}
+
+/// 清空系统剪贴板
+pub fn clipboard_clear() -> AppResult<()> {
+    sys::clipboard::clear()
 }
 
 /// 我们自己最近一次往剪贴板里写图片之后的序列号（`u64::MAX` = 还没写过）
@@ -665,6 +878,24 @@ pub fn is_own_image(sequence: u32) -> bool {
 
 pub fn clipboard_read_text() -> Option<String> {
     sys::clipboard::read_text()
+}
+
+/// 用户自己按了粘贴，要剪贴板里的图片或文件。不看「要不要记进历史」的设置和标记：不是要记，是他现在要用。
+/// 会解码，别在主线程上调
+pub fn clipboard_read_picture() -> Option<Picture> {
+    sys::clipboard::read_picture()
+}
+
+/// 用系统的解码器打开一张图：`image` 库不认的格式（HEIC、WebP、TIFF……）。只有 macOS 有，别处一律 None。
+/// 不按拍照方向摆正；太大的（见 `clipboard::MAX_IMAGE_PIXELS`）也是 None
+pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
+    #[cfg(target_os = "macos")]
+    return sys::clipboard::decode_bytes(bytes);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bytes;
+        None
+    }
 }
 
 /// 整份备份当前剪贴板（划词翻译模拟复制前用，事后原样恢复）。
@@ -758,9 +989,41 @@ pub fn probe_selection() -> String {
 
 pub struct SelectionWatchGuard(#[allow(dead_code)] sys::selection_hook::Guard);
 
+/// 盯着鼠标按下和切换程序（"点外面收起"用，见 `outside`）。只看不吞。守卫 drop 时卸载。
+/// `handler` 在 macOS 上从主线程调，Windows 上从钩子线程调，必须马上返回。
+pub fn watch_presses(handler: fn(Press)) -> AppResult<PressWatchGuard> {
+    sys::press_watch::install(handler).map(PressWatchGuard)
+}
+
+pub struct PressWatchGuard(#[allow(dead_code)] sys::press_watch::Guard);
+
+/// 鼠标现在是不是在输入法候选框、屏幕键盘（macOS 还有系统截图的蒙层）这类"帮手"的窗口上：点它们不算离开浮层。
+/// `watch_presses` 自己已经扣掉了，这个给划词监听那条路用
+pub fn cursor_on_helper() -> bool {
+    #[cfg(windows)]
+    {
+        sys::press_watch::cursor_on_helper()
+    }
+    #[cfg(not(windows))]
+    {
+        sys::window_enum::cursor_on_helper()
+    }
+}
+
 /// 告诉划词钩子悬浮按钮的位置（屏幕物理坐标）；None = 按钮已隐藏。
 pub fn set_selection_button_rect(rect: Option<PhysicalRect>) {
     sys::selection_hook::set_button_rect(rect);
+}
+
+/// 告诉划词监听现在的设置：要不要问选中了什么字、按着哪个键直接翻译。装监听之前、每次改设置都要调；
+/// 监听卸掉时不清
+pub fn set_selection_options(options: SelectionOptions) {
+    sys::selection_hook::set_options(options);
+}
+
+/// 鼠标按到第几次了（哪个键都算；只在划词监听装着时数，点在悬浮按钮上的不算）。和 `SelectedText::press` 比
+pub fn selection_presses() -> u64 {
+    sys::selection_hook::presses()
 }
 
 // ───────────────────────── 密钥 ─────────────────────────
@@ -771,6 +1034,13 @@ pub fn protect(plain: &[u8]) -> AppResult<Vec<u8>> {
 
 pub fn unprotect(cipher: &[u8]) -> AppResult<Vec<u8>> {
     sys::secret::unprotect(cipher)
+}
+
+/// 用户点了「重试」：macOS 上钥匙串拒绝过一次后一分钟内不再问，不清掉的话点了也没有反应。
+/// Windows 的 DPAPI 不弹框、不记失败，什么都不用做
+pub fn retry_unprotect() {
+    #[cfg(target_os = "macos")]
+    sys::secret::forget_failure();
 }
 
 // ───────────────────────── 系统信息 ─────────────────────────
@@ -855,6 +1125,20 @@ pub fn render_pdf_page(doc: &PdfDocument, index: usize, width: u32, height: u32)
 pub fn scan_codes(image: &RgbaImage) -> AppResult<Vec<ScannedCode>> {
     sys::scan_codes(image)
 }
+
+/// 系统自带的确认框，问一件做了就收不回来的事：默认停在「不做」上，按 Esc、直接关掉也算不做。
+/// 会等到用户点了为止，不能在主线程上调。Windows 上按钮是系统语言的「是 / 否」，`body` 要写成问句
+pub fn ask_risky(app: &AppHandle, title: &str, body: &str, proceed: &str, cancel: &str) -> bool {
+    sys::ask_risky(app, title, body, proceed, cancel)
+}
+
+/// 系统自带的提示框，只有一个「好」。会等到用户点了为止，所以只在 `crate::startup_error` 单独起的那个进程里用
+pub fn alert(title: &str, body: &str) {
+    sys::alert(title, body);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub use sys::alert_for;
 
 /// 剪贴板卡片的系统原生拖拽（只有 macOS；Windows 还是自己画的影子窗口）
 #[cfg(target_os = "macos")]

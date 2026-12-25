@@ -211,8 +211,9 @@ describe('位置', () => {
     const padded = matchRect(block, 2, 13);
     expect(padded.x).toBeLessThan(r.x);
     expect(padded.y).toBeLessThan(50);
-    // 往外扩不超出整行框太多
-    expect(padded.x + padded.width).toBeLessThanOrEqual(100 + block.width + 5);
+    // 左右各扩 0.4 个行高：位置是估的，差半个数字也还盖得住。但不超出整行框太多
+    expect(r.x - padded.x).toBeCloseTo(8, 3);
+    expect(padded.x + padded.width).toBeLessThanOrEqual(100 + block.width + 8.001);
   });
 
   it('差不多整行都是的就盖整行', () => {

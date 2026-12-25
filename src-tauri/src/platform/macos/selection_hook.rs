@@ -1,7 +1,7 @@
 //! 划词监听：认出"像是刚选了一段文字"的鼠标手势。
 //!
-//! 判定和 Windows 一样：左键拖动超过一小段距离，或双击 / 三击；并且按下或松开时光标是
-//! 文本光标（I 形）。按住 ⌥ / ⌃ 选字是明确的意图，不要求 I 形光标。
+//! 判定和 Windows 一样：左键拖动超过一小段距离，或双击 / 三击；并且那个程序说选中了字（问不到时，
+//! 按下或松开时光标是 I 形）。按住"直接翻译"的那个键选字是明确的意图，两样都不看。
 //!
 //! 用 `NSEvent` 的全局监听（别的应用里的鼠标事件，只读，不需要权限）加本地监听（落在我们
 //! 自己窗口上的）。悬浮按钮上的点击在本地监听里直接吞掉：按钮是不抢焦点的面板，被吞的点击
@@ -15,12 +15,14 @@ use block2::RcBlock;
 use objc2_app_kit::{NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType};
 use parking_lot::Mutex;
 
+use super::elements::TreeUser;
 use super::ffi;
 use super::geometry;
 use super::hook::Monitors;
 use super::util::on_main;
 use crate::error::AppResult;
-use crate::platform::{PhysicalRect, SelectionEvent, TextBounds};
+use crate::platform::asking::{Answer, Asking};
+use crate::platform::{PhysicalRect, SelectedText, SelectionEvent, SelectionOptions, TextBounds};
 
 /// 拖动距离达到这么多逻辑像素才算"拖选"
 const DRAG_MIN_POINTS: f64 = 6.0;
@@ -42,6 +44,7 @@ struct HookState {
     button: Option<PhysicalRect>,
     /// 吞掉了按钮上的按下，对应的抬起也要吞
     swallow_up: bool,
+    options: SelectionOptions,
 }
 
 static STATE: Mutex<HookState> = Mutex::new(HookState {
@@ -49,6 +52,7 @@ static STATE: Mutex<HookState> = Mutex::new(HookState {
     down: None,
     button: None,
     swallow_up: false,
+    options: SelectionOptions::NONE,
 });
 
 pub struct Guard {
@@ -65,8 +69,8 @@ impl Drop for Guard {
         st.down = None;
         st.button = None;
         drop(st);
-        // 划词监听为了问选区给 Chromium 系浏览器打开的 AXEnhancedUserInterface，不用了拨回去
-        super::elements::restore_enhanced();
+        // 为了问选区给浏览器打开的辅助功能树，划词不用了；别人（验证码提示、截图）也不用的才真的关
+        super::elements::release_trees(TreeUser::Selection);
     }
 }
 
@@ -116,6 +120,25 @@ pub fn set_button_rect(rect: Option<PhysicalRect>) {
     }
 }
 
+pub fn set_options(options: SelectionOptions) {
+    STATE.lock().options = options;
+}
+
+/// 见 `platform::selection_presses`
+pub fn presses() -> u64 {
+    PRESS.load(Ordering::SeqCst)
+}
+
+/// 在我们自己的窗口里滚了滚轮，但那个事件被 `wheel` 拿去平滑了（这里的本地监听不一定收得到）：
+/// 小圆点照样要收起来
+pub(super) fn own_window_scrolled() {
+    let mut st = STATE.lock();
+    st.down = None;
+    if st.button.is_some() {
+        send(&st, SelectionEvent::Dismiss);
+    }
+}
+
 /// 系统当前的光标像不像 I 形：热点在正中间，而且不是方方正正的大十字。只在问不到系统"有没有选中文字"时用。
 ///
 /// 拿不到别的应用的光标对象本身，只能看图片的样子。以前是和 `NSCursor.IBeamCursor` 比热点和大小，
@@ -148,9 +171,12 @@ fn cursor_shape() -> String {
     }
 }
 
-/// 每按下一次左键加一：松开后隔一小会儿才上报"选了字"，这期间又按下了（双击接三击）就不报了，
+/// 每按下一次鼠标（哪个键都算）加一：松开后隔一小会儿才上报"选了字"，这期间又按下了（双击接三击）就不报了，
 /// 免得上一次的按钮在新的一次选字中途冒出来。
 static PRESS: AtomicU64 = AtomicU64::new(0);
+
+/// 上一次选的字的指纹，见 `Asking`
+static LAST_TEXT: AtomicU64 = AtomicU64::new(0);
 
 /// 问系统"选中了什么字"的结果
 #[derive(Debug)]
@@ -531,7 +557,7 @@ fn selected_text(screens: &[geometry::Screen]) -> Selection {
         // 对方程序卡住时别跟着卡
         ffi::AXUIElementSetMessagingTimeout(app, 0.25);
         // 浏览器、Electron 程序默认不建辅助功能树，问不出选区；第一次问到时打开（和截图框选元素共用）
-        super::elements::enable_tree(pid, app);
+        super::elements::enable_tree(pid, app, TreeUser::Selection);
         let focused = copy_attr(app, "AXFocusedUIElement");
         ffi::CFRelease(app);
         let Some(mut current) = focused else {
@@ -583,6 +609,8 @@ fn handle(event: &NSEvent) -> bool {
         st.down = None;
         if kind != NSEventType::ScrollWheel {
             send(&st, SelectionEvent::PointerDown);
+            // 选完马上点右键（要复制）：还在问选中了什么的那一次也作废，不然圆点晚冒出来，盖在菜单上
+            PRESS.fetch_add(1, Ordering::SeqCst);
         }
         if st.button.is_some() {
             send(&st, SelectionEvent::Dismiss);
@@ -637,23 +665,30 @@ fn handle(event: &NSEvent) -> bool {
         let (alt, ctrl) = (down.alt || alt, down.ctrl || ctrl);
         let (x0, x1) = (down.at.0.min(pt.0), down.at.0.max(pt.0));
         let (y0, y1) = (down.at.1.min(pt.1), down.at.1.max(pt.1));
-        let selected = move |text, text_rect| SelectionEvent::Selected {
-            anchor: PhysicalRect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32),
-            end: pt,
-            alt,
-            ctrl,
-            text,
-            text_rect,
+        let press = PRESS.load(Ordering::SeqCst);
+        let clicks = u32::try_from(down.clicks).unwrap_or(1);
+        let selected = move |text, text_rect| {
+            SelectionEvent::Selected(SelectedText {
+                anchor: PhysicalRect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32),
+                end: pt,
+                alt,
+                ctrl,
+                clicks,
+                press,
+                text,
+                text_rect,
+            })
         };
         let ibeam = down.ibeam || is_ibeam_cursor();
-        if alt || ctrl {
+        // 按着"直接翻译"的那个键：马上报。按着别的键和没按一样，照样要问选中了什么
+        if st.options.direct_held(alt, ctrl) {
             send(&st, selected(None, None));
         } else if let Some(tx) = st.tx.clone() {
             // 直接问系统有没有选中文字，比猜光标准。要跨进程问，放到别的线程，稍等一下让对方把选区更新完。
             // 问不到（没有「辅助功能」权限、对方程序不支持）才看光标像不像 I 形
             let cursor = cursor_shape();
-            let press = PRESS.load(Ordering::SeqCst);
             let screens = screens.clone();
+            let mut asking = Asking::new(st.options.need_language, &LAST_TEXT);
             std::thread::spawn(move || {
                 let mut waited = 0;
                 let mut result = Selection::Unknown;
@@ -665,7 +700,12 @@ fn handle(event: &NSEvent) -> bool {
                         return;
                     }
                     result = selected_text(&screens);
-                    if matches!(result, Selection::Text(..)) {
+                    let answer = match &result {
+                        Selection::Text(text, _) => Answer::Text(text),
+                        Selection::Empty => Answer::Empty,
+                        Selection::Unknown => Answer::Unknown,
+                    };
+                    if asking.settled(answer) {
                         break;
                     }
                 }

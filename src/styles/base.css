@@ -24,6 +24,20 @@ body {
   cursor: default;
 }
 
+/* 韩文按词换行：默认是任意两个音节之间都能断，一个词会被拆到两行，最后一个音节单独掉到下一行。
+   overflow-wrap 兜底：混在界面里的中文、网址没有空格，一行放不下时照样能断，不会伸出去。
+   剪贴板那四个视图保持原样（见 tokens.css 最后一节） */
+:root:lang(ko):not([data-view='clipboard'], [data-view='preview'], [data-view='clip-peek'], [data-view='clip-ghost']) {
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+/* 用户自己的内容不跟界面语言走：中文、日文没有空格，按词换行会一截一截地断。
+   套 :where 是为了不占优先级，各处自己写了折行方式的照旧 */
+:where(:root:lang(ko):not([data-view='clipboard'], [data-view='preview'], [data-view='clip-peek'], [data-view='clip-ghost']))
+  :where(textarea, [contenteditable], .cn-selectable) {
+  word-break: normal;
+}
+
 #root {
   height: 100%;
 }
@@ -63,8 +77,8 @@ img {
 }
 
 :focus-visible {
-  outline: 1.5px solid var(--cn-accent);
-  outline-offset: 1px;
+  outline: var(--cn-focus-width) solid var(--cn-accent);
+  outline-offset: var(--cn-focus-offset);
 }
 
 /* ── 滚动条：细、圆、悬停才明显 ── */
@@ -88,7 +102,8 @@ img {
   background: transparent;
 }
 
-/* ── 玻璃材质（规格 06 §3.2）：同屏最多 3 个，禁止对 blur 做动画 ── */
+/* ── 玻璃材质：同屏最多 3 个，禁止对 blur 做动画。
+   只给浮在别的画面上的面板用；主窗口、弹窗、菜单、提示条都是实底 ── */
 .cn-glass,
 .cn-glass-thin,
 .cn-glass-thick,
@@ -137,16 +152,12 @@ img {
 [data-glass='off'] .cn-glass-chrome {
   background: var(--cn-bg-elevated);
   backdrop-filter: none;
-  border: 0.5px solid var(--cn-separator);
+  border: 0.5px solid var(--cn-edge);
 }
 [data-glass='off'] .cn-glass::before,
 [data-glass='off'] .cn-glass-thin::before,
 [data-glass='off'] .cn-glass-thick::before {
   display: none;
-}
-
-.cn-hairline-top {
-  box-shadow: inset 0 0.5px 0 var(--cn-separator);
 }
 
 .cn-mono {
@@ -213,6 +224,18 @@ img {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
+  :where(*),
+  :where(*)::before,
+  :where(*)::after {
+    transition-property: none;
+  }
+}
+/* 上面给每个元素都加了时长，而没写过 transition 的元素默认是"什么都过渡"：换个类名（转圈换成列表）、改个位置，
+   都要晚一帧才到，看着就是跳一下。没写过的干脆不过渡；写过的权重都比这条高，不受影响 */
+:where([data-reduced-motion='true'] *),
+:where([data-reduced-motion='true'] *)::before,
+:where([data-reduced-motion='true'] *)::after {
+  transition-property: none;
 }
 [data-reduced-motion='true'] *,
 [data-reduced-motion='true'] *::before,

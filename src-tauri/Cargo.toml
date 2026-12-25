@@ -85,10 +85,18 @@ flate2 = "1"
 crc32fast = "1"
 # 读系统的界面语言（界面语言设成「跟随系统」时用）
 sys-locale = "0.3"
+# 划词"这种语言不弹圆点"：查一个汉字在不在简体、繁体、日文的常用字里（GB2312 / Big5 / JIS），
+# 比手写字表全。charset、rxing 本来就在用，不多带东西（Apache-2.0 / MIT）
+encoding_rs = "0.8"
 imap = "2.4"
 mailparse = "0.16"
 native-tls = "0.2"
 hmac = "0.12"
+# 两步验证（TOTP / HOTP）：绝大多数网站给的密钥按 HMAC-SHA1 算（和上面的 hmac 0.12 配套，RustCrypto）；
+# 密钥是 Base32 写的；明文密钥用完就从内存里抹掉。都是 MIT / Apache-2.0
+sha1 = "0.10"
+data-encoding = "2"
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 # 抓屏（Apache-2.0）。必须开 wgc：默认 GDI 路径在 4K 屏上要 260ms+。

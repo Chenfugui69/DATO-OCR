@@ -32,7 +32,7 @@ use crate::error::{AppError, AppResult};
 use crate::platform;
 use crate::state::state;
 use crate::storage::sync::{self as peers, Peer};
-use crate::storage::{clipboard as repo, now_ms, secrets};
+use crate::storage::{clipboard as repo, now_ms, secrets, Db};
 use crate::{events, net, wm};
 
 use lan::discovery::{self, Advertiser};
@@ -317,11 +317,15 @@ fn unprotect_key(secret: &[u8]) -> Option<crypto::SecretKey> {
 
 fn ensure_member(app: &AppHandle, peer: Peer) {
     let st = state(app);
-    let mut slot = st.sync.member.lock();
-    if slot.as_ref().map(|(id, _)| id) == Some(&peer.device_id) {
-        return;
+    {
+        let mut slot = st.sync.member.lock();
+        if slot.as_ref().map(|(id, _)| id) == Some(&peer.device_id) {
+            return;
+        }
+        *slot = None;
     }
-    *slot = None;
+    // 解密放在 member 锁外面：macOS 上可能要等用户点钥匙串弹框，每次复制都要看一眼这把锁
+    // （`active`），拿着它等的话剪贴板跟着卡住。同一时间只有一个 `reconfigure` 在跑，中间不会被别人填上
     let Some(key) = unprotect_key(&peer.secret) else {
         tracing::warn!("加入主机的密钥解不开（换了电脑或用户？），需要重新加入");
         return;
@@ -346,7 +350,8 @@ fn ensure_member(app: &AppHandle, peer: Peer) {
                 .with(|c| peers::seen(c, &host_id, Some(&addr.to_string())));
         })
     };
-    *slot = Some((peer.device_id, Member::start(creds, on_record, on_address)));
+    let member = Member::start(creds, on_record, on_address);
+    *st.sync.member.lock() = Some((peer.device_id, member));
 }
 
 // ───────────────────────── 发出 / 收到 ─────────────────────────
@@ -416,6 +421,10 @@ fn send_local(app: &AppHandle, id: i64) -> AppResult<()> {
             if text.len() > MAX_TEXT {
                 return Err(AppError::msg("文字太长"));
             }
+            // 新的不会进历史（见 `clipboard::keep_out`），这里防的是以前就记下的
+            if crate::totp::uri::contains_secret(&text) {
+                return Err(AppError::msg("里面有两步验证的密钥"));
+            }
             record.text = Some(text);
         }
         "image" if settings.send_images => {
@@ -426,6 +435,14 @@ fn send_local(app: &AppHandle, id: i64) -> AppResult<()> {
             let bytes = std::fs::read(st.paths.abs(path))?;
             if bytes.len() as u64 > u64::from(settings.max_image_mb) * 1024 * 1024 {
                 return Err(AppError::msg("图片超过同步大小上限"));
+            }
+            // 别的程序复制来的二维码图（浏览器里「复制图片」、系统截图）历史里照记，但不发出去：那张图就是密钥，
+            // 发出去就在每台设备的历史里都留一份。解码加扫码要几百毫秒，这里是专门发这一条的线程，不耽误别人
+            let secret = image::load_from_memory(&bytes)
+                .is_ok_and(|image| crate::totp::guard::has_secret(&image.into_rgba8()));
+            if secret {
+                wm::toast(app, "info", "图里有两步验证的二维码，没有发给别的设备");
+                return Err(AppError::msg("图里有两步验证的二维码"));
             }
             record.image = Some(bytes);
         }
@@ -506,7 +523,26 @@ pub fn receive(app: &AppHandle, record: SyncRecord, via: Via, live: bool) {
         return;
     }
     let st = state(app);
+    // 输入框旁边的提示不靠剪贴板历史，历史关着也要给
+    if live {
+        offer_code(app, &record);
+    }
     if !st.settings.read().clipboard.enabled {
+        return;
+    }
+    // 旧版本、手机网页还会把两步验证的密钥当普通文字发过来：能粘贴，但不进历史，也不再转给别的设备
+    if let Some(text) = record.text.as_ref().filter(|t| crate::totp::uri::contains_secret(t)) {
+        tracing::info!(from = %record.origin_name, "收到的文字里有两步验证的密钥，不记也不转发");
+        if live && st.settings.read().sync.auto_write {
+            let payload = crate::platform::ClipboardPayload::Text {
+                text: text.clone(),
+                html: None,
+                rtf: None,
+            };
+            if let Err(err) = crate::clipboard::write_secret(app, &payload) {
+                tracing::warn!("写入剪贴板失败：{err}");
+            }
+        }
         return;
     }
     {
@@ -524,35 +560,94 @@ pub fn receive(app: &AppHandle, record: SyncRecord, via: Via, live: bool) {
     };
     tracing::info!(id, from = %record.origin_name, kind = %record.kind, "收到同步记录");
     let mut written = false;
+    let is_code = record.tag.as_deref() == Some(crate::otp::TAG);
     if live && st.settings.read().sync.auto_write {
         if let Some(payload) = payload {
-            match crate::clipboard::write_own(app, &payload, Some(id)) {
+            let write = if is_code { crate::clipboard::write_code } else { crate::clipboard::write_own };
+            match write(app, &payload, Some(id)) {
                 Ok(()) => written = true,
                 Err(err) => tracing::warn!("写入剪贴板失败：{err}"),
             }
         }
     }
     // 这台设备自己也刚读到同一个验证码（两边都连着同一个邮箱）就不再提示一遍
-    if live
-        && record.tag.as_deref() == Some(crate::otp::TAG)
-        && crate::otp::first_sight(record.text.as_deref().unwrap_or_default())
-    {
+    if live && is_code && crate::otp::first_sight(record.text.as_deref().unwrap_or_default()) {
         let code = record.text.as_deref().unwrap_or_default();
         let from = &record.origin_name;
+        let mask = st.settings.read().clipboard.otp_mask;
         let message = if written {
-            format!("验证码 {code} 已复制（来自 {from}）")
+            crate::otp::copied_text(code, Some(from), mask)
         } else {
-            format!("收到验证码 {code}（来自 {from}）")
+            crate::otp::received_text(code, from, mask)
         };
         wm::toast(app, "success", message);
     }
     dispatch(app, &record, &via);
 }
 
+/// 刚收到的这条里有没有验证码：有就给输入框旁边的提示。只是多一条几分钟的提示，那条剪贴板记录本身不动 ——
+/// 用户特意从手机发来的一段话，不能因为里面有验证码就按「到时自动删」处理
+fn offer_code(app: &AppHandle, record: &SyncRecord) {
+    if let Some((code, origin)) = code_in(record) {
+        crate::code_hint::received(app, &code, &record.origin_name, origin);
+    }
+}
+
+/// 验证码和原文。别的电脑认出来的带着标记；手机网页、快捷指令发来的是普通文字，自己认
+fn code_in(record: &SyncRecord) -> Option<(String, &str)> {
+    /// 短信没有这么长的，长的是用户发来的文章
+    const LONGEST: usize = 500;
+    let text = record.text.as_deref()?;
+    if record.tag.as_deref() == Some(crate::otp::TAG) {
+        return Some((text.trim().to_string(), record.detail.as_deref().unwrap_or_default()));
+    }
+    let from_phone = matches!(record.device.as_deref(), Some("iphone" | "ipad" | "android"));
+    if record.tag.is_some() || record.kind != "text" || !from_phone || text.chars().count() > LONGEST {
+        return None;
+    }
+    crate::otp::extract(text).map(|code| (code, text))
+}
+
 // ───────────────────────── 主机的后端 ─────────────────────────
 
 struct AppBackend {
     app: AppHandle,
+}
+
+/// 手机网页按编号取一条的内容。编号是连着的数字，配对过的手机挨个试就能试到列表里没给它看的，
+/// 所以取内容时要自己再查一遍：密码管理器复制的（隐藏内容）、常用片段一律当作没有
+fn web_content(
+    db: &Db,
+    id: i64,
+    thumb: bool,
+    abs: impl Fn(&str) -> std::path::PathBuf,
+) -> Option<Content> {
+    let detail = db.with(|c| repo::get_detail(c, id)).ok()?;
+    if detail.item.concealed || detail.item.snippet {
+        return None;
+    }
+    if detail.item.kind == "image" {
+        let path = if thumb {
+            detail.item.thumb_path.or(detail.item.file_path)
+        } else {
+            detail.item.file_path
+        }?;
+        let bytes = std::fs::read(abs(&path)).ok()?;
+        let ct = if path.ends_with(".png") {
+            "image/png"
+        } else {
+            "image/jpeg"
+        };
+        return Some(Content::Image(bytes, ct));
+    }
+    if matches!(detail.item.kind.as_str(), "text" | "link" | "color") {
+        // 两步验证的密钥现在不进历史，这里防的是以前就记下的
+        return detail
+            .content_text
+            .filter(|t| !crate::totp::uri::contains_secret(t))
+            .map(Content::Text);
+    }
+    None
 }
 
 /// 同一来源的配对申请多久才再弹一次主窗口
@@ -690,6 +785,7 @@ impl Backend for AppBackend {
             .map(|page| {
                 page.items
                     .into_iter()
+                    .filter(|i| !i.preview.as_deref().is_some_and(crate::totp::uri::contains_secret))
                     .map(|i| WebItem {
                         id: i.id,
                         kind: i.kind,
@@ -707,25 +803,7 @@ impl Backend for AppBackend {
 
     fn content(&self, id: i64, thumb: bool) -> Option<Content> {
         let st = state(&self.app);
-        let detail = st.db.with(|c| repo::get_detail(c, id)).ok()?;
-        if detail.item.kind == "image" {
-            let path = if thumb {
-                detail.item.thumb_path.or(detail.item.file_path)
-            } else {
-                detail.item.file_path
-            }?;
-            let bytes = std::fs::read(st.paths.abs(&path)).ok()?;
-            let ct = if path.ends_with(".png") {
-                "image/png"
-            } else {
-                "image/jpeg"
-            };
-            return Some(Content::Image(bytes, ct));
-        }
-        if matches!(detail.item.kind.as_str(), "text" | "link" | "color") {
-            return detail.content_text.map(Content::Text);
-        }
-        None
+        web_content(&st.db, id, thumb, |path| st.paths.abs(path))
     }
 
     fn latest(&self) -> Option<Content> {
@@ -760,15 +838,8 @@ fn webdav_credentials(app: &AppHandle) -> Option<(Account, crypto::SecretKey)> {
     {
         return None;
     }
-    let (password, key) = st
-        .db
-        .with(|c| {
-            Ok((
-                secrets::get(c, SECRET_DAV_PASSWORD)?,
-                secrets::get(c, SECRET_DAV_KEY)?,
-            ))
-        })
-        .ok()?;
+    let password = secrets::get(&st.db, SECRET_DAV_PASSWORD).ok()?;
+    let key = secrets::get(&st.db, SECRET_DAV_KEY).ok()?;
     let key: crypto::SecretKey = B64.decode(key?).ok()?.try_into().ok()?;
     Some((
         Account {
@@ -846,8 +917,7 @@ pub async fn webdav_connect(
         folder
     };
     let password = if password.is_empty() {
-        st.db
-            .with(|c| secrets::get(c, SECRET_DAV_PASSWORD))?
+        secrets::get(&st.db, SECRET_DAV_PASSWORD)?
             .ok_or_else(|| AppError::msg("请填写 WebDAV 密码"))?
     } else {
         password
@@ -865,11 +935,13 @@ pub async fn webdav_connect(
     let key = dav
         .open_group(&sync_password, crypto::KdfParams::default())
         .await?;
-    st.db.with(|c| {
-        secrets::set(c, SECRET_DAV_PASSWORD, Some(&account.password))?;
-        secrets::set(c, SECRET_DAV_KEY, Some(&B64.encode(key)))?;
-        Ok(())
-    })?;
+    secrets::set_many(
+        &st.db,
+        &[
+            (SECRET_DAV_PASSWORD, Some(&account.password)),
+            (SECRET_DAV_KEY, Some(&B64.encode(key))),
+        ],
+    )?;
     st.db.kv_set(
         KV_DAV_ACCOUNT,
         &serde_json::json!({ "url": account.url, "user": account.user, "folder": account.folder })
@@ -894,8 +966,8 @@ pub async fn webdav_connect(
 pub fn webdav_disconnect(app: &AppHandle) -> AppResult<()> {
     let st = state(app);
     st.db.with(|c| {
-        secrets::set(c, SECRET_DAV_PASSWORD, None)?;
-        secrets::set(c, SECRET_DAV_KEY, None)?;
+        secrets::remove(c, SECRET_DAV_PASSWORD)?;
+        secrets::remove(c, SECRET_DAV_KEY)?;
         c.execute(
             "DELETE FROM kv WHERE key IN (?1, ?2)",
             [KV_DAV_ACCOUNT, KV_DAV_SEEN],
@@ -1233,5 +1305,94 @@ mod tests {
             assert!(c.chars().all(|ch| ch.is_ascii_digit()));
             assert_ne!(c.as_bytes()[0], b'0');
         }
+    }
+
+    /// 配对过的手机按编号挨个取，也拿不到密码管理器复制的内容（文字、图片都是）和常用片段
+    #[test]
+    fn phones_cannot_fetch_concealed_items_by_id() {
+        let db = Db::open_in_memory().unwrap();
+        let png = std::env::temp_dir().join(format!("dato-web-content-{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&png, b"png").unwrap();
+        let text = |s: &str, concealed: bool| repo::NewClip {
+            kind: "text".into(),
+            content_text: Some(s.into()),
+            preview: Some(s.into()),
+            hash: format!("h-{s}"),
+            concealed,
+            ..Default::default()
+        };
+        let image = |concealed: bool| repo::NewClip {
+            kind: "image".into(),
+            file_path: Some("a.png".into()),
+            thumb_path: Some("a.png".into()),
+            hash: format!("img-{concealed}"),
+            concealed,
+            ..Default::default()
+        };
+        let (plain, secret, pic, secret_pic, snippet) = db
+            .with(|c| {
+                Ok((
+                    repo::insert(c, &text("普通文字", false))?,
+                    repo::insert(c, &text("hunter2", true))?,
+                    repo::insert(c, &image(false))?,
+                    repo::insert(c, &image(true))?,
+                    repo::insert_snippet(c, &text("家庭住址", false), "地址")?,
+                ))
+            })
+            .unwrap();
+        let get = |id: i64, thumb: bool| web_content(&db, id, thumb, |_| png.clone());
+
+        assert!(matches!(get(plain, false), Some(Content::Text(t)) if t == "普通文字"));
+        assert!(matches!(get(pic, false), Some(Content::Image(b, "image/png")) if b == b"png"));
+        for thumb in [false, true] {
+            assert!(get(secret, thumb).is_none());
+            assert!(get(secret_pic, thumb).is_none());
+            assert!(get(snippet, thumb).is_none());
+        }
+        // 先普通复制过、后来密码管理器又复制了一遍：改成隐藏之后也取不到了
+        db.with(|c| repo::mark_concealed(c, plain)).unwrap();
+        assert!(get(plain, false).is_none());
+        // 以前记下的两步验证密钥（现在的不会进历史）
+        let old = text("otpauth://totp/a?secret=JBSWY3DPEHPK3PXP", false);
+        let old = db.with(|c| repo::insert(c, &old)).unwrap();
+        assert!(get(old, false).is_none());
+        let _ = std::fs::remove_file(&png);
+    }
+
+    fn record(kind: &str, text: &str, tag: Option<&str>, device: Option<&str>, detail: Option<&str>) -> SyncRecord {
+        SyncRecord {
+            id: "1".into(),
+            origin: "a".into(),
+            origin_name: "手机".into(),
+            kind: kind.into(),
+            text: Some(text.into()),
+            app: None,
+            tag: tag.map(String::from),
+            device: device.map(String::from),
+            detail: detail.map(String::from),
+            width: None,
+            height: None,
+            created_at: 0,
+            sent_at: 0,
+            image: None,
+        }
+    }
+
+    /// 哪些收到的记录里有验证码：别的电脑认好的带标记；手机发来的普通文字自己认；电脑复制的文字不认
+    #[test]
+    fn codes_are_found_in_what_phones_send() {
+        let sms = "【淘宝】您的验证码为 482913，5分钟内有效";
+        let code = |r: &SyncRecord| code_in(r).map(|(code, origin)| (code, origin.to_string()));
+        let found = Some(("482913".to_string(), sms.to_string()));
+        assert_eq!(code(&record("text", " 482913 ", Some("otp"), Some("mac"), Some(sms))), found);
+        assert_eq!(code(&record("text", sms, None, Some("iphone"), None)), found);
+        assert_eq!(code(&record("text", sms, None, Some("android"), None)), found);
+        assert_eq!(code(&record("text", sms, None, Some("mac"), None)), None, "在电脑上复制的一段话");
+        assert_eq!(code(&record("text", "明天下午三点开会", None, Some("iphone"), None)), None);
+        assert_eq!(code(&record("link", sms, None, Some("iphone"), None)), None);
+        let long = format!("{sms}{}", "长".repeat(500));
+        assert_eq!(code(&record("text", &long, None, Some("iphone"), None)), None, "一篇文章");
+        // 带着标记也不全信：内容要在收下时再查（recent::push）
+        assert_eq!(code(&record("text", "a\nb", Some("otp"), None, None)), Some(("a\nb".into(), String::new())));
     }
 }

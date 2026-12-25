@@ -15,6 +15,7 @@ import type { GifProgress, LongshotProgress, ScannedCode, SessionInfo } from '@/
 import { defaultToolOptions, type Tool, type ToolOptions } from '@/views/annotate/model';
 
 import type { Point, Rect } from './geometry';
+import type { MultiFrames, PickStep } from './multiFrames';
 import type { TranslatedBlock } from '@/views/annotate/translateLayer';
 import type { CaptureTables, RegionRect } from '@/lib/types';
 import type { StructuredState } from '@/views/ocr/StructuredResult';
@@ -71,6 +72,12 @@ export interface OverlayState {
   sizePanel: boolean;
   /** 自由选区的轮廓（本屏局部物理坐标），`selection` 是它的外接矩形；null = 普通矩形选区 */
   shape: Point[] | null;
+  /** 多选框拼图：框的列表，`selection` / `shape` 是其中正在调的那个。null = 普通截图 */
+  multi: MultiFrames | null;
+  /** 拼图里加框、挪框、进出拼图的撤销记录（标注的在引擎里，两本怎么配合见 multiFrames.ts 的 `undoesFrames`） */
+  pickHistory: PickStep[];
+  /** 拼图时正拖着一个框（工具条先让开，它固定在屏幕底下，会挡住） */
+  frameDragging: boolean;
   /** 识别出来的二维码 / 条码（显示结果卡片）；null = 没在看 */
   codes: ScannedCode[] | null;
   scanning: boolean;
@@ -91,6 +98,13 @@ export interface OverlayState {
   countdown: number | null;
   /** 点了开始、录制还没真正开始：选区里准备时才有的提示、预览先撤掉，免得录进第一帧 */
   recordGo: boolean;
+  /** 摄像头这会儿能不能用（设置里开着才检测）：还没检测 / 检测中 / 出得来画面 / 用不了。
+   *  只有 ready 才画位置框、按钮才显示成开着；用不了时录制也不开它 */
+  cameraState: 'idle' | 'checking' | 'ready' | 'off';
+  /** 用户刚点了打开摄像头、还在检测：设置要等检测完才存，这时点开始也要录上它（见 recordGuard.ts） */
+  cameraAsked: boolean;
+  /** 开始 / 停止、倒数刚换过界面的时刻（performance.now()）：紧跟着的鼠标点击不算（见 recordGuard.ts） */
+  recordSwitchedAt: number;
   /** 正在摆摄像头：刚打开摄像头（或再点一下摄像头按钮）时摄像头框能拖，点别处就结束 */
   cameraPlacing: boolean;
   /** 录制栏里展开的那个弹层 */
@@ -134,6 +148,9 @@ export const initialOverlay = (): Omit<OverlayState, 'options'> => ({
   ratio: null,
   sizePanel: false,
   shape: null,
+  multi: null,
+  pickHistory: [],
+  frameDragging: false,
   codes: null,
   scanning: false,
   structured: null,
@@ -141,6 +158,9 @@ export const initialOverlay = (): Omit<OverlayState, 'options'> => ({
   recordQuiet: false,
   countdown: null,
   recordGo: false,
+  cameraState: 'idle',
+  cameraAsked: false,
+  recordSwitchedAt: -Infinity,
   cameraPlacing: false,
   recordPanel: null,
   autoCodes: [],

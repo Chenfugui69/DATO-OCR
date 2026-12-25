@@ -3,8 +3,8 @@
 use serde_json::{json, Value};
 
 use super::{
-    api_error, dedup_bodies, fixed_sampling, legacy_claude, send_first_ok, Params, Piece, Prepared,
-    Sse, NOTICE_NO_THINKING,
+    api_error, dedup_bodies, fixed_sampling, legacy_claude, send_first_ok, stream_error, Params,
+    Piece, Prepared, Sse, NOTICE_NO_THINKING,
 };
 use crate::error::{AppError, AppResult};
 
@@ -54,7 +54,7 @@ fn message(m: &Prepared) -> Value {
     let mut parts: Vec<Value> = m
         .images
         .iter()
-        .map(|b64| json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": b64 } }))
+        .map(|i| json!({ "type": "image", "source": { "type": "base64", "media_type": i.mime, "data": &*i.b64 } }))
         .collect();
     parts.push(json!({ "type": "text", "text": m.text }));
     json!({ "role": m.role, "content": parts })
@@ -154,10 +154,7 @@ pub async fn stream(
                     }
                 }
                 Some("message_stop") => return Ok(()),
-                Some("error") => {
-                    let msg = event["error"]["message"].as_str().unwrap_or("服务返回错误");
-                    return Err(AppError::msg(msg.to_string()));
-                }
+                Some("error") => return Err(stream_error(&event["error"])),
                 _ => {}
             }
         }
@@ -190,6 +187,18 @@ mod tests {
         // 不开思考也不发温度（新一代模型不收）
         let b = bodies(&params("claude-opus-5-5", None), &[]);
         assert!(b[0].get("temperature").is_none());
+    }
+
+    #[test]
+    fn pictures_carry_their_own_type() {
+        let m = Prepared {
+            role: "user".into(),
+            text: "看图".into(),
+            images: vec![crate::ai::Encoded { mime: "image/jpeg", b64: "Qg==".into() }],
+        };
+        let source = &message(&m)["content"][0]["source"];
+        assert_eq!(source["media_type"], "image/jpeg");
+        assert_eq!(source["data"], "Qg==");
     }
 
     #[test]

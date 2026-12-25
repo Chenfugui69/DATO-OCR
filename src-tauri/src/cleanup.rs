@@ -17,7 +17,7 @@ use crate::events;
 use crate::state::state;
 use crate::storage::{now_ms, ocr, screenshots};
 
-/// ai = AI 对话历史（连同里面存下来的图）。它另有自己的保留天数（设置 → AI 对话），定时清理里单独按那个删
+/// ai = AI 对话历史（连同里面存下来的图）。它另有自己的保留天数（设置 → AI），定时清理里单独按那个删
 pub const TARGETS: &[&str] = &["clipboard", "screenshots", "ocr", "ai", "logs"];
 
 /// 定时清理多久跑一次（启动后先等一会儿，之后每 6 小时）
@@ -239,10 +239,17 @@ pub fn clean(app: &AppHandle, targets: &[String], older_than_days: u32) -> AppRe
 
 /// 定时清理：按设置里的天数和勾选的类别，删掉早于那个天数的
 fn run_scheduled(app: &AppHandle) {
-    // AI 对话历史按它自己的保留天数（设置 → AI 对话），和下面的存储自动清理互不相干
+    // AI 对话历史按它自己的保留天数（设置 → AI），和下面的存储自动清理互不相干
     crate::commands::ai::clean_history_by_setting(app);
     // 翻译记录按它自己的保留天数（设置 → 翻译），收藏的不清
     crate::commands::tools::prune_translate_history(app);
+    // 两步验证的「最近删除」固定留 30 天
+    crate::totp::purge_expired(app);
+    // 数据库升级前的备份也固定留 30 天
+    let backups = crate::storage::remove_expired_backups(&state(app).paths.db_file(), SystemTime::now());
+    if backups > 0 {
+        tracing::info!(backups, "删掉了满 30 天的数据库升级备份");
+    }
     let s = state(app).settings.read().storage.clone();
     if s.auto_clean_days > 0 && !s.auto_clean_targets.is_empty() {
         if let Err(err) = clean(app, &s.auto_clean_targets, s.auto_clean_days) {

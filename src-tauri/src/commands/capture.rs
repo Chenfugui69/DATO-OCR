@@ -10,8 +10,12 @@ use crate::capture::{self, CaptureIntent, FinishMeta, SessionInfo};
 use crate::editor::{self, EditorDoc, EditorFinish};
 use crate::error::{AppError, AppResult};
 use crate::pin::{self, PinInfo};
-use crate::platform::{self, ClipboardPayload, MonitorId, PhysicalRect, ScannedCode, WindowHandle};
+use crate::pin_live;
+use crate::pin_zoom::Corner;
+use crate::platform::pins::Input;
+use crate::platform::{self, ClipboardPayload, MonitorId, PhysicalRect, WindowHandle};
 use crate::state::state;
+use crate::totp::CodeView;
 use crate::{library, longshot, ocr, wm};
 
 #[tauri::command]
@@ -52,6 +56,7 @@ pub async fn capture_finish(app: AppHandle, request: Request<'_>) -> AppResult<(
 }
 
 /// 截图界面里把选区识别成表格 / 公式（AI 看图），返回模型的回答（表格是 HTML，公式是 LaTeX + MathML）。
+/// `masks`：打过码的地方，先抹掉再认、再交给 AI（下面几个命令一样）
 #[tauri::command]
 pub async fn capture_structure(
     app: AppHandle,
@@ -60,21 +65,11 @@ pub async fn capture_structure(
     rect: PhysicalRect,
     kind: String,
     engine: Option<String>,
+    masks: Option<Vec<PhysicalRect>>,
 ) -> AppResult<String> {
     let image = {
         let app = app.clone();
-        blocking(move || {
-            let session = state(&app)
-                .capture
-                .current()
-                .filter(|s| s.id == session_id)
-                .ok_or_else(|| AppError::msg("截图会话已结束"))?;
-            let shot = session
-                .monitor(MonitorId(monitor_id))
-                .ok_or_else(|| AppError::msg("显示器不存在"))?;
-            crate::imaging::crop_opaque(&shot.image, rect)
-        })
-        .await?
+        blocking(move || masked_image(&app, session_id, monitor_id, rect, masks)).await?
     };
     // 表格默认本地识别（快、不联网），公式下载了本地模型也先本地认；要 AI 时页面传 engine = ai
     if kind == "table" && engine.as_deref() != Some("ai") {
@@ -149,6 +144,20 @@ fn selection_image(
     crate::imaging::crop_opaque(&shot.image, rect)
 }
 
+/// 选区原图，打过码的地方已经抹掉。识出来的东西会摆回屏幕上、能复制，用 AI 认时图还会发出去：
+/// 不抹掉的话，刚盖住的号码又从这儿出去了
+fn masked_image(
+    app: &AppHandle,
+    session_id: u64,
+    monitor_id: u64,
+    rect: PhysicalRect,
+    masks: Option<Vec<PhysicalRect>>,
+) -> AppResult<image::RgbaImage> {
+    let mut image = selection_image(app, session_id, monitor_id, rect)?;
+    capture::region_translate::blank_masks(&mut image, rect, &masks.unwrap_or_default());
+    Ok(image)
+}
+
 /// 一块在选区图里的范围（像素）
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct RegionRect {
@@ -205,9 +214,10 @@ pub async fn capture_table(
     session_id: u64,
     monitor_id: u64,
     rect: PhysicalRect,
+    masks: Option<Vec<PhysicalRect>>,
 ) -> AppResult<CaptureTables> {
     blocking(move || {
-        let image = selection_image(&app, session_id, monitor_id, rect)?;
+        let image = masked_image(&app, session_id, monitor_id, rect, masks)?;
         laid_tables(&app, image, &format!("cap-{session_id}-"))
     })
     .await
@@ -295,9 +305,10 @@ pub async fn capture_formula_regions(
     session_id: u64,
     monitor_id: u64,
     rect: PhysicalRect,
+    masks: Option<Vec<PhysicalRect>>,
 ) -> AppResult<FormulaRegions> {
     blocking(move || {
-        let image = selection_image(&app, session_id, monitor_id, rect)?;
+        let image = masked_image(&app, session_id, monitor_id, rect, masks)?;
         formula_regions(&app, image, &format!("cap-{session_id}-"))
     })
     .await
@@ -403,9 +414,10 @@ pub async fn capture_region_style(
     session_id: u64,
     monitor_id: u64,
     rect: PhysicalRect,
+    masks: Option<Vec<PhysicalRect>>,
 ) -> AppResult<RegionStyle> {
     blocking(move || {
-        let image = selection_image(&app, session_id, monitor_id, rect)?;
+        let image = masked_image(&app, session_id, monitor_id, rect, masks)?;
         Ok(region_style(&app, image, &format!("cap-{session_id}-")))
     })
     .await
@@ -487,13 +499,14 @@ pub async fn capture_elements_near(
 }
 
 /// 识别选区里的二维码 / 条码。位置换成这块屏的局部坐标（和选区一样）。
+/// 两步验证的二维码里就是密钥，原文不给页面，换成名字和编号（见 `totp::shield`）
 #[tauri::command]
 pub async fn capture_scan_codes(
     app: AppHandle,
     session_id: u64,
     monitor_id: u64,
     rect: PhysicalRect,
-) -> AppResult<Vec<ScannedCode>> {
+) -> AppResult<Vec<CodeView>> {
     blocking(move || {
         let session = state(&app)
             .capture
@@ -509,7 +522,8 @@ pub async fn capture_scan_codes(
             c.x += f64::from(rect.x);
             c.y += f64::from(rect.y);
         }
-        Ok(codes)
+        session.secrets.note(shot.info.id, shot.image.dimensions(), rect, &codes);
+        Ok(crate::totp::shield(codes))
     })
     .await
 }
@@ -526,7 +540,7 @@ pub async fn capture_translate(
 
 #[tauri::command]
 pub async fn capture_cancel(app: AppHandle, session_id: u64) -> AppResult<()> {
-    capture::end_session(&app, session_id, true);
+    capture::close_from_page(&app, session_id);
     Ok(())
 }
 
@@ -564,10 +578,33 @@ pub async fn longshot_set_regions(app: AppHandle, regions: Vec<PhysicalRect>) ->
     Ok(())
 }
 
+/// 录制准备、录制中能点的区域。每次报都是一条并发跑的命令，先后可能颠倒：带着会话号和递增的序号，
+/// 旧的丢掉（见 `capture/regions.rs`）
 #[tauri::command]
-pub async fn gif_set_regions(regions: Vec<PhysicalRect>) -> AppResult<()> {
-    crate::capture::record_prep::set_regions(regions.clone());
-    crate::gif_record::set_regions(regions);
+pub async fn gif_set_regions(session_id: u64, seq: u64, regions: Vec<PhysicalRect>) -> AppResult<()> {
+    crate::capture::record_prep::set_regions(session_id, seq, regions.clone());
+    crate::gif_record::set_regions(session_id, seq, regions);
+    Ok(())
+}
+
+/// 页面收到了录制准备中转过去的 Esc（见 `record_prep::esc_ack`）
+#[tauri::command]
+pub async fn record_prep_esc_ack(seq: u64) -> AppResult<()> {
+    crate::capture::record_prep::esc_ack(seq);
+    Ok(())
+}
+
+/// 页面收到了转过去的「开始录制」（见 `record_prep::request_start`）
+#[tauri::command]
+pub async fn record_prep_start_ack(seq: u64) -> AppResult<()> {
+    crate::capture::record_prep::start_ack(seq);
+    Ok(())
+}
+
+/// 页面要退出录制准备了（按了 Esc、点了关闭）。录制框一秒后还在的话由后端直接收掉（见 `record_prep::closing`）
+#[tauri::command]
+pub async fn record_prep_closing() -> AppResult<()> {
+    crate::capture::record_prep::closing();
     Ok(())
 }
 
@@ -575,12 +612,16 @@ pub async fn gif_set_regions(regions: Vec<PhysicalRect>) -> AppResult<()> {
 /// （见 capture/record_prep.rs）。`on = false`：退回截图编辑
 #[tauri::command]
 pub async fn capture_record_prep(app: AppHandle, session_id: u64, monitor_id: u64, on: bool) -> AppResult<()> {
-    if on {
-        crate::capture::record_prep::enter(&app, session_id, platform::MonitorId(monitor_id))
-    } else {
-        crate::capture::record_prep::leave(&app, true);
-        Ok(())
-    }
+    // 装键盘监听要等钩子线程就绪（最多几秒），别占着异步线程
+    blocking(move || {
+        if on {
+            crate::capture::record_prep::enter(&app, session_id, platform::MonitorId(monitor_id))
+        } else {
+            crate::capture::record_prep::leave(&app, true);
+            Ok(())
+        }
+    })
+    .await
 }
 
 /// 录制中遮罩能不能被录进去（选区里画了演示用的标注时要能）
@@ -676,28 +717,67 @@ pub async fn pin_ready(app: AppHandle, label: String) {
     pin::ready(&app, &label);
 }
 
+/// 关掉一张贴图（淡出）
 #[tauri::command]
 pub async fn pin_close(app: AppHandle, label: String) -> AppResult<()> {
     let ui = app.clone();
-    app.run_on_main_thread(move || pin::close(&ui, &label))?;
+    app.run_on_main_thread(move || pin::dismiss(&ui, &label))?;
     Ok(())
 }
 
-/// 贴图拖角缩放：位置和大小一次摆好（分开设的话两步之间对角会晃一下）
+/// 贴图上滚了 `notches` 格（往上为正），以鼠标为准缩放。`direct`：连续的小增量，直接跟手。
+/// 只有 Windows 的页面用：macOS 在原生层就截下来了（见 `platform::pins::on_input`）
 #[tauri::command]
-pub async fn pin_set_bounds(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-) -> AppResult<()> {
-    app.run_on_main_thread(move || {
-        if let Err(err) = platform::place_window(&window, x, y, width, height) {
-            tracing::warn!("贴图改大小失败：{err}");
-        }
-    })?;
+pub async fn pin_zoom_by(app: AppHandle, label: String, notches: f64, direct: bool) -> AppResult<()> {
+    pin_input(&app, label, Input::Zoom { notches, direct }, notches)
+}
+
+/// 按着 Ctrl 滚了 `notches` 格：调不透明度。同上，只有 Windows 的页面用
+#[tauri::command]
+pub async fn pin_opacity_by(app: AppHandle, label: String, notches: f64) -> AppResult<()> {
+    pin_input(&app, label, Input::Opacity { notches }, notches)
+}
+
+fn pin_input(app: &AppHandle, label: String, input: Input, notches: f64) -> AppResult<()> {
+    if notches.is_finite() {
+        app.run_on_main_thread(move || {
+            pin_live::input(&label, input);
+        })?;
+    }
+    Ok(())
+}
+
+/// 缩放到 `zoom` 倍（1 = 原始大小），图片中心不动
+#[tauri::command]
+pub async fn pin_zoom_to(app: AppHandle, label: String, zoom: f64) -> AppResult<()> {
+    app.run_on_main_thread(move || pin_live::zoom_to(&label, zoom))?;
+    Ok(())
+}
+
+/// 在贴图的一个角上按下了左键：跟着鼠标改大小，对角不动，松开为止
+#[tauri::command]
+pub async fn pin_resize_start(app: AppHandle, label: String, corner: Corner) -> AppResult<()> {
+    app.run_on_main_thread(move || pin_live::start_resize(&label, corner))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn pin_set_opacity(app: AppHandle, label: String, opacity: f64) -> AppResult<()> {
+    app.run_on_main_thread(move || pin_live::set_opacity(&label, opacity, true))?;
+    Ok(())
+}
+
+/// 收成小圆点 / 展开
+#[tauri::command]
+pub async fn pin_set_collapsed(app: AppHandle, label: String, on: bool) -> AppResult<()> {
+    app.run_on_main_thread(move || pin_live::set_collapsed(&label, on))?;
+    Ok(())
+}
+
+/// 鼠标穿透。关掉一般是从托盘菜单（贴图自己收不到鼠标了）
+#[tauri::command]
+pub async fn pin_set_through(app: AppHandle, label: String, on: bool) -> AppResult<()> {
+    pin::set_through(&app, &label, on);
     Ok(())
 }
 
@@ -725,7 +805,8 @@ fn pin_image_scaled(app: &AppHandle, label: &str) -> AppResult<(image::RgbaImage
 pub async fn pin_copy(app: AppHandle, label: String) -> AppResult<()> {
     blocking(move || {
         let (image, scale) = pin_image_scaled(&app, &label)?;
-        platform::clipboard_write(&ClipboardPayload::Image { image, png: None, scale })?;
+        let png = crate::imaging::alpha_png(&image, scale)?;
+        platform::clipboard_write(&ClipboardPayload::Image { image, png, scale })?;
         wm::toast(&app, "success", "已复制到剪贴板");
         Ok(())
     })
@@ -736,7 +817,7 @@ pub async fn pin_copy(app: AppHandle, label: String) -> AppResult<()> {
 pub async fn pin_save(app: AppHandle, label: String) -> AppResult<()> {
     blocking(move || {
         let (image, scale) = pin_image_scaled(&app, &label)?;
-        let settings = state(&app).settings.read().capture.clone();
+        let settings = capture::settings_for(&state(&app).settings.read().capture, &image);
         if let Some(path) = capture::ask_save_path(&app, &settings)? {
             capture::write_image_file(&image, &path, &settings, scale)?;
             wm::toast(&app, "success", "已保存");
@@ -766,8 +847,12 @@ pub async fn pin_edit(app: AppHandle, label: String) -> AppResult<()> {
 
 /// 贴图里的二维码 / 条码
 #[tauri::command]
-pub async fn pin_scan_codes(app: AppHandle, label: String) -> AppResult<Vec<ScannedCode>> {
-    blocking(move || platform::scan_codes(&pin_image(&app, &label)?)).await
+pub async fn pin_scan_codes(app: AppHandle, label: String) -> AppResult<Vec<CodeView>> {
+    blocking(move || {
+        let codes = platform::scan_codes(&pin_image(&app, &label)?)?;
+        Ok(crate::totp::shield(codes))
+    })
+    .await
 }
 
 /// 贴图看起来是表格还是公式（贴图右下角的小提示）
@@ -927,6 +1012,12 @@ pub async fn media_request(kind: platform::MediaKind) -> AppResult<platform::Med
     blocking(move || Ok(platform::request_media_access(kind))).await
 }
 
+/// 打开摄像头看看有没有画面，看完关掉（几百毫秒到几秒）。只看不问：没授权过不弹系统的授权框
+#[tauri::command]
+pub async fn camera_probe() -> AppResult<crate::record_camera::CameraProbe> {
+    blocking(|| Ok(crate::record_camera::probe())).await
+}
+
 // ───────────────────────── 自己画的右键菜单（贴图用） ─────────────────────────
 
 /// 弹出菜单：`owner` 是要菜单的窗口，选了哪项发 `popmenu-select` 给它
@@ -959,10 +1050,10 @@ pub async fn popmenu_pick(app: AppHandle, id: String) -> AppResult<()> {
     Ok(())
 }
 
-/// 不选了（点别处、Esc）
+/// 不选了（点别处、Esc）。`seq`：页面上画着的是第几个菜单（见 `popmenu::close`）
 #[tauri::command]
-pub async fn popmenu_close(app: AppHandle) -> AppResult<()> {
-    crate::popmenu::close(&app);
+pub async fn popmenu_close(app: AppHandle, seq: u64) -> AppResult<()> {
+    crate::popmenu::close(&app, seq);
     Ok(())
 }
 

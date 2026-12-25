@@ -2,6 +2,8 @@
 
 pub const SETTINGS_CHANGED: &str = "settings-changed";
 pub const VISUALS_CHANGED: &str = "visuals-changed";
+/// 全局快捷键重新注册过了、哪个占不上了：带每个键的状态
+pub const HOTKEYS_STATUS: &str = "hotkeys-status";
 
 pub const CAPTURE_SESSION_START: &str = "capture-session-start";
 pub const CAPTURE_SESSION_END: &str = "capture-session-end";
@@ -21,6 +23,13 @@ pub const RECORD_KEY: &str = "record-key";
 pub const RECORD_PREP: &str = "record-prep";
 /// 录制准备时的鼠标（遮罩穿透了收不到）：位置、按着的键、滚轮，给鼠标效果预览用
 pub const RECORD_PREP_POINTER: &str = "record-prep-pointer";
+/// 录制准备中按了 Esc（全局监听看到的，页面不一定收得到按键）：页面按自己的层级退，并回一声
+/// （`record_prep_esc_ack`）
+pub const RECORD_PREP_ESC: &str = "record-prep-esc";
+/// 录制准备中按了开始录制的快捷键：页面开始录（正在倒数就取消），并回一声（`record_prep_start_ack`）
+pub const RECORD_PREP_START: &str = "record-prep-start";
+/// 录制时摄像头没打开 / 断开了（false）：回到录制准备时按钮显示成没开
+pub const RECORD_CAMERA: &str = "record-camera";
 /// 剪辑窗口：有一段新录的要剪（负载是这段的 id）
 pub const RECORD_EDIT: &str = "record-edit";
 
@@ -47,6 +56,20 @@ pub const CLIP_NATIVE_DRAG_BEGIN: &str = "clip-native-drag-begin";
 /// 系统原生拖拽卡片结束（macOS）：{ accepted, inside }
 #[cfg(target_os = "macos")]
 pub const CLIP_NATIVE_DRAG_END: &str = "clip-native-drag-end";
+/// 两步验证加了、改了、删了（没有内容，页面自己重拉）
+pub const TOTP_CHANGED: &str = "totp-changed";
+/// 往主窗口拖文件：进来 / 离开 / 松手（`totp::images::DragState`），两步验证页拿来认图里的二维码
+pub const TOTP_DRAG: &str = "totp-drag";
+/// 输入框旁边的验证码小条（`code_hint`）：要显示什么。只有名字，没有验证码
+pub const CODE_HINT_SHOW: &str = "code-hint-show";
+/// 小条收起：{ token }
+pub const CODE_HINT_HIDE: &str = "code-hint-hide";
+/// 鼠标到了小条上的哪一块：{ token, area }，null = 不在上面。小条永远不是焦点窗口，页面的 :hover 不灵
+pub const CODE_HINT_HOVER: &str = "code-hint-hover";
+/// 点了小条上的哪一块（Windows：点击由后端的监听拦下来，到不了页面）：{ token, area }
+pub const CODE_HINT_PRESS: &str = "code-hint-press";
+/// 正在等下一个码（现在这个马上过期）：{ token }
+pub const CODE_HINT_WAITING: &str = "code-hint-waiting";
 /// 多端同步的状态变了（设备上下线、有人申请加入、网盘同步结果…）
 pub const SYNC_CHANGED: &str = "sync-changed";
 /// 检查更新 / 下载安装的状态变了
@@ -71,6 +94,8 @@ pub const NAVIGATE: &str = "navigate";
 pub const TRANSLATE_REQUEST: &str = "translate-request";
 /// 鼠标在翻译面板外面按下了
 pub const TRANSLATE_OUTSIDE: &str = "translate-outside";
+/// 翻译面板已经淡出、马上要藏起来（payload：第几次弹出）：页面把内容清掉，下次弹出的第一帧才不会是上一次的译文
+pub const TRANSLATE_HIDDEN: &str = "translate-hidden";
 /// 设置页的面板预览被收起了（面板上点了关闭）：设置页把"预览"开关拨回去
 pub const TRANSLATE_PREVIEW_CLOSED: &str = "translate-preview-closed";
 /// 翻译记录变了（划词 / 输入翻译存了一条、删了、清了）：主窗口的翻译记录页重拉

@@ -91,7 +91,7 @@ export function ColorPicker({
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const [hsv, setHsv] = useState<Hsv>(() => rgbToHsv(...(hexToRgb(value) ?? [10, 132, 255])));
+  const [hsv, setHsv] = useState<Hsv>(() => rgbToHsv(...(hexToRgb(value) ?? [11, 92, 255])));
   const [text, setText] = useState(value.toUpperCase());
   const hsvRef = useRef(hsv);
   hsvRef.current = hsv;

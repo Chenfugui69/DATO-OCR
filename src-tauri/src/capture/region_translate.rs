@@ -12,6 +12,8 @@
 //! 回来再按空行拆开；拆出来的数目对不上（个别服务会吞掉空行）就退回按单个换行拆，
 //! 还对不上才一块一块补翻（最多补几块，免得等太久）。
 
+use std::time::{Duration, Instant};
+
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
@@ -29,6 +31,10 @@ use crate::translate::{self, TranslateRequest};
 
 /// 拆不开时最多一块一块补翻几块
 const MAX_SINGLE_RETRIES: usize = 6;
+/// 一块一块补翻总共最多这么久，剩下的留原文：AI 翻译源一块就可能等上二十秒，一块接一块地等，画面一直停在「翻译中」
+const SINGLE_TOTAL: Duration = Duration::from_secs(20);
+/// 翻译时隔多久看一眼截图关了没有（只在翻译的时候看）
+const CLOSED_CHECK: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +43,10 @@ pub struct RegionRequest {
     pub monitor_id: MonitorId,
     /// 本屏局部物理坐标
     pub rect: PhysicalRect,
+    /// 打过码的地方（本屏局部物理坐标）。识的是没有标注的原图，这些地方要先抹掉：
+    /// 不然刚盖住的号码会跟着译文重新写出来，还会发给翻译服务
+    #[serde(default)]
+    pub masks: Vec<PhysicalRect>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -59,7 +69,7 @@ pub struct TranslatedBlock {
     pub centered: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegionTranslation {
     pub blocks: Vec<TranslatedBlock>,
@@ -133,6 +143,43 @@ fn text_color(img: &RgbaImage, r: &Rect) -> Option<[f64; 3]> {
     Some(fg.iter().fold([0.0; 3], |a, c| {
         [a[0] + c[0] / n, a[1] + c[1] / n, a[2] + c[2] / n]
     }))
+}
+
+/// 识字、交给 AI 之前，把打过码的地方抹掉。`image` 是屏幕上 `area` 那块的原图，`masks` 和 `area` 用同一套坐标
+pub(crate) fn blank_masks(image: &mut RgbaImage, area: PhysicalRect, masks: &[PhysicalRect]) {
+    for m in masks {
+        blank_out(
+            image,
+            PhysicalRect::new(m.x - area.x, m.y - area.y, m.width, m.height),
+        );
+    }
+}
+
+/// 把 `r` 这块（图上的坐标）涂成它自己的底色：里面出现最多的那种颜色。不涂成黑的、白的 ——
+/// 平白多出一个色块，识字会把它当成字，按钮、表格线也会认错
+fn blank_out(img: &mut RgbaImage, r: PhysicalRect) {
+    let (w, h) = img.dimensions();
+    let Some(r) = r.intersect(&PhysicalRect::new(0, 0, w, h)) else {
+        return;
+    };
+    let (x0, y0) = (r.x as u32, r.y as u32);
+    let mut counts = std::collections::HashMap::<[u8; 3], usize>::new();
+    let step = (r.width.min(r.height) / 24).max(1) as usize;
+    for y in (y0..y0 + r.height).step_by(step) {
+        for x in (x0..x0 + r.width).step_by(step) {
+            let p = img.get_pixel(x, y).0;
+            *counts.entry([p[0], p[1], p[2]]).or_default() += 1;
+        }
+    }
+    let [cr, cg, cb] = counts
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map_or([255; 3], |(c, _)| c);
+    for y in y0..y0 + r.height {
+        for x in x0..x0 + r.width {
+            img.put_pixel(x, y, image::Rgba([cr, cg, cb, 255]));
+        }
+    }
 }
 
 /// 框在图上的整数范围（裁到图里）；太小返回 None
@@ -903,7 +950,37 @@ fn split_back(text: &str, n: usize) -> Option<Vec<String>> {
 
 /// 识别完、开始翻译前先把要翻的每一行的位置（本屏局部物理坐标 x, y, 宽, 高）交给前端：
 /// 翻译要等网络，这段时间遮罩在这些行上放"正在加载"的占位动画，而不是整块干等。
+///
+/// 等的时候截图关了（按了 Esc、直接复制走了）就不翻了，马上回一个空的，页面看到不是这次截图的就丢掉。AI 翻译源
+/// 能等上一分多钟：不停下的话，下一次截图翻译要排在它后面（本机跑的模型一次只做一件事），它的结果或报错还会在
+/// 用户已经在截下一张时冒出来。
 pub async fn translate_region(
+    app: &AppHandle,
+    req: RegionRequest,
+    on_lines: Option<Channel<Vec<[f64; 4]>>>,
+) -> AppResult<RegionTranslation> {
+    let session = req.session_id;
+    tokio::select! {
+        biased;
+        done = translate_now(app, req, on_lines) => done,
+        () = closed(app, session) => {
+            tracing::debug!("截图已经关了，翻译不等了");
+            Ok(RegionTranslation::default())
+        }
+    }
+}
+
+/// 等到这次截图关掉
+async fn closed(app: &AppHandle, session: u64) {
+    loop {
+        tokio::time::sleep(CLOSED_CHECK).await;
+        if state(app).capture.current().is_none_or(|s| s.id != session) {
+            return;
+        }
+    }
+}
+
+async fn translate_now(
     app: &AppHandle,
     req: RegionRequest,
     on_lines: Option<Channel<Vec<[f64; 4]>>>,
@@ -911,7 +988,7 @@ pub async fn translate_region(
     if req.rect.is_empty() {
         return Err(AppError::msg("选区为空"));
     }
-    let image = {
+    let mut image = {
         let session = state(app)
             .capture
             .current()
@@ -923,7 +1000,9 @@ pub async fn translate_region(
         imaging::crop_opaque(&shot.image, req.rect)?
     };
     let ocr_app = app.clone();
+    let (masks, origin) = (req.masks, req.rect);
     let (result, image) = tauri::async_runtime::spawn_blocking(move || {
+        blank_masks(&mut image, origin, &masks);
         ocr::recognize(&ocr_app, &image, None, false).map(|r| (r, image))
     })
     .await
@@ -973,7 +1052,7 @@ pub async fn translate_region(
         Some(p) => match translate::translate(app, request(joined.clone(), Some(p.clone()))).await {
             Ok(r) => r,
             Err(err) => {
-                tracing::warn!(provider = %p, "截图翻译指定的翻译源失败，按顺序换别的：{err}");
+                tracing::warn!(provider = %p, "截图翻译指定的翻译源失败，按顺序换别的：{}", err.for_log());
                 translate::translate(app, request(joined, None)).await?
             }
         },
@@ -985,8 +1064,9 @@ pub async fn translate_region(
         None => {
             tracing::info!(blocks = sources.len(), "整批译文拆不回各块，改为逐块翻译");
             let mut out = Vec::with_capacity(sources.len());
+            let started = Instant::now();
             for (i, src) in sources.iter().enumerate() {
-                if i >= MAX_SINGLE_RETRIES {
+                if i >= MAX_SINGLE_RETRIES || started.elapsed() > SINGLE_TOTAL {
                     out.push(src.clone());
                     continue;
                 }
@@ -1169,6 +1249,36 @@ mod tests {
                 "Article Type Filters Updated to Publication Types",
             ]
         );
+    }
+
+    #[test]
+    fn masked_areas_are_blanked_with_their_own_background() {
+        // 蓝底白字的按钮，盖住右半边
+        let blue = image::Rgba([11, 92, 255, 255]);
+        let mut img = RgbaImage::from_pixel(200, 40, blue);
+        for y in 12..28 {
+            for x in (10..190).filter(|x| x % 4 < 2) {
+                img.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let before = img.clone();
+        blank_out(&mut img, PhysicalRect::new(100, 0, 100, 40));
+        for (x, y, p) in img.enumerate_pixels() {
+            let want = if x >= 100 { &blue } else { before.get_pixel(x, y) };
+            assert_eq!(p, want, "({x}, {y})");
+        }
+        // 选区不从屏幕左上角开始：打码的位置要减掉选区的
+        let mut other = before.clone();
+        blank_masks(
+            &mut other,
+            PhysicalRect::new(300, 500, 200, 40),
+            &[PhysicalRect::new(400, 500, 100, 40)],
+        );
+        assert_eq!(other, img);
+        // 伸到图外面、整个在图外面的都不出错
+        blank_out(&mut img, PhysicalRect::new(-20, -20, 40, 40));
+        blank_out(&mut img, PhysicalRect::new(500, 500, 40, 40));
+        assert_eq!(img.get_pixel(12, 14), &blue);
     }
 
     #[test]

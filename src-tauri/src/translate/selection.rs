@@ -19,10 +19,14 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::AppResult;
 use crate::platform::{
-    self, FloatingKind, PhysicalRect, SelectionEvent, SelectionWatchGuard, WindowHandle,
+    self, DirectKey, FloatingKind, PhysicalRect, SelectedText, SelectionEvent, SelectionOptions, SelectionWatchGuard,
+    WindowHandle,
 };
+use crate::settings::SelectionTranslateSettings;
 use crate::state::state;
 use crate::{clipboard, events, wm};
+
+use super::frame::{self, Frame};
 
 pub const WINDOW: &str = "translate";
 pub const BUTTON_WINDOW: &str = "selbtn";
@@ -65,8 +69,14 @@ const BUTTON_INSET: f64 = 12.0;
 /// 没去碰它的话，按钮显示这么久后自己收起
 const BUTTON_TTL: Duration = Duration::from_millis(3500);
 
-/// 最近一次要翻译的文字。气泡页面刚加载完时主动来取（事件可能在页面就绪前就发出了）。
+/// 面板上正在翻译的文字。页面刚加载完时主动来取（事件可能在页面就绪前就发出了），网页进程崩了重新加载时也靠它。
+/// 面板收起就清掉：窗口会提前建好等着（`warm_popup`），那时页面来问，不能把上一次的又翻一遍
 static CURRENT: Mutex<Option<String>> = Mutex::new(None);
+/// 面板第几次弹出。跟着事件给页面，页面要收起时带回来：对不上说明这中间又弹了一次，那次收起不算，
+/// 不然刚弹出来的面板会被上一次迟到的收起藏掉
+static OPEN_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 面板开着没有。正在淡出的算收起了
+static OPEN: AtomicBool = AtomicBool::new(false);
 /// 面板上方预留的高度（逻辑像素，见 `reserve_above`）
 static RESERVE: Mutex<f64> = Mutex::new(0.0);
 
@@ -94,12 +104,32 @@ pub fn current() -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub struct TranslatePopup {
     pub text: String,
+    /// 面板本身摆成了多大（逻辑像素，不含透明边和预留）
+    pub width: f64,
+    pub height: f64,
     /// 面板上方预留的高度（逻辑像素）
     pub reserve: f64,
     /// 设置页里调外观时的预览：摆在主窗口旁边，不抢焦点，点外面也不收起
     pub preview: bool,
     /// 输入翻译：没有原文，面板上显示输入框让用户自己打字
     pub input: bool,
+    /// 面板原来收着，这次是重新弹出：语言、滚动位置从头来。false = 已经开着，又划了一段，只换原文
+    pub fresh: bool,
+    /// 第几次弹出，见 `OPEN_SEQ`
+    pub seq: u64,
+}
+
+/// 这次弹出是什么时候要的（点了按钮、按了快捷键）、取字花了多久。只用来写日志，看面板出来得快不快
+#[derive(Clone, Copy)]
+struct Asked {
+    at: Instant,
+    grab_ms: u64,
+}
+
+impl Asked {
+    fn now() -> Self {
+        Self { at: Instant::now(), grab_ms: 0 }
+    }
 }
 
 /// 面板这会儿是不是输入翻译（页面刚加载完主动来问时用）
@@ -120,20 +150,85 @@ const PREVIEW_TEXT: &str = "The quick brown fox jumps over the lazy dog. Adjust 
 /// 改了设置再调一次就按新的重摆。`show = false` 收起。
 pub fn preview_popup(app: &AppHandle, show: bool) {
     if show {
-        open_popup(app, PREVIEW_TEXT.into(), None, true);
+        open_popup(app, PREVIEW_TEXT.into(), None, true, Asked::now());
     } else if PREVIEW.swap(false, Ordering::SeqCst) {
         let ui = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if let Some(window) = ui.get_webview_window(WINDOW) {
-                // 预览是原生"显示但不激活"亮出来的，藏也要走原生的：Tauri 的 hide() 以为它本来就藏着，什么都不做
-                platform::hide_window(&window);
-                // 反过来，预览之前面板要是正常开着（钉住、对话模式），Tauri 记着"显示中"；原生藏了它不知道，
-                // 下次点划词按钮 show() 以为已经显示、什么都不做，面板就弹不出来。这里把它记的状态也改成藏着
-                let _ = window.hide();
-            }
+            conceal(&ui);
             let _ = ui.emit_to(wm::MAIN, events::TRANSLATE_PREVIEW_CLOSED, ());
         });
     }
+}
+
+/// 收起时整个窗口淡出多久（毫秒）。只有 macOS：Windows 的淡出是页面自己做的，做完了才来叫藏
+const LEAVE_MS: u32 = if cfg!(target_os = "macos") { 110 } else { 0 };
+/// 弹出时整个窗口淡入多久（毫秒，macOS；Windows 的出场也是页面做的）
+const APPEAR_MS: u32 = 140;
+/// 淡到差不多看不见了，让页面把内容清掉
+const CLEAR_AFTER: Duration = Duration::from_millis(80);
+/// 清完再过这么久才真的藏窗口。藏着的窗口页面不画：先藏后清的话，窗口里留着的还是上一次的译文，
+/// 下次弹出的头一两帧会先闪出来
+const HIDE_AFTER: Duration = Duration::from_millis(50);
+
+/// 页面要收起面板（点了外面、按了 Esc、点了叉）。`seq` 是它知道的第几次弹出，见 `OPEN_SEQ`；
+/// None = 页面还没收到过弹出的事件。
+pub fn hide_popup(app: &AppHandle, seq: Option<u64>) {
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if seq.is_some_and(|s| s != OPEN_SEQ.load(Ordering::SeqCst)) {
+            tracing::debug!(?seq, "划词面板又弹出来了，迟到的收起不算");
+            return;
+        }
+        conceal(&ui);
+    });
+}
+
+/// 收起面板：淡出 → 页面清空 → 藏窗口。页面卡住了也照样会藏。只在 UI 线程调用
+fn conceal(app: &AppHandle) {
+    OPEN.store(false, Ordering::SeqCst);
+    *CURRENT.lock() = None;
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        return;
+    };
+    // 马上就不用盯着外面了：淡出这一会儿里再点外面不用再报一次；不淡出的（Windows）也要卸，
+    // 不然那条鼠标钩子一直挂到下一次按鼠标
+    crate::outside::disarm(app, WINDOW);
+    let seq = OPEN_SEQ.load(Ordering::SeqCst);
+    if LEAVE_MS == 0 {
+        finish_hide(&window);
+        let _ = app.emit_to(WINDOW, events::TRANSLATE_HIDDEN, seq);
+        return;
+    }
+    platform::fade_window(&window, 0.0, LEAVE_MS);
+    // 这中间又弹出来了，后面两步就都不做
+    let still_leaving = move || !OPEN.load(Ordering::SeqCst) && OPEN_SEQ.load(Ordering::SeqCst) == seq;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(CLEAR_AFTER);
+        let ui = app.clone();
+        // 和弹出时发的事件都在 UI 线程上发，先后不会乱
+        let _ = app.run_on_main_thread(move || {
+            if still_leaving() {
+                let _ = ui.emit_to(WINDOW, events::TRANSLATE_HIDDEN, seq);
+            }
+        });
+        std::thread::sleep(HIDE_AFTER);
+        let _ = app.run_on_main_thread(move || {
+            if still_leaving() {
+                finish_hide(&window);
+            }
+        });
+    });
+}
+
+fn finish_hide(window: &tauri::WebviewWindow) {
+    // 预览是原生"显示但不激活"亮出来的，藏也要走原生的：Tauri 的 hide() 以为它本来就藏着，什么都不做
+    platform::hide_window(window);
+    // 反过来，正常弹出的 Tauri 记着"显示中"；只用原生藏的话它不知道，下次 show() 以为已经显示、什么都不做，
+    // 面板就弹不出来。两个都调，它记的状态才对得上
+    let _ = window.hide();
+    // 透明度放回去：藏着的窗口看不见，不放回去的话别的地方直接 show() 会是一个看不见的面板
+    platform::fade_window(window, 1.0, 0);
 }
 
 /// 预览摆在哪：主窗口右边，放不下就左边，再不行就压在主窗口右侧里面。
@@ -165,15 +260,46 @@ fn translate_selection(app: &AppHandle, at: Option<(i32, i32)>) {
     translate_selection_or(app, at, None);
 }
 
-/// 同上；`known` 是弹按钮时就问到的选中文字：模拟 ⌘C 没取到（或者出错）时用它
+/// 弹按钮时系统告诉我们的选中文字能不能直接拿来翻，不再模拟 ⌘C。
+/// 模拟复制要等对方程序写剪贴板，几十到几百毫秒，还要备份、恢复用户的剪贴板。
+/// 只认短的、单独一段的：有的程序这样问出来的字丢了段落之间的换行，长一点的还是去复制一份准的
+fn usable_as_is(text: &str) -> bool {
+    const MAX_CHARS: usize = 280;
+    let t = text.trim();
+    !t.is_empty()
+        && t.chars().count() <= MAX_CHARS
+        // \u{fffc} 是夹在字里的图片、控件
+        && !t.contains(['\n', '\r', '\u{2028}', '\u{2029}', '\u{fffc}'])
+}
+
+/// 同上；`known` 是弹按钮时就问到的选中文字：能直接用就用，不能的话模拟 ⌘C 没取到（或者出错）时再用它
 fn translate_selection_or(app: &AppHandle, at: Option<(i32, i32)>, known: Option<String>) {
+    let asked_at = Instant::now();
     let app = app.clone();
     std::thread::spawn(move || {
-        let grabbed = grab_selection(&app);
+        // 窗口还没建的话趁取字的工夫先建上，两件事一起做
+        warm_popup(&app);
+        let known = known.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        let grabbed = match &known {
+            Some(text) if usable_as_is(text) => Ok(Some(text.clone())),
+            _ => {
+                // 快捷键连按两下：第二下不算，第一下的结果马上就出来
+                let Some(_one) = GRABBING.try_lock() else {
+                    tracing::debug!("划词：上一次还在取字，这一下不算");
+                    return;
+                };
+                grab_selection(&app)
+            }
+        };
+        let asked = Asked {
+            at: asked_at,
+            grab_ms: asked_at.elapsed().as_millis() as u64,
+        };
         match (grabbed, known) {
             (Ok(Some(text)), _) | (Ok(None) | Err(_), Some(text)) => {
                 tracing::debug!(chars = text.chars().count(), ?at, "划词取到文字");
-                show_popup(&app, text, at);
+                INPUT.store(false, Ordering::SeqCst);
+                open_popup(&app, text, at, false, asked);
             }
             (Ok(None), None) => wm::toast(&app, "info", "没有选中文字"),
             // 没有辅助功能权限（macOS 模拟不了 ⌘C）：按钮直接带到设置页的系统权限
@@ -189,6 +315,9 @@ fn translate_selection_or(app: &AppHandle, at: Option<(i32, i32)>, known: Option
 const COPY_WAIT: Duration = Duration::from_millis(500);
 /// 等不到之后在后台再盯这么久：有的程序响应慢，复制晚到了会把用户原来的剪贴板顶掉
 const LATE_COPY_WATCH: Duration = Duration::from_millis(1500);
+/// 正在模拟复制取字（[`grab_selection`]），同一时间只许有一次。两次交错的话，后一次备份到的是前一次复制出来的字：
+/// 最后"恢复"回去的就是它，用户原来的剪贴板没了；读到的也可能是前一次刚恢复的旧内容，翻出来的不是选中的字
+static GRABBING: Mutex<()> = Mutex::new(());
 
 fn grab_selection(app: &AppHandle) -> AppResult<Option<String>> {
     // 终端里 Ctrl+C 是"中断"，模拟复制等于把用户正在跑的命令杀掉。不按键，
@@ -299,26 +428,42 @@ fn foreground_is_terminal() -> bool {
         .is_some_and(|name| TERMINALS.contains(&name.as_str()))
 }
 
-/// 面板大小：按设置；高度设成"自动"时，同时显示多个翻译源就按源的个数加高。
-fn popup_size(app: &AppHandle) -> (f64, f64) {
+/// 面板本身多大（逻辑像素，不含窗口四周的透明边）。宽按设置；高按原文大概几行、有几个源估（`frame::auto_height`）。
+///
+/// 设置里填过、用户拖过高度的，那个数是最高多高：选一个词、又有几个源没翻出来时照样矮下来，不然下面空一大截；
+/// 选了一大段就给足那么高。
+/// 设置页的预览正好按填的数来，拖滑块时才看得出变化
+fn popup_size(app: &AppHandle, text: &str, preview: bool) -> (f64, f64) {
     let translate = state(app).settings.read().translate.clone();
     let (multi, popup) = (translate.show_all_providers, translate.popup);
     let width = f64::from(popup.width);
-    if popup.height > 0 {
-        return (width, f64::from(popup.height));
+    let set = f64::from(popup.height);
+    if preview && popup.height > 0 {
+        return (width, set);
     }
-    let sources = super::list_providers(app)
+    let sources: Vec<bool> = super::list_providers(app)
         .iter()
         .filter(|p| p.enabled && p.configured)
-        .count();
-    // 底部的"问 AI"输入框 44
-    let extra = if popup.show_source { 64.0 } else { 0.0 } + 44.0;
-    let height = if multi && sources > 1 {
-        (100.0 + 96.0 * sources as f64).clamp(260.0, 560.0)
-    } else {
-        250.0
-    };
-    (width, height + extra)
+        .map(|p| super::failed_last(&p.id))
+        .collect();
+    let guess = frame::auto_height(&frame::Look {
+        text,
+        width,
+        font: f64::from(popup.font_size),
+        show_source: popup.show_source,
+        cards: if multi && sources.len() > 1 { &sources } else { &[] },
+        limit: set,
+    });
+    (width, guess)
+}
+
+/// 马上可能要用面板了：窗口还没建的话先建好等着（不显示、不翻译、不发任何文字）。
+///
+/// 面板藏着超过几分钟就销毁（见 `lifecycle`），下次用要现建、等页面加载，两三百毫秒。从看到按钮到点下去
+/// 平均要大半秒，按钮一出来就开始建，点的时候多半已经好了。
+fn warm_popup(app: &AppHandle) {
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || crate::lifecycle::warm(&ui, WINDOW, prewarm));
 }
 
 /// 气泡、悬浮按钮常驻但隐藏（同剪贴板面板），用的时候只是摆位 + show，瞬间出现。
@@ -330,10 +475,15 @@ pub fn prewarm(app: &AppHandle) {
             .skip_taskbar(true)
             // 右下角有拖拽手柄可以改大小，改完的尺寸记进设置
             .resizable(true)
-            .min_inner_size(320.0, 200.0)
+            .min_inner_size(frame::MIN_SIZE.0 + frame::PAD * 2.0, frame::MIN_SIZE.1 + frame::PAD * 2.0)
+            // 阴影页面自己画（窗口四周留了透明边）：系统阴影不会跟着面板在窗口里长高、缩回
             .shadow(false)
             .focused(false)
+            // 图片能拖进展开的 AI 对话：由页面自己接（系统那套拖放只给文件路径，页面读不了内容）
+            .disable_drag_drop_handler()
             .inner_size(460.0, 300.0);
+        // 新的页面里还没有对话
+        HOLD.store(false, Ordering::SeqCst);
         match platform::build_floating(popup, FloatingKind::Panel) {
             Ok(window) => {
                 wm::track_glass(&window);
@@ -344,23 +494,14 @@ pub fn prewarm(app: &AppHandle) {
     }
 }
 
-/// 翻译面板窗口四周给阴影留的透明边（逻辑像素，和页面 TranslatePopup 的 SHADOW_PAD 一致）。
-/// macOS 毛玻璃是系统材质铺满窗口、阴影是系统的，不留；Windows 毛玻璃背板往里缩，阴影页面自己画
-fn popup_pad(blur: bool) -> f64 {
-    if blur && cfg!(target_os = "macos") {
-        0.0
-    } else {
-        16.0
-    }
-}
-
 /// 面板材质（毛玻璃、圆角），见 `wm::set_glass`。只能在 UI 线程调用。
 pub fn apply_popup_material(app: &AppHandle) {
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
     let popup = state(app).settings.read().translate.popup.clone();
-    wm::set_glass(&window, popup.blur, f64::from(popup.radius), popup_pad(popup.blur));
+    // 毛玻璃往里缩一圈，让出页面画阴影的透明边（两个平台都是）
+    wm::set_glass(&window, popup.blur, f64::from(popup.radius), frame::PAD);
 }
 
 fn prewarm_button(app: &AppHandle) {
@@ -391,7 +532,7 @@ fn prewarm_button(app: &AppHandle) {
 
 pub fn show_popup(app: &AppHandle, text: String, at: Option<(i32, i32)>) {
     INPUT.store(false, Ordering::SeqCst);
-    open_popup(app, text, at, false);
+    open_popup(app, text, at, false, Asked::now());
 }
 
 /// 输入翻译（热键 / 托盘菜单）：在鼠标旁边弹出空的翻译面板，光标在输入框里
@@ -400,7 +541,7 @@ pub fn show_input(app: &AppHandle) {
     super::spotlight::show(app);
 }
 
-fn open_popup(app: &AppHandle, text: String, at: Option<(i32, i32)>, preview: bool) {
+fn open_popup(app: &AppHandle, text: String, at: Option<(i32, i32)>, preview: bool, asked: Asked) {
     // 预览已经开着、只是设置又变了：只按新的大小、材质重摆窗口，不再让页面重新翻译一遍
     // （每动一下滑块面板就整个刷新一次，根本没法调）
     let was_preview = PREVIEW.swap(preview, Ordering::SeqCst);
@@ -408,10 +549,11 @@ fn open_popup(app: &AppHandle, text: String, at: Option<(i32, i32)>, preview: bo
     if !refresh_only {
         *CURRENT.lock() = Some(text.clone());
     }
-    let (w, h) = popup_size(app);
+    let (w, h) = popup_size(app, &text, preview);
     let ui = app.clone();
     let _ = app.run_on_main_thread(move || {
-        // 面板不预建，用到才建（等页面加载完再显示），闲置一阵后释放，见 lifecycle.rs
+        // 窗口要是没提前建好（`warm_popup`），这里现建，等页面加载完再显示；闲置一阵后释放，见 lifecycle.rs
+        let cold = !crate::lifecycle::is_ready(WINDOW);
         crate::lifecycle::when_ready(&ui, WINDOW, prewarm, move |app, window| {
             if preview {
                 // 材质、圆角按最新的设置来（平时是改设置时另外应用的，这里顺手对齐一次）。
@@ -429,52 +571,59 @@ fn open_popup(app: &AppHandle, text: String, at: Option<(i32, i32)>, preview: bo
                 Some((x, y)) => (wm::Anchor::Point(x, y), wm::monitor_at(x, y)),
                 None => (wm::Anchor::Cursor, wm::monitor_under_cursor()),
             };
+            // 预览和正常弹出互相切换也算重新弹出
+            let was_open = OPEN.load(Ordering::SeqCst) && window.is_visible().unwrap_or(false);
+            let fresh = !was_open || preview != was_preview;
+            // 开着、而且就在原地换一段（按快捷键、鼠标没动）：不用再出场一次
+            let mut stays = false;
             let mut reserve = 0.0;
             if let Some(monitor) = monitor {
-                let placed = wm::rect_on_monitor(&monitor, w, h, anchor);
-                if preview && cfg!(windows) {
-                    // Windows 的预览不给"问 AI"抽屉往上预留：预留要先摆好、再把窗口往上扩、再裁掉扩出来的那截，
-                    // 拖滑块时每一下都走一遍，中间那几帧面板忽高忽低；`place_window` 自己也要挪、改大小、再挪三步。
-                    // 这里一步摆到位。真要展开抽屉，页面会自己挪窗口
-                    platform::set_rect_region(&window, None);
-                    platform::set_backdrop_rect(&window, None, 0);
-                    let _ = platform::set_bounds(
-                        &window,
-                        placed.x,
-                        placed.y,
-                        placed.width,
-                        placed.height,
-                    );
-                    // 背板 / 圆角立刻按新大小裁，别等 Resized 事件
-                    wm::refit_glass(&window);
-                } else {
-                    let _ = platform::place_window(
-                        &window,
-                        placed.x,
-                        placed.y,
-                        placed.width,
-                        placed.height,
-                    );
-                    reserve = reserve_above(app, &window, &monitor, placed, h);
+                // 摆的是面板本身：离鼠标多远、贴着哪条屏幕边都按它算，窗口再往四周撑出透明边
+                let panel = wm::rect_on_monitor(&monitor, w, h, anchor);
+                stays = !fresh && sits_at(&window, panel, monitor.scale_factor);
+                if !stays && !refresh_only {
+                    // 先变成全透明再摆位、显示，摆好了一起淡进来（macOS）：收起的时候淡到一半又弹出来、
+                    // 从屏幕那头挪到这头，都不会先看到旧位置上的画面
+                    platform::fade_window(&window, 0.0, 0);
                 }
+                // 预览不给"问 AI"往上预留：拖滑块时只重摆窗口、不告诉页面，预留跟着高度变了的话页面不知道，
+                // 面板就画错地方；Windows 上裁掉预留那一截还要另走一步，中间几帧面板忽高忽低。
+                // 真要展开对话，页面会自己把窗口放大
+                if !preview {
+                    reserve = reserve_above(app, &monitor, panel, h);
+                }
+                let frame = Frame::around(panel, monitor.scale_factor, reserve);
+                place(&window, frame, monitor.scale_factor, preview && cfg!(windows));
             }
             *RESERVE.lock() = reserve;
-            if refresh_only && window.is_visible().unwrap_or(false) {
+            if refresh_only && was_open {
                 return;
             }
+            OPEN.store(true, Ordering::SeqCst);
+            let seq = OPEN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = app.emit_to(
                 WINDOW,
                 events::TRANSLATE_REQUEST,
                 TranslatePopup {
                     text,
+                    width: w,
+                    height: h,
                     reserve,
                     preview,
                     input: !preview && INPUT.load(Ordering::SeqCst),
+                    fresh,
+                    seq,
                 },
             );
+            let appear = |window: &tauri::WebviewWindow| {
+                if !stays {
+                    platform::fade_window(window, 1.0, APPEAR_MS);
+                }
+            };
             if preview {
                 // 用户正在主窗口里拖滑块，不能把焦点抢走
                 let _ = platform::show_without_activate(&window);
+                appear(&window);
                 return;
             }
             // Tauri 的 show() 只在它记的状态从"藏"变"显示"时才真的显示。窗口被原生调用藏过的话，
@@ -484,61 +633,158 @@ fn open_popup(app: &AppHandle, text: String, at: Option<(i32, i32)>, preview: bo
             }
             let _ = window.show();
             let _ = platform::take_focus(&window);
+            appear(&window);
+            // 慢在哪一步、有没有拿到键盘焦点，看这一条就知道（原文不记）
+            tracing::info!(
+                cold,
+                fresh,
+                grab_ms = asked.grab_ms,
+                elapsed_ms = asked.at.elapsed().as_millis() as u64,
+                key = platform::window_is_foreground(&window),
+                "划词面板可见"
+            );
+            crate::outside::arm(
+                app,
+                WINDOW,
+                &[crate::popmenu::WINDOW, wm::TOAST],
+                pressed_outside,
+            );
         });
     });
 }
 
+/// 把窗口摆好，连同收鼠标的那一块、毛玻璃的那一块。`one_step`：位置和大小一次到位（设置页预览用），
+/// 不然走 `place_window`（它自己分几步，管跨屏缩放不同的情况）。`scale` 是要去的那块屏的
+fn place(window: &tauri::WebviewWindow, frame: Frame, scale: f64, one_step: bool) {
+    let w = frame.window;
+    let cropped = frame.region(cfg!(target_os = "macos")).is_some();
+    if !cropped {
+        // 不裁了：先放开再摆，新露出来的那截不会缺一帧
+        platform::set_rect_region(window, None);
+    }
+    let _ = if one_step {
+        platform::set_bounds(window, w.x, w.y, w.width, w.height)
+    } else {
+        platform::place_window(window, w.x, w.y, w.width, w.height)
+    };
+    let frame = if cfg!(target_os = "macos") {
+        frame.local_at(scale, window.scale_factor().unwrap_or(scale))
+    } else {
+        frame
+    };
+    if cropped {
+        platform::set_rect_region(window, frame.region(cfg!(target_os = "macos")));
+    }
+    // 顶上没有预留 = 铺满，四周的透明边材质自己会扣，跟着窗口一起变大变小
+    let reserved = frame.panel.1 > frame.panel.0;
+    platform::set_backdrop_rect(window, reserved.then(|| frame.backdrop()), 0);
+    if one_step {
+        // 背板 / 圆角立刻按新大小裁，别等 Resized 事件
+        wm::refit_glass(window);
+    }
+}
+
+/// 面板是不是就在 `panel` 这个位置
+fn sits_at(window: &tauri::WebviewWindow, panel: PhysicalRect, scale: f64) -> bool {
+    let Ok(pos) = window.outer_position() else {
+        return false;
+    };
+    let (x, y) = Frame::panel_origin((pos.x, pos.y), scale, *RESERVE.lock());
+    (x - panel.x).abs() <= 2 && (y - panel.y).abs() <= 2
+}
+
+/// 点了面板外面（`outside` 报的，已经确定没按在面板的窗口上）：收不收由页面定（钉住、正在选文件时不收）。
+/// 下面的 `outside_click` 靠划词监听，悬浮按钮和修饰键都关掉时监听不在；这条不管那些设置，一直有。
+fn pressed_outside(app: &AppHandle) {
+    // 正在截图：点的是遮罩，不是冲着面板来的
+    if !PREVIEW.load(Ordering::SeqCst) && !state(app).capture.is_busy() {
+        let _ = app.emit_to(WINDOW, events::TRANSLATE_OUTSIDE, None::<[f64; 2]>);
+    }
+}
+
+/// 面板里有对话（聊过，或者打了字、加了图没发）：藏起来之后网页多留一会儿，见 `lifecycle`
+static HOLD: AtomicBool = AtomicBool::new(false);
+
+pub fn hold(on: bool) {
+    HOLD.store(on, Ordering::SeqCst);
+}
+
+pub fn holds_chat() -> bool {
+    HOLD.load(Ordering::SeqCst)
+}
+
+/// 面板要不要为刚才那一下收起，页面拿不准时来问（见 [`press_end`]）
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PressEnd {
+    /// 正在截图：这会儿丢焦点、按鼠标都不是冲着面板来的
+    pub capturing: bool,
+    /// 等到了松手，而且松在面板的窗口上（拖了文件进来）。本来就没按着键（⌘Tab 切走的）是 false
+    pub on_window: bool,
+    /// 松在窗口的哪里（CSS 像素）。只有 Windows 给：窗口四周的透明边、顶上的预留也算在窗口上，要页面自己看
+    pub at: Option<[f64; 2]>,
+}
+
+/// 从访达 / 资源管理器拖文件进面板，按下的那一刻看着就是「点了外面」。对话开着时先不收，等松手再定：
+/// 松在面板上就留着。`wait` 为 false 时只看是不是正在截图，马上返回。会睡，别在主线程上调
+pub fn press_end(app: &AppHandle, wait: bool) -> PressEnd {
+    const LONGEST: Duration = Duration::from_secs(30);
+    if state(app).capture.is_busy() {
+        return PressEnd { capturing: true, ..Default::default() };
+    }
+    let from = Instant::now();
+    let mut held = false;
+    while wait && platform::mouse_buttons() & 1 != 0 && from.elapsed() < LONGEST {
+        held = true;
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    if !held {
+        return PressEnd::default();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let _ = tx.send(ui.get_webview_window(WINDOW).map(|w| under_cursor(&w)));
+    });
+    rx.recv_timeout(Duration::from_secs(2)).ok().flatten().unwrap_or_default()
+}
+
+/// 鼠标现在是不是在面板的窗口上
+fn under_cursor(window: &tauri::WebviewWindow) -> PressEnd {
+    #[cfg(windows)]
+    {
+        let at = spot_on_window(window);
+        PressEnd { on_window: at.is_some(), at, ..Default::default() }
+    }
+    // macOS 上窗口只留了面板那一块（`Frame::region`），在窗口上就是在面板上
+    #[cfg(not(windows))]
+    PressEnd { on_window: platform::cursor_in_window(window), ..Default::default() }
+}
+
+/// 鼠标底下最上面的就是这个窗口的话，给出那个点（从窗口左上角量，CSS 像素）
+#[cfg(windows)]
+fn spot_on_window(window: &tauri::WebviewWindow) -> Option<[f64; 2]> {
+    let c = platform::cursor_position()?;
+    let own = platform::native_handle(window).ok()?;
+    if platform::window_at(c.0, c.1)?.0 != own {
+        return None;
+    }
+    let pos = window.inner_position().ok()?;
+    let s = window.scale_factor().ok()?.max(0.5);
+    Some([f64::from(c.0 - pos.x) / s, f64::from(c.1 - pos.y) / s])
+}
+
 /// 抽屉式"问 AI"是从输入框的位置往上长的。要是展开时才把窗口往上挪，窗口挪动和网页重画对不上同一帧，
-/// 面板会跳一下。所以面板弹出时（窗口还没显示）就把窗口往上多留出抽屉要长的那么高：留出来的部分
-/// 用窗口区域裁掉（不显示、点击穿透），毛玻璃背板也只铺在面板上。展开时面板在窗口里往上长，窗口不动。
-/// 上面空间不够（面板贴着屏幕顶）就少留或不留，展开时页面再挪窗口。返回留了多高（逻辑像素）。
-fn reserve_above(
-    app: &AppHandle,
-    window: &tauri::WebviewWindow,
-    monitor: &platform::MonitorInfo,
-    placed: PhysicalRect,
-    h: f64,
-) -> f64 {
-    platform::set_rect_region(window, None);
-    platform::set_backdrop_rect(window, None, 0);
+/// 面板会跳一下。所以面板弹出时（窗口还没显示）就把窗口往上多留出对话要长的那么高：留出来的部分
+/// 不显示、点击穿透，毛玻璃背板也只铺在面板上。展开时面板在窗口里往上长，窗口不动。
+/// 上面空间不够（面板贴着屏幕顶）就少留或不留，页面会改成往下长。返回留了多高（逻辑像素）。
+fn reserve_above(app: &AppHandle, monitor: &platform::MonitorInfo, panel: PhysicalRect, h: f64) -> f64 {
     let popup = state(app).settings.read().translate.popup.clone();
     if popup.ai_layout != "drawer" {
         return 0.0;
     }
-    let s = monitor.scale_factor.max(0.5);
-    let pad = popup_pad(popup.blur);
-    // 和页面里展开抽屉的算法一致：翻译区露出一半，加上抽屉的高度
-    let trans = ((h - pad * 2.0) / 2.0).round().max(110.0);
-    let want = (pad * 2.0 + trans + f64::from(popup.drawer_height) - h).max(0.0);
-    let room = (f64::from(placed.y - monitor.work_area.y) / s).max(0.0);
-    let reserve = want.min(room).floor();
-    if reserve < 1.0 {
-        return 0.0;
-    }
-    let rp = (reserve * s).round() as i32;
-    let size = placed;
-    if platform::set_bounds(
-        window,
-        placed.x,
-        placed.y - rp,
-        size.width,
-        size.height + rp as u32,
-    )
-    .is_err()
-    {
-        return 0.0;
-    }
-    platform::set_rect_region(window, Some((0, rp, size.width as i32, size.height as i32)));
-    if popup.blur {
-        // 背板停在面板上（窗口顶上预留的那截不铺，四周留给阴影的边也不铺）
-        let p = (pad * s) as f32;
-        platform::set_backdrop_rect(
-            window,
-            Some((p, rp as f32 + p, size.width as f32 - 2.0 * p, size.height as f32 - 2.0 * p)),
-            0,
-        );
-    }
-    reserve
+    let room = f64::from(panel.y - monitor.work_area.y) / monitor.scale_factor.max(0.5);
+    frame::reserve(h, f64::from(popup.drawer_height), room)
 }
 
 // ───────────────────────── 选字手势：悬浮按钮 / 按住修饰键 ─────────────────────────
@@ -546,6 +792,16 @@ fn reserve_above(
 /// 按当前设置装上或卸下划词钩子。启动时和设置变更时调用。
 pub fn reconfigure(app: &AppHandle) {
     let sel = state(app).settings.read().translate.selection.clone();
+    // 先告诉监听要问些什么，再装
+    platform::set_selection_options(SelectionOptions {
+        direct: match sel.modifier.as_str() {
+            "alt" => Some(DirectKey::Alt),
+            "ctrl" => Some(DirectKey::Ctrl),
+            _ => None,
+        },
+        need_language: sel.show_button && !skip_list(&sel, system_language).is_empty(),
+        want_bounds: sel.show_button && sel.button_follow == "text",
+    });
     let wanted = sel.show_button || sel.modifier != "none";
     let mut watch = WATCH.lock();
     if wanted && watch.is_none() {
@@ -589,22 +845,15 @@ pub fn reconfigure(app: &AppHandle) {
 fn on_event(app: &AppHandle, event: SelectionEvent) {
     // 选中的字不写进日志
     match &event {
-        SelectionEvent::Selected { anchor, end, text_rect, .. } => {
-            tracing::debug!(?anchor, ?end, ?text_rect, "划词事件：选了字");
+        SelectionEvent::Selected(s) => {
+            tracing::debug!(anchor = ?s.anchor, end = ?s.end, text_rect = ?s.text_rect, "划词事件：选了字");
         }
         // 每次按鼠标都有一条，不记
         SelectionEvent::PointerDown => {}
         other => tracing::debug!(event = ?other, "划词事件"),
     }
     match event {
-        SelectionEvent::Selected {
-            anchor,
-            end,
-            alt,
-            ctrl,
-            text,
-            text_rect,
-        } => on_selected(app, anchor, end, alt, ctrl, text.as_deref(), text_rect),
+        SelectionEvent::Selected(selected) => on_selected(app, selected),
         SelectionEvent::ButtonClicked => button_clicked(app),
         SelectionEvent::Dismiss => {
             hide_button(app);
@@ -619,20 +868,33 @@ fn on_event(app: &AppHandle, event: SelectionEvent) {
 
 /// 系统的语言（zh、en、ja……，取系统首选语言的语言部分；繁体中文的系统是 zh-TW，和检测结果对得上）
 pub fn system_language() -> String {
-    let Some(locale) = sys_locale::get_locale() else {
-        return "en".into();
-    };
-    let l = locale.to_ascii_lowercase().replace('_', "-");
-    if l.starts_with("zh") && (l.contains("hant") || ["-tw", "-hk", "-mo"].iter().any(|s| l.ends_with(s))) {
-        return "zh-TW".into();
-    }
-    l.split('-').next().unwrap_or("en").to_string()
+    sys_locale::get_locale().map_or_else(|| "en".into(), |locale| language_of(&locale))
 }
 
-/// 选中的文字是这种语言时要不要不弹按钮
-fn skip_language(sel: &crate::settings::SelectionTranslateSettings, lang: &str) -> bool {
-    (sel.skip_system_language && system_language() == lang)
-        || sel.skip_languages.iter().any(|l| l == lang)
+fn language_of(locale: &str) -> String {
+    let l = locale.to_ascii_lowercase().replace('_', "-");
+    let base = l.split('-').next().unwrap_or("en");
+    // 粤语写出来也是中文
+    if base != "zh" && base != "yue" {
+        return base.to_string();
+    }
+    let traditional =
+        l.contains("hant") || (!l.contains("hans") && ["-tw", "-hk", "-mo"].iter().any(|s| l.ends_with(s)));
+    if traditional { "zh-TW" } else { "zh" }.to_string()
+}
+
+/// 选中的是哪些语言时不弹圆点；空的 = 没开这个过滤。系统语言是中文时简繁都算：都看得懂，不用翻
+fn skip_list(sel: &SelectionTranslateSettings, system: impl FnOnce() -> String) -> Vec<String> {
+    let mut out = sel.skip_languages.clone();
+    if sel.skip_system_language {
+        match system().as_str() {
+            "zh" | "zh-TW" => out.extend(["zh".into(), "zh-TW".into()]),
+            // 认不出来的语言（法语、德语……）放进去也没用，还要白白去问选中了什么字
+            other if super::detect::LANGUAGES.contains(&other) => out.push(other.into()),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// 点了圆点：收起圆点，在它下面弹翻译面板
@@ -683,10 +945,10 @@ pub fn button_pressed_in_page(app: &AppHandle) {
     }
 }
 
-/// 鼠标按下了：翻译面板开着、而且不是按在面板上，就告诉面板"点了外面"，由它决定收不收（钉住、对话模式不收）。
+/// 鼠标按下了：翻译面板开着、而且不是按在面板上，就告诉面板"点了外面"，由它决定收不收（钉住、正在选文件时不收）。
 /// 面板平时靠失焦收起，但它有时拿不到键盘焦点（那就永远等不到失焦），这条路不依赖焦点。
 fn outside_click(app: &AppHandle) {
-    if PREVIEW.load(Ordering::SeqCst) {
+    if PREVIEW.load(Ordering::SeqCst) || state(app).capture.is_busy() {
         return;
     }
     let ui = app.clone();
@@ -699,36 +961,20 @@ fn outside_click(app: &AppHandle) {
         }
         // Windows：鼠标下面就是面板窗口时，把按下的点（相对窗口、CSS 像素）交给页面，由它看是不是按在
         // 面板上 —— 窗口四周有给阴影留的透明边、顶上还可能有给展开留的空白，按在那些地方也算外面。
-        // 下面是别的窗口就是 null（肯定在外面）
+        // 下面是别的窗口就是 null（肯定在外面）。
+        // 按在输入法的候选框上不算：是在往对话里打字，不是走开了（`outside` 那条路自己已经扣掉了，这里也得扣）
         #[cfg(windows)]
-        {
-            let on_popup = platform::cursor_position().and_then(|c| {
-                let own = platform::native_handle(&window).ok()?;
-                (platform::window_at(c.0, c.1)?.0 == own).then_some(c)
-            });
-            let point = on_popup.and_then(|c| {
-                let pos = window.inner_position().ok()?;
-                let s = window.scale_factor().ok()?.max(0.5);
-                Some([f64::from(c.0 - pos.x) / s, f64::from(c.1 - pos.y) / s])
-            });
-            let _ = ui.emit_to(WINDOW, events::TRANSLATE_OUTSIDE, point);
+        if !platform::cursor_on_helper() {
+            let _ = ui.emit_to(WINDOW, events::TRANSLATE_OUTSIDE, spot_on_window(&window));
         }
         #[cfg(not(windows))]
-        if !platform::cursor_in_window(&window) {
+        if !platform::cursor_in_window(&window) && !platform::cursor_on_helper() {
             let _ = ui.emit_to(WINDOW, events::TRANSLATE_OUTSIDE, None::<[f64; 2]>);
         }
     });
 }
 
-fn on_selected(
-    app: &AppHandle,
-    anchor: PhysicalRect,
-    end: (i32, i32),
-    alt: bool,
-    ctrl: bool,
-    text: Option<&str>,
-    text_rect: Option<crate::platform::TextBounds>,
-) {
+fn on_selected(app: &AppHandle, selected: SelectedText) {
     let st = state(app);
     let (sel, offline) = {
         let s = st.settings.read();
@@ -745,68 +991,96 @@ fn on_selected(
     }
     tracing::debug!(show_button = sel.show_button, modifier = %sel.modifier, "划词：弹按钮 / 直接翻译");
     let held = match sel.modifier.as_str() {
-        "alt" => alt,
-        "ctrl" => ctrl,
+        "alt" => selected.alt,
+        "ctrl" => selected.ctrl,
         _ => false,
     };
     if held {
         hide_button(app);
-        translate_selection(app, Some(end));
+        translate_selection(app, Some(selected.end));
     } else if sel.show_button {
         // 网址、路径、代码这些用不着翻译的不弹（按住修饰键、快捷键是明说要翻，不管这个）
-        if text.is_some_and(|t| !super::worth::worth_translating(t)) {
+        if selected.text.as_deref().is_some_and(|t| !super::worth::worth_translating(t)) {
             tracing::debug!("划词：选中的是网址 / 路径 / 代码之类，不弹按钮");
             hide_button(app);
             return;
         }
-        // 设置里说了这种语言不弹（问不到选中的字时不知道是什么语言，照弹）
-        if let Some(t) = text {
-            let lang = super::detect::detect(t);
-            if skip_language(&sel, lang) {
-                tracing::debug!(lang, "划词：这种语言设置成不弹");
-                hide_button(app);
-                return;
-            }
+        let skip = skip_list(&sel, system_language);
+        if skip.is_empty() || selected.text.is_some() {
+            offer_button(app, &selected, None, &skip, &sel);
+            return;
         }
-        // 按下的那个点：包围盒上和松开点相对的那个角
-        let start = (
-            if end.0 == anchor.x {
-                anchor.right()
-            } else {
-                anchor.x
-            },
-            if end.1 == anchor.y {
-                anchor.bottom()
-            } else {
-                anchor.y
-            },
-        );
-        *BUTTON_TEXT.lock() = text.map(str::to_string);
-        // Windows 的划词监听只知道鼠标按下、松开的点：选了"跟着文段"时再问一下系统选中的字在哪
-        // （松开鼠标后程序要一小会儿才更新选区）。问不到照旧跟着鼠标
-        let text_rect = text_rect.or_else(|| {
-            if sel.button_follow != "text" {
-                return None;
-            }
-            // 浏览器类程序的无障碍树刚被叫醒时头一两次还问不到：隔一小会儿再问，最多多等两百来毫秒
-            let started = std::time::Instant::now();
-            let mut b = None;
-            for wait in [40, 90, 130] {
-                std::thread::sleep(std::time::Duration::from_millis(wait));
-                b = platform::selection_text_bounds(end.0, end.1);
-                if b.is_some() {
-                    break;
-                }
-            }
-            tracing::debug!(?b, elapsed_ms = started.elapsed().as_millis() as u64, "划词：问到的选中文字位置");
-            b
+        // 开了语言过滤、那个程序又不肯说选中了什么：看一眼屏幕上是哪种语言。要几十到两百多毫秒，
+        // 放到别的线程上，这边还得接着收"又点了别处"
+        let app = app.clone();
+        let _ = std::thread::Builder::new().name("selection-language".into()).spawn(move || {
+            let read = super::glimpse::read(pressed_at(&selected), selected.end, selected.clicks, shown_button());
+            offer_button(&app, &selected, read.as_deref(), &skip, &sel);
         });
-        show_button(app, start, end, text_rect, &sel);
+    }
+}
+
+/// 按下的那个点：包围盒上和松开点相对的那个角
+fn pressed_at(selected: &SelectedText) -> (i32, i32) {
+    let (anchor, end) = (selected.anchor, selected.end);
+    (
+        if end.0 == anchor.x { anchor.right() } else { anchor.x },
+        if end.1 == anchor.y { anchor.bottom() } else { anchor.y },
+    )
+}
+
+/// 正摆在屏幕上的那颗按钮的窗口
+fn shown_button() -> Option<WindowHandle> {
+    Some(BUTTON_HANDLE.load(Ordering::SeqCst))
+        .filter(|&h| h != 0 && BUTTON_ON_SCREEN.load(Ordering::SeqCst))
+        .map(WindowHandle)
+}
+
+/// 选中的语言设置成不弹就不弹，不然就弹。`read`：看屏幕认出来的字，只在系统没给字时有，只拿来认语言。
+///
+/// 两样都没有就照弹：剩下的多半是识字引擎不认的韩文、俄文，正好是要翻的；反过来在某个程序里永远不弹，
+/// 会让人以为坏了
+fn offer_button(
+    app: &AppHandle,
+    selected: &SelectedText,
+    read: Option<&str>,
+    skip: &[String],
+    sel: &SelectionTranslateSettings,
+) {
+    // 划词事件和看屏幕那条线程都会走到这里，一次一个：不然上一次选字的结果可能盖掉这一次的
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock();
+    // 等的这一会儿里又按了鼠标，这次选字就过去了
+    let gone = || platform::selection_presses() != selected.press;
+    if gone() {
+        return;
+    }
+    if !skip.is_empty() {
+        let (text, by) = match (selected.text.as_deref(), read) {
+            (Some(t), _) => (t, "system"),
+            (None, Some(t)) => (t, "screen"),
+            (None, None) => ("", "none"),
+        };
+        let langs = super::detect::possible(text);
+        let hide = langs.iter().any(|l| skip.iter().any(|s| s == l));
+        // 圆点该弹没弹、不该弹弹了，看这一条就知道是哪一步。只记语言，不记原文
+        tracing::info!(by, langs = langs.join("/"), hide, "划词：按语言过滤");
+        if hide {
+            hide_button(app);
+            return;
+        }
+    }
+    // 看屏幕认的字难免有错，不能当原文
+    *BUTTON_TEXT.lock() = selected.text.clone();
+    show_button(app, pressed_at(selected), selected.end, selected.text_rect, sel);
+    // 正要显示的时候又按了：监听那会儿还不知道有按钮，不会叫它收起
+    if gone() {
+        hide_button(app);
     }
 }
 
 /// 两个点按阅读顺序排（先上后下，同一行先左后右）：(选区开头, 选区结尾)。`line` 以内的上下差算同一行
-fn reading_order(a: (i32, i32), b: (i32, i32), line: i32) -> ((i32, i32), (i32, i32)) {
+pub(super) fn reading_order(a: (i32, i32), b: (i32, i32), line: i32) -> ((i32, i32), (i32, i32)) {
     let a_first = if (a.1 - b.1).abs() > line { a.1 < b.1 } else { a.0 <= b.0 };
     if a_first {
         (a, b)
@@ -921,9 +1195,7 @@ fn show_button(
     // 按钮还没显示，这时候把它要盖住的那块画面抓下来：玻璃按它的明暗用浅色或深色，
     // 页面再把这块画面放进珠子里（放大一点、模糊一点），看着像透过玻璃看到的
     // 上一颗按钮还摆着（比如双击之后紧接着三击）：只抓它底下的，别把旧的那颗连同投影抓进新的珠子里
-    let below = Some(BUTTON_HANDLE.load(Ordering::SeqCst))
-        .filter(|&h| h != 0 && BUTTON_ON_SCREEN.load(Ordering::SeqCst))
-        .map(WindowHandle);
+    let below = shown_button();
     // 纯色、小圆点不透出底下的画面，也就不用抓（抓屏是弹按钮最费时的一步）
     let patch = if matches!(sel.button_style.as_str(), "solid" | "dot") {
         None
@@ -965,6 +1237,11 @@ fn show_button(
     let timer = app.clone();
     std::thread::spawn(move || {
         let shown = Instant::now();
+        // 按钮出来了，多半接着就点：把面板的窗口先建上。隔一小会儿，别和按钮的出场动画抢 UI 线程
+        std::thread::sleep(Duration::from_millis(150));
+        if BUTTON_GEN.load(Ordering::SeqCst) == generation {
+            warm_popup(&timer);
+        }
         let mut hovered_at: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_millis(200));
@@ -1030,7 +1307,79 @@ fn hide_button(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::reading_order;
+    use super::{language_of, pressed_at, reading_order, skip_list, usable_as_is};
+    use crate::platform::{PhysicalRect, SelectedText};
+    use crate::settings::SelectionTranslateSettings;
+
+    #[test]
+    fn chinese_system_skips_both_scripts() {
+        let mut sel = SelectionTranslateSettings::default();
+        // 没开：连系统语言都不去问
+        assert!(skip_list(&sel, || unreachable!()).is_empty());
+        sel.skip_system_language = true;
+        for system in ["zh", "zh-TW"] {
+            assert_eq!(skip_list(&sel, || system.into()), ["zh", "zh-TW"]);
+        }
+        assert_eq!(skip_list(&sel, || "ja".into()), ["ja"]);
+        // 本地认不出来的语言不算开了过滤
+        assert!(skip_list(&sel, || "fr".into()).is_empty());
+        // 下面单独勾的照着勾的来，不扩
+        sel.skip_system_language = false;
+        sel.skip_languages = vec!["zh".into()];
+        assert_eq!(skip_list(&sel, || unreachable!()), ["zh"]);
+    }
+
+    #[test]
+    fn language_part_of_a_locale() {
+        for (locale, lang) in [
+            ("zh-Hans-US", "zh"),
+            ("zh_CN", "zh"),
+            ("zh-Hans-HK", "zh"),
+            ("zh-Hant-TW", "zh-TW"),
+            ("zh-HK", "zh-TW"),
+            ("yue-Hant-HK", "zh-TW"),
+            ("yue-Hans-CN", "zh"),
+            ("en-US", "en"),
+            ("ja", "ja"),
+        ] {
+            assert_eq!(language_of(locale), lang, "{locale}");
+        }
+    }
+
+    #[test]
+    fn press_point_is_opposite_the_release() {
+        let at = |start: (i32, i32), end: (i32, i32)| {
+            let (x, y) = (start.0.min(end.0), start.1.min(end.1));
+            let (w, h) = ((start.0 - end.0).unsigned_abs(), (start.1 - end.1).unsigned_abs());
+            pressed_at(&SelectedText {
+                anchor: PhysicalRect::new(x, y, w, h),
+                end,
+                alt: false,
+                ctrl: false,
+                clicks: 1,
+                press: 0,
+                text: None,
+                text_rect: None,
+            })
+        };
+        for (start, end) in [((10, 20), (90, 60)), ((90, 60), (10, 20)), ((90, 20), (10, 60)), ((50, 50), (50, 50))] {
+            assert_eq!(at(start, end), start);
+        }
+    }
+
+    /// 问到的选中文字：短的单独一段直接用，别的还是去复制一份
+    #[test]
+    fn only_short_single_paragraphs_skip_the_copy() {
+        assert!(usable_as_is(" The quick brown fox "));
+        assert!(usable_as_is("一句中文。"));
+        assert!(!usable_as_is(""));
+        assert!(!usable_as_is(" \n "));
+        assert!(!usable_as_is("第一段\n第二段"));
+        assert!(!usable_as_is("图片\u{fffc}夹在中间"));
+        assert!(!usable_as_is(&"长".repeat(281)));
+        // 两头的换行是选过了头，不算两段
+        assert!(usable_as_is("一整行\n"));
+    }
 
     #[test]
     fn head_and_tail_follow_reading_order() {

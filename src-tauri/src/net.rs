@@ -9,9 +9,12 @@ use crate::state::state;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 Edg/130.0";
 
+/// 翻译请求的兜底超时：比 `translate::time_limit` 给得最多的（90 秒）再长一点，平时轮不到它
+const TRANSLATE_BACKSTOP: Duration = Duration::from_secs(100);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
-    /// 翻译：一次请求超过 5 秒就换下一个源（规格 04 §6）
+    /// 翻译：5 秒还连不上就算了。整个一次翻译等多久由 `translate::time_limit` 管（免费源 5 秒，AI 按原文长度放宽）
     Translate,
     /// AI 对话：流式输出可能持续几分钟，不设总超时，由用户随时停止
     Ai,
@@ -41,7 +44,7 @@ pub fn client(app: &AppHandle, purpose: Purpose) -> reqwest::Client {
             15
         }));
     builder = match purpose {
-        Purpose::Translate => builder.timeout(Duration::from_secs(5)),
+        Purpose::Translate => builder.timeout(TRANSLATE_BACKSTOP),
         Purpose::Ai => builder.read_timeout(Duration::from_secs(120)),
         Purpose::Sync => builder.timeout(Duration::from_secs(90)),
         Purpose::Update => builder.timeout(Duration::from_secs(20)),
@@ -102,7 +105,7 @@ fn fallback_client(purpose: Purpose) -> reqwest::Client {
     let connect = Duration::from_secs(if purpose == Purpose::Translate { 5 } else { 15 });
     let builder = reqwest::Client::builder().connect_timeout(connect);
     let builder = match purpose {
-        Purpose::Translate => builder.timeout(Duration::from_secs(5)),
+        Purpose::Translate => builder.timeout(TRANSLATE_BACKSTOP),
         Purpose::Ai => builder.read_timeout(Duration::from_secs(120)),
         Purpose::Sync => builder.timeout(Duration::from_secs(90)),
         Purpose::Update => builder.timeout(Duration::from_secs(20)),

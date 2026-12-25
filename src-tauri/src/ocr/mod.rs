@@ -408,6 +408,8 @@ pub fn ensure_window(app: &AppHandle) -> AppResult<tauri::WebviewWindow> {
         .transparent(true)
         .shadow(true)
         .center()
+        // 旁边那一列 AI 对话能拖图片进来：由页面自己接（系统那套拖放只给文件路径，页面读不了内容）
+        .disable_drag_drop_handler()
         .build();
     crate::webview_env::built(&window);
     let window = window?;
@@ -452,7 +454,10 @@ pub fn open_job(
 ) -> AppResult<()> {
     let st = state(app);
     let rel = st.paths.new_rel_file("ocr", "png")?;
-    std::fs::write(st.paths.abs(&rel), imaging::encode_png(&image)?)?;
+    let file = st.paths.abs(&rel);
+    std::fs::write(&file, imaging::encode_png(&image)?)?;
+    // 这张图会跟着识字记录一直留着：里面有两步验证的二维码就抹掉。放在旁边做，不耽误打开窗口和识字
+    std::thread::spawn(move || crate::totp::guard::redact_file(&file));
     let id = uuid::Uuid::new_v4().simple().to_string();
     let job = OcrJob {
         id: id.clone(),
@@ -703,6 +708,15 @@ pub async fn structure_image(
         "text" => 8192,
         _ => 4096,
     };
+    // 图要发给 AI 服务：两步验证的二维码先抹掉。它不是表格、公式、文字，抹掉不影响认
+    let mut clean = image.clone();
+    let clean = tokio::task::spawn_blocking(move || {
+        crate::totp::guard::redact(&mut clean);
+        clean
+    })
+    .await
+    .map_err(|e| AppError::msg(e.to_string()))?;
+    let image = &clean;
     let started = Instant::now();
     tracing::info!(kind, width = image.width(), height = image.height(), "AI 看图识别开始");
     let mut attempt = 0;
@@ -727,11 +741,16 @@ pub async fn structure_image(
                 kind,
                 attempt,
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "AI 看图识别失败：{e}"
+                "AI 看图识别失败：{}",
+                e.for_log()
             ),
         }
-        // 网络出错（连不上、代理断了一下）再试一次；别的错（密钥不对、模型不认图）重试也没用
-        let retry = matches!(&out, Err(e) if e.to_string().contains("网络"));
+        // 网络出错（连不上、代理断了一下）、服务那边临时出错（5xx）再试一次；
+        // 别的错（密钥不对、模型不认图）重试也没用
+        let retry = matches!(
+            &out,
+            Err(AppError::Network(_) | AppError::Api { status: 500..=599, .. })
+        );
         if !retry || attempt >= 2 || started.elapsed() > std::time::Duration::from_secs(45) {
             break out;
         }

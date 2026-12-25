@@ -2,10 +2,13 @@
 //!
 //! 优先级就是设置里翻译源列表的顺序（用户可拖动排序），排第一的可用源是默认源。
 //! 翻译面板可以同时请求多个源（前端逐个指定 provider 并发调用）。
-//! 一个源失败或超时（5 秒）立刻换下一个；全部失败时给出明确提示，引导去设置里填密钥。
-//! 内置免费源都是非官方网页接口，同一个源两次请求至少隔 3 秒，别把接口打爆。
+//! 一个源失败或超时立刻换下一个（免费源 5 秒，用户自己的源按原文长度放宽，见 `time_limit`）；
+//! 全部失败时给出明确提示，引导去设置里填密钥。
+//! 内置免费源都是非官方网页接口，同一个源两次请求之间要隔一小会儿（`FREE_MIN_INTERVAL`），别把接口打爆。
 
 pub mod detect;
+pub mod frame;
+pub mod glimpse;
 pub mod glossary;
 pub mod more;
 pub mod providers;
@@ -13,13 +16,15 @@ pub mod selection;
 pub mod spotlight;
 pub mod worth;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::AppHandle;
+use tokio::sync::oneshot;
 
 use crate::error::{AppError, AppResult};
 use crate::settings::TranslateSettings;
@@ -28,11 +33,18 @@ use crate::storage::secrets;
 use providers::{Ctx, Output};
 
 const CACHE_CAPACITY: usize = 200;
-/// 内置免费源的最小请求间隔（规格 04 §6.1）
-const FREE_MIN_INTERVAL: Duration = Duration::from_secs(3);
-/// 限流时最多排队等这么久；再久就不排了，直接换下一个源（输入翻译连着打字时，
-/// 排在后面的旧请求取消不了，排几轮就是十几秒的延迟）
-const FREE_MAX_WAIT: Duration = Duration::from_millis(1500);
+/// 内置免费源的最小请求间隔。原来是 3 秒：面板以前每次都先白等 350ms 才发，再加上人划字本来就慢，很少碰到；
+/// 现在划完马上发，连着划两段、刚出结果就换语言都会撞上，3 秒太久
+const FREE_MIN_INTERVAL: Duration = Duration::from_millis(1200);
+/// 自动降级时最多排队等这么久；再久就不排了，直接换下一个源
+const AUTO_MAX_WAIT: Duration = Duration::from_millis(1500);
+/// 指定了源的（面板里每个源一张卡片）没有下一个可换，排久一点也比整排报「请求太频繁」好
+const PICKED_MAX_WAIT: Duration = Duration::from_secs(5);
+/// 免费源一次翻译总共最多这么久。算的是总数不是一个请求：必应令牌过期时要连着发好几个，加起来能到十几秒，
+/// 那张卡片一直转
+const FREE_TOTAL: Duration = Duration::from_secs(5);
+/// 用户自己的源连上了、等到头也没回完时给的话。「连接超时」会让人去查网络，其实是模型慢
+const TOO_SLOW: &str = "服务太久没回应";
 const MAX_TEXT_CHARS: usize = 20_000;
 
 pub const SECRET_DEEPL: &str = "deepl_api_key";
@@ -41,8 +53,93 @@ pub const SECRET_OPENAI: &str = "openai_api_key";
 #[derive(Default)]
 pub struct TranslateService {
     cache: Mutex<Cache>,
-    /// 每个免费源下一次允许发请求的时刻
-    next_slot: Mutex<HashMap<String, Instant>>,
+    slots: Mutex<Slots>,
+    latest: Latest,
+}
+
+/// 每张翻译卡片（哪个窗口、哪个源）只留最新的那一次请求：换了一段原文，上一段还在路上的马上断掉。
+///
+/// 以前一律 5 秒就断，不管也没事。AI 源放宽到几十秒之后，边打字边翻会攒下一串没人要的请求：本机跑的模型
+/// 一次只做一件事，新的要排在它们后面；服务商限制同时几个请求的，新的那个反而被拒。断开连接，那边就不接着写了。
+#[derive(Default)]
+struct Latest(Mutex<HashMap<(String, String), oneshot::Sender<()>>>);
+
+impl Latest {
+    /// 做 `work`；做到一半同一张卡片又来了新的，就丢下它，返回 None
+    async fn run<T>(&self, lane: &str, card: &str, work: impl Future<Output = T>) -> Option<T> {
+        let (tx, replaced) = oneshot::channel();
+        {
+            let mut running = self.0.lock();
+            // 做完了的（接收的那头没了）顺手清掉
+            running.retain(|_, tx| !tx.is_closed());
+            // 上一次的 tx 在这里被换下来丢掉，它那边等着的就醒了
+            running.insert((lane.to_string(), card.to_string()), tx);
+        }
+        tokio::select! {
+            biased;
+            _ = replaced => None,
+            done = work => Some(done),
+        }
+    }
+}
+
+/// 免费源的排队：同一个源两次请求至少隔 `FREE_MIN_INTERVAL`。
+#[derive(Default)]
+struct Slots {
+    /// 每个源下一次允许发请求的时刻
+    next: HashMap<String, Instant>,
+    /// 每个窗口、每个源最近排的那一次：（第几号，轮到它的时刻）
+    latest: HashMap<(String, String), (u64, Instant)>,
+    tickets: u64,
+}
+
+impl Slots {
+    /// 排一个位置，返回（轮到的时刻，号）；要等的比 `max_wait` 还久就不排、不占位，返回 None
+    /// （不然没发出去的请求也会把后面的往后推）。
+    ///
+    /// `lane` 是哪个窗口要的：同一个窗口里上一次还没轮到就又来了新的（接着打字、又划了一段），
+    /// 上一次的结果已经没人要了，新的直接顶它的位置，不用排在一串旧请求后面。
+    fn book(
+        &mut self,
+        provider: &str,
+        lane: Option<&str>,
+        now: Instant,
+        max_wait: Duration,
+    ) -> Option<(Instant, u64)> {
+        self.tickets += 1;
+        let ticket = self.tickets;
+        let key = lane.map(|l| (l.to_string(), provider.to_string()));
+        if let Some(last) = key.as_ref().and_then(|k| self.latest.get_mut(k)) {
+            if last.1 > now {
+                last.0 = ticket;
+                return Some((last.1, ticket));
+            }
+        }
+        let start = self
+            .next
+            .get(provider)
+            .copied()
+            .filter(|t| *t > now)
+            .unwrap_or(now);
+        if start - now > max_wait {
+            return None;
+        }
+        // 决定排了才占位，并发的请求会排到后面
+        self.next.insert(provider.to_string(), start + FREE_MIN_INTERVAL);
+        if let Some(k) = key {
+            self.latest.insert(k, (ticket, start));
+        }
+        Some((start, ticket))
+    }
+
+    /// 排到了：还是最新的那次吗（中间没被同一个窗口的新请求顶掉）
+    fn still_wanted(&self, provider: &str, lane: Option<&str>, ticket: u64) -> bool {
+        lane.is_none_or(|l| {
+            self.latest
+                .get(&(l.to_string(), provider.to_string()))
+                .is_none_or(|(latest, _)| *latest == ticket)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -83,6 +180,9 @@ pub struct TranslateRequest {
     pub provider: Option<String>,
     /// 不读缓存（设置页"检测"按钮用，要真的发一次请求）
     pub fresh: bool,
+    /// 哪个窗口要的（窗口标签，命令那边填）。None = 后端自己要的，几次请求互不相干，见 `Slots::book`
+    #[serde(skip)]
+    pub lane: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -120,9 +220,8 @@ pub struct FieldInfo {
     pub secret: bool,
     pub required: bool,
     pub hint: String,
+    /// 填过没有。填的是什么不在这里，要解密，见 `field_values`
     pub set: bool,
-    /// 填的值：密钥类的是打码后的样子，其余的是原样
-    pub value: Option<String>,
 }
 
 fn is_free(id: &str) -> bool {
@@ -138,8 +237,15 @@ fn field_key(provider: &str, field: &str) -> String {
     }
 }
 
-fn field(app: &AppHandle, provider: &str, name: &str) -> String {
-    secret(app, &field_key(provider, name)).unwrap_or_default()
+/// 某个源发请求要用的几项（密钥、应用 ID……），没填的不在里面；存过却读不出来的直接报错
+fn own_keys(app: &AppHandle, provider: &str) -> AppResult<HashMap<&'static str, String>> {
+    let mut keys = HashMap::new();
+    for f in more::builtin(provider).map_or(more::CUSTOM_FIELDS, |b| b.fields) {
+        if let Some(value) = secret(app, &field_key(provider, f.key))? {
+            keys.insert(f.key, value);
+        }
+    }
+    Ok(keys)
 }
 
 /// 存 / 清掉某个源的某一项（密钥、应用 ID、区域……都加密存在密钥表里，不进设置文件、不参与同步）。
@@ -156,42 +262,56 @@ pub fn set_field(
     if !known.iter().any(|f| f.key == name) {
         return Err(AppError::msg("这个翻译源没有这一项"));
     }
-    state(app)
-        .db
-        .with(|c| secrets::set(c, &field_key(provider, name), value))?;
+    secrets::set(&state(app).db, &field_key(provider, name), value)?;
     // 换了密钥：以前失败 / 成功的结果都不算数了
     state(app).translate.cache.lock().clear();
     Ok(())
 }
 
-fn fields_of(app: &AppHandle, provider: &str, specs: &[more::FieldSpec]) -> Vec<FieldInfo> {
+fn fields_of(stored: &HashSet<String>, provider: &str, specs: &[more::FieldSpec]) -> Vec<FieldInfo> {
     specs
         .iter()
-        .map(|f| {
-            let value = secret(app, &field_key(provider, f.key));
-            FieldInfo {
-                key: f.key.into(),
-                label: crate::i18n::text(f.label),
-                secret: f.secret,
-                required: f.required,
-                hint: crate::i18n::text(f.hint),
-                set: value.is_some(),
-                value: value.map(|v| if f.secret { secrets::masked(&v) } else { v }),
-            }
+        .map(|f| FieldInfo {
+            key: f.key.into(),
+            label: crate::i18n::text(f.label),
+            secret: f.secret,
+            required: f.required,
+            hint: crate::i18n::text(f.hint),
+            set: stored.contains(&field_key(provider, f.key)),
+        })
+        .collect()
+}
+
+/// 某个源填过的几项现在是什么：密钥类的是打码后的样子，应用 ID、区域这些是原样。要解密，可能弹钥匙串授权框，
+/// 设置里点开这个源的弹窗时才查。存过却解不开的（钥匙串没给、换了电脑）不在表里
+pub fn field_values(app: &AppHandle, provider: &str) -> HashMap<String, String> {
+    let specs = more::builtin(provider).map_or(more::CUSTOM_FIELDS, |b| b.fields);
+    specs
+        .iter()
+        .filter_map(|f| {
+            let value = secrets::get(&state(app).db, &field_key(provider, f.key)).ok().flatten()?;
+            Some((f.key.to_string(), if f.secret { secrets::masked(&value) } else { value }))
         })
         .collect()
 }
 
 /// 全部翻译源，按设置里的顺序。
+///
+/// 填没填只看密钥表里有没有，**不解密**：打开设置页、弹出划词面板、每次自动选源都要这份列表，
+/// 解密的话 macOS 上会在这些时候弹出钥匙串授权框。
 pub fn list_providers(app: &AppHandle) -> Vec<ProviderInfo> {
     let st = state(app);
     let settings = st.settings.read().translate.clone();
+    let stored = st.db.with(|c| secrets::stored(c)).unwrap_or_else(|err| {
+        tracing::warn!("查不到哪些翻译源填过密钥，先当成都没填：{err}");
+        HashSet::new()
+    });
     settings
         .providers
         .iter()
         .filter_map(|p| {
             if let Some(b) = more::builtin(&p.id) {
-                let fields = fields_of(app, b.id, b.fields);
+                let fields = fields_of(&stored, b.id, b.fields);
                 return Some(ProviderInfo {
                     name: crate::i18n::text(b.name),
                     free: b.free,
@@ -215,7 +335,7 @@ pub fn list_providers(app: &AppHandle) -> Vec<ProviderInfo> {
                 kind: Some(c.kind.clone()),
                 configured: ready,
                 enabled: p.enabled,
-                fields: fields_of(app, &c.id, more::CUSTOM_FIELDS),
+                fields: fields_of(&stored, &c.id, more::CUSTOM_FIELDS),
                 id: p.id.clone(),
             })
         })
@@ -242,41 +362,71 @@ fn benched(provider: &str) -> bool {
         .is_some_and(|until| *until > Instant::now())
 }
 
+/// 上一次没翻出来的源，翻出来一次就去掉。划词面板估高度用：这些源多半又只占标题一行，照着留满的话下面空一大截。
+/// 不设期限：常年连不上的源隔多久都一样，估错了也只是里面多滚几像素
+static FAILED_LAST: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn note_outcome(provider: &str, ok: bool) {
+    let mut failed = FAILED_LAST.lock();
+    let failed = failed.get_or_insert_with(HashSet::new);
+    if ok {
+        failed.remove(provider);
+    } else {
+        failed.insert(provider.to_string());
+    }
+}
+
+pub(crate) fn failed_last(provider: &str) -> bool {
+    FAILED_LAST.lock().as_ref().is_some_and(|f| f.contains(provider))
+}
+
+/// 失败之后要不要先把这个源排到后面。
+///
+/// 免费源怎么失败都算：403 是被当成机器人拦了，回的内容认不出来常常也是限流（塞回来一个验证页），用户又没有什么
+/// 可以改的，下次再从它开始试只是白等几秒。用户自己填密钥的源只看"过一会儿可能就好"的：密钥错的不能算，
+/// 不然改对了密钥还要等五分钟才轮到它。
+fn should_bench(free: bool, err: &AppError) -> bool {
+    is_transient(err) || (free && matches!(err, AppError::Network(_) | AppError::Api { .. }))
+}
+
 /// 过一会儿可能就好的失败：限流、超时、连不上
 fn is_transient(err: &AppError) -> bool {
     match err {
         AppError::Network(msg) => {
-            msg.contains("429") || msg.contains("请求超时") || msg.contains("无法连接服务器")
+            msg.contains("429") || msg.contains("请求超时") || msg.contains("无法连接服务器") || msg == TOO_SLOW
         }
+        AppError::Api { status: 429, .. } => true,
         _ => false,
     }
 }
 
-/// 限流：间隔差得不多（≤ FREE_MAX_WAIT）就等到够了再发；差得多就不排队、返回 false，
-/// 调用方换下一个源（命中缓存的不走这里）。
-async fn throttle(app: &AppHandle, provider: &str) -> bool {
-    let wait = {
-        let st = state(app);
-        let mut slots = st.translate.next_slot.lock();
-        let now = Instant::now();
-        let start = slots
-            .get(provider)
-            .copied()
-            .filter(|t| *t > now)
-            .unwrap_or(now);
-        let wait = start - now;
-        if wait > FREE_MAX_WAIT {
-            // 不排队就不占位：不然这次没发出去的请求也会把后面的请求往后推
-            return false;
-        }
-        // 决定排队了才占位，并发的请求会排到后面
-        slots.insert(provider.to_string(), start + FREE_MIN_INTERVAL);
-        wait
+/// 限流排队的结果
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// 轮到了，发
+    Go,
+    /// 要等太久，没排：换下一个源
+    Busy,
+    /// 等着的时候同一个窗口又要了新的，这次的结果没人看了
+    Stale,
+}
+
+/// 限流：间隔差得不多（≤ `max_wait`）就等到够了再发，差得多就不排（命中缓存的不走这里）。
+async fn throttle(app: &AppHandle, provider: &str, lane: Option<&str>, max_wait: Duration) -> Turn {
+    let now = Instant::now();
+    let booked = state(app).translate.slots.lock().book(provider, lane, now, max_wait);
+    let Some((start, ticket)) = booked else {
+        return Turn::Busy;
     };
-    if !wait.is_zero() {
-        tokio::time::sleep(wait).await;
+    if start <= now {
+        return Turn::Go;
     }
-    true
+    tokio::time::sleep(start - now).await;
+    if state(app).translate.slots.lock().still_wanted(provider, lane, ticket) {
+        Turn::Go
+    } else {
+        Turn::Stale
+    }
 }
 
 fn cache_key(text: &str, to: &str, provider: &str, glossary: &str) -> String {
@@ -316,24 +466,63 @@ fn glossary_terms(app: &AppHandle, settings: &TranslateSettings, to: &str) -> Ve
 /// 占位符被改坏、要不带保护重翻一次时用：免费源照样守请求间隔，但不嫌等得久（这一次非发不可，
 /// 和 `throttle` 不同，不会因为要等就跳过）
 async fn wait_slot(app: &AppHandle, provider: &str) {
-    let wait = {
-        let st = state(app);
-        let mut slots = st.translate.next_slot.lock();
-        let now = Instant::now();
-        let start = slots
-            .get(provider)
-            .copied()
-            .filter(|t| *t > now)
-            .unwrap_or(now);
-        slots.insert(provider.to_string(), start + FREE_MIN_INTERVAL);
-        start - now
-    };
-    if !wait.is_zero() {
-        tokio::time::sleep(wait).await;
+    let now = Instant::now();
+    let booked = state(app).translate.slots.lock().book(provider, None, now, Duration::MAX);
+    if let Some((start, _)) = booked {
+        if start > now {
+            tokio::time::sleep(start - now).await;
+        }
     }
 }
 
-/// 让某一个源翻一次。`hint` 是写进 AI 提示词的术语（机翻类的源传空）
+/// 指定了源、没翻出来时给界面的话。卡片上名字后面只有一行，说清楚是哪种问题就够了。
+///
+/// - 免费源：没有密钥可查，网站回的英文、我们自己写的「格式异常」对用户都没用，归成四种；
+/// - 自己填密钥的源：服务回了状态码的原样给（「密钥无效或没有权限（401）：…」），不套「网络请求失败」。
+fn explain(free: bool, err: AppError) -> AppError {
+    match err {
+        AppError::Network(text) => AppError::msg(match text.as_str() {
+            "请求超时" => "连接超时".to_string(),
+            "无法连接服务器" => "连不上".to_string(),
+            _ if free => "暂时不可用".to_string(),
+            // 底层库（reqwest）给的英文，按它是哪一步出的错说：回的不是 JSON、地址或密钥里有不能用的字符、发到一半断了
+            t if t.starts_with("error decoding") => "返回的内容认不出来".to_string(),
+            t if t.starts_with("builder error") => "接口地址或密钥的格式不对".to_string(),
+            _ if text.is_ascii() => "连不上".to_string(),
+            _ => text,
+        }),
+        AppError::Api { status: 403 | 429, .. } if free => AppError::msg("被限流了，过会儿再试"),
+        AppError::Api { .. } if free => AppError::msg("暂时不可用"),
+        other => other,
+    }
+}
+
+/// 一次翻译最多等多久。
+///
+/// - 免费源：快则几百毫秒，5 秒还没回来就是不通，等下去没有意义；
+/// - AI 模型：要把译文一个字一个字写完才整段回来，原文越长越久（慢的一秒三四十个字）。以前一律 5 秒，
+///   稍长一点就「连接超时」；
+/// - 别的自己填密钥的（DeepL、百度……）：正常一两秒，慢的时候也给点余地。
+///
+/// 连不上的不用等这么久，5 秒就知道（`net::client` 的连接超时）。`picked`：指定了就要这个源，没有别的可换；
+/// 自动降级的后面还有源，少等一会儿。
+fn time_limit(free: bool, writes: bool, chars: usize, picked: bool) -> Duration {
+    if free {
+        return FREE_TOTAL;
+    }
+    Duration::from_secs(if writes {
+        (20 + chars as u64 / 50).min(if picked { 90 } else { 40 })
+    } else {
+        15 + chars as u64 / 1000
+    })
+}
+
+/// 译文多半是模型现写出来的：AI 类的，还有自己描述的 HTTP 接口（后面接的是什么不知道，按慢的算）
+fn writes_slowly(settings: &TranslateSettings, provider: &str) -> bool {
+    is_ai(settings, provider) || settings.custom.iter().any(|c| c.id == provider && c.kind == "http")
+}
+
+/// 让某一个源翻一次，最多等 `limit`。`hint` 见 `call_provider`
 async fn call(
     app: &AppHandle,
     settings: &TranslateSettings,
@@ -341,23 +530,42 @@ async fn call(
     ctx: &Ctx<'_>,
     detected: &str,
     hint: &str,
+    limit: Duration,
 ) -> AppResult<Output> {
+    // 密钥先读好再开始计时：macOS 上第一次解密会停在钥匙串授权框上，等用户点的工夫不能算到服务头上
+    let keys = own_keys(app, provider)?;
+    let work = call_provider(&keys, settings, provider, ctx, detected, hint);
+    tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
+        Err(AppError::Network(if is_free(provider) { "请求超时" } else { TOO_SLOW }.into()))
+    })
+}
+
+/// `hint` 是写进 AI 提示词的术语（机翻类的源传空）
+async fn call_provider(
+    keys: &HashMap<&'static str, String>,
+    settings: &TranslateSettings,
+    provider: &str,
+    ctx: &Ctx<'_>,
+    detected: &str,
+    hint: &str,
+) -> AppResult<Output> {
+    let get = |name: &str| keys.get(name).map_or("", String::as_str);
     match provider {
         "bing" => providers::bing(ctx).await,
         "transmart" => providers::transmart(ctx, detected).await,
         "youdao" => providers::youdao(ctx).await,
         "google" => providers::google(ctx).await,
-        "deepl" => match secret(app, SECRET_DEEPL) {
-            Some(k) => providers::deepl(ctx, &k).await,
+        "deepl" => match keys.get("key") {
+            Some(k) => providers::deepl(ctx, k).await,
             None => Err(AppError::msg("未填写 DeepL 密钥")),
         },
-        "openai" => match secret(app, SECRET_OPENAI) {
+        "openai" => match keys.get("key") {
             Some(k) => {
                 providers::openai(
                     ctx,
                     &settings.custom_base_url,
                     &settings.custom_model,
-                    &k,
+                    k,
                     "",
                     hint,
                 )
@@ -366,38 +574,30 @@ async fn call(
             None => Err(AppError::msg("未填写 AI 接口密钥")),
         },
         id @ ("baidu" | "caiyun" | "niutrans" | "azure" | "tencentcloud" | "volcengine") => {
-            let get = |name: &str| field(app, id, name);
-            let missing = more::builtin(id)
-                .is_some_and(|b| b.fields.iter().any(|f| f.required && get(f.key).is_empty()));
-            if missing {
-                Err(AppError::msg("这个翻译源的密钥还没填全"))
-            } else {
-                match id {
-                    "baidu" => more::baidu(ctx, &get("appid"), &get("key")).await,
-                    "caiyun" => more::caiyun(ctx, &get("token")).await,
-                    "niutrans" => more::niutrans(ctx, &get("apikey")).await,
-                    "azure" => more::azure(ctx, &get("key"), &get("region")).await,
-                    "tencentcloud" => {
-                        more::tencent_cloud(
-                            ctx,
-                            &get("secretId"),
-                            &get("secretKey"),
-                            &get("region"),
-                        )
-                        .await
-                    }
-                    _ => more::volcengine(ctx, &get("accessKey"), &get("secretKey")).await,
+            for f in more::builtin(id).map_or(&[][..], |b| b.fields) {
+                if f.required && get(f.key).is_empty() {
+                    return Err(AppError::msg("这个翻译源的密钥还没填全"));
                 }
+            }
+            match id {
+                "baidu" => more::baidu(ctx, get("appid"), get("key")).await,
+                "caiyun" => more::caiyun(ctx, get("token")).await,
+                "niutrans" => more::niutrans(ctx, get("apikey")).await,
+                "azure" => more::azure(ctx, get("key"), get("region")).await,
+                "tencentcloud" => {
+                    more::tencent_cloud(ctx, get("secretId"), get("secretKey"), get("region")).await
+                }
+                _ => more::volcengine(ctx, get("accessKey"), get("secretKey")).await,
             }
         }
         other => match settings.custom.iter().find(|c| c.id == other) {
             Some(c) => {
-                let key = field(app, &c.id, "key");
+                let key = get("key");
                 match c.kind.as_str() {
-                    "ai" => providers::openai(ctx, &c.url, &c.model, &key, &c.prompt, hint).await,
-                    "deeplx" => more::deeplx(ctx, &c.url, &key).await,
+                    "ai" => providers::openai(ctx, &c.url, &c.model, key, &c.prompt, hint).await,
+                    "deeplx" => more::deeplx(ctx, &c.url, key).await,
                     _ => {
-                        more::http_template(ctx, &c.url, &c.headers, &c.body, &c.path, &key)
+                        more::http_template(ctx, &c.url, &c.headers, &c.body, &c.path, key)
                             .await
                     }
                 }
@@ -408,6 +608,24 @@ async fn call(
 }
 
 pub async fn translate(app: &AppHandle, req: TranslateRequest) -> AppResult<TranslateResult> {
+    // 只管翻译卡片（页面写明了要哪个源，"auto" 也算）。只问一次的（剪贴板预览、截图翻译）和设置里的「检测」各归各，
+    // 不互相顶
+    let card = req.provider.clone().filter(|_| !req.fresh);
+    let (Some(lane), Some(card)) = (req.lane.clone(), card) else {
+        return translate_now(app, req).await;
+    };
+    let service = &state(app).translate;
+    match service.latest.run(&lane, &card, translate_now(app, req)).await {
+        Some(result) => result,
+        None => {
+            tracing::debug!(provider = %card, "同一张卡片又要翻新的，上一次的不等了");
+            // 页面已经在等新的那次了，这句不会显示出来
+            Err(AppError::msg("请求太频繁，请稍后再试"))
+        }
+    }
+}
+
+async fn translate_now(app: &AppHandle, req: TranslateRequest) -> AppResult<TranslateResult> {
     let text = req.text.trim();
     if text.is_empty() {
         return Err(AppError::msg("没有要翻译的内容"));
@@ -432,7 +650,10 @@ pub async fn translate(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
         .or_else(|| Some(settings.target_language.clone()).filter(|t| t != "auto"))
         .unwrap_or_else(|| detect::default_target(&detected).to_string());
 
-    let order: Vec<String> = match req.provider.filter(|p| p != "auto") {
+    let picked = req.provider.filter(|p| p != "auto");
+    let max_wait = if picked.is_some() { PICKED_MAX_WAIT } else { AUTO_MAX_WAIT };
+    let lane = req.lane;
+    let order: Vec<String> = match picked.clone() {
         Some(p) => vec![p],
         None => {
             let mut order: Vec<String> = list_providers(app)
@@ -458,21 +679,38 @@ pub async fn translate(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
     let hint = glossary::prompt_hint(&terms, &hits);
 
     let mut last_err: Option<AppError> = None;
+    // 自动降级时，用户自己的源为什么没翻出来（密钥错、额度用完、密钥读不出来、等太久）：后面的免费源也失败的话，
+    // 该告诉用户的是这个，不是最后一个免费源怎么了
+    let mut own_err: Option<AppError> = None;
     for provider in order {
+        let free = is_free(&provider);
+        let asked = Instant::now();
         let key = cache_key(&text, &to, &provider, &glossary_fp);
         if !req.fresh {
             if let Some(mut hit) = state(app).translate.cache.lock().get(&key) {
                 hit.cached = true;
+                tracing::debug!(%provider, "翻译命中缓存");
                 return Ok(hit);
             }
         }
-        if is_free(&provider) && !throttle(app, &provider).await {
-            // 这个源刚发过请求、要等太久：跳过（不算失败、不降级）。前面的源真失败过就保留那个错误
-            tracing::debug!(%provider, "免费源限流中，换下一个");
-            last_err.get_or_insert_with(|| AppError::msg("请求太频繁，请稍后再试"));
-            continue;
+        let turn = if free {
+            throttle(app, &provider, lane.as_deref(), max_wait).await
+        } else {
+            Turn::Go
+        };
+        match turn {
+            Turn::Go => {}
+            Turn::Busy => {
+                // 这个源刚发过请求、要等太久：跳过（不算失败、不降级）。前面的源真失败过就保留那个错误
+                tracing::debug!(%provider, "免费源限流中，换下一个");
+                last_err.get_or_insert_with(|| AppError::msg("请求太频繁，请稍后再试"));
+                continue;
+            }
+            // 页面已经在等新的那次了，这个错误不会显示出来；别的源也不用再试
+            Turn::Stale => return Err(AppError::msg("请求太频繁，请稍后再试")),
         }
         let ai = is_ai(&settings, &provider);
+        let limit = time_limit(free, writes_slowly(&settings, &provider), text.chars().count(), picked.is_some());
         let send = match (&masked, ai) {
             (Some(m), false) => m.text.as_str(),
             _ => text.as_str(),
@@ -483,7 +721,7 @@ pub async fn translate(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
             from: from.as_deref(),
             to: &to,
         };
-        let result = call(app, &settings, &provider, &ctx, &detected, if ai { &hint } else { "" }).await;
+        let result = call(app, &settings, &provider, &ctx, &detected, if ai { &hint } else { "" }, limit).await;
         let result = match result {
             Ok(out) if !ai && !hits.is_empty() && !out.text.trim().is_empty() => {
                 let restored = match &masked {
@@ -493,11 +731,11 @@ pub async fn translate(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
                             // 占位符被引擎翻掉 / 丢了：不带保护重翻一次，再把译文里原样留着的原词换掉；
                             // 重翻也不行就用这次的（残渣已经删掉了）
                             tracing::info!(%provider, "术语占位符被翻译源改坏了，不带保护重翻一次");
-                            if is_free(&provider) {
+                            if free {
                                 wait_slot(app, &provider).await;
                             }
                             let plain = Ctx { text: &text, ..ctx };
-                            match call(app, &settings, &provider, &plain, &detected, "").await {
+                            match call(app, &settings, &provider, &plain, &detected, "", limit).await {
                                 Ok(o) if !o.text.trim().is_empty() => glossary::apply_after(&o.text, &terms),
                                 _ => partial,
                             }
@@ -513,6 +751,15 @@ pub async fn translate(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
             }
             other => other,
         };
+        // 只记源和用了多久，不记原文、译文：觉得慢的时候看日志就知道慢在哪个源上
+        tracing::info!(
+            %provider,
+            ms = asked.elapsed().as_millis() as u64,
+            chars = text.chars().count(),
+            ok = matches!(&result, Ok(out) if !out.text.trim().is_empty()),
+            "翻译完成"
+        );
+        note_outcome(&provider, matches!(&result, Ok(out) if !out.text.trim().is_empty()));
         match result {
             Ok(out) if !out.text.trim().is_empty() => {
                 let value = TranslateResult {
@@ -531,29 +778,233 @@ pub async fn translate(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
             }
             Err(err) => {
                 // 日志里只记源和错误，不记原文（规格 00 §6.3）
-                tracing::warn!(%provider, chars = text.chars().count(), "翻译失败，换下一个：{err}");
-                if is_transient(&err) {
+                tracing::warn!(%provider, chars = text.chars().count(), "翻译失败，换下一个：{}", err.for_log());
+                if should_bench(free, &err) {
                     bench(&provider);
                 }
-                last_err = Some(err);
+                if picked.is_some() {
+                    return Err(explain(free, err));
+                }
+                let own = match &err {
+                    AppError::Api { .. } | AppError::Setup(_) => true,
+                    AppError::Network(msg) => msg == TOO_SLOW,
+                    _ => false,
+                };
+                if !free && own && own_err.is_none() {
+                    own_err = Some(explain(free, err));
+                } else {
+                    last_err = Some(err);
+                }
             }
         }
     }
-    Err(match last_err {
-        Some(AppError::Network(_)) | None => {
+    Err(match (own_err, last_err) {
+        (Some(err), _) => err,
+        // 免费源回了错误状态码（403 之类）也是这句：能做的就是查网络、换成自己的密钥
+        (None, None | Some(AppError::Network(_) | AppError::Api { .. })) => {
             AppError::msg("内置翻译暂时不可用，请检查网络，或在设置中填写自己的翻译密钥")
         }
-        Some(err) => err,
+        (None, Some(err)) => err,
     })
 }
 
-fn secret(app: &AppHandle, key: &str) -> Option<String> {
-    state(app).db.with(|c| secrets::get(c, key)).ok().flatten()
+/// 发请求用的密钥。存过却解不开（钥匙串授权被拒绝、换了电脑或用户）时直接说出来：
+/// 当成没填的话，用户看到的是「未填写密钥」，而设置里明明写着已填好。
+fn secret(app: &AppHandle, key: &str) -> AppResult<Option<String>> {
+    let db = &state(app).db;
+    if let Some(value) = secrets::get(db, key)? {
+        return Ok(Some(value));
+    }
+    if db.with(|c| secrets::exists(c, key)).unwrap_or(false) {
+        return Err(AppError::setup(
+            "读不到存过的密钥：钥匙串授权被拒绝，或换了电脑 / 用户。请重试并在系统弹窗里点\"允许\"，或在设置里重新填写密钥",
+        ));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn api(status: u16) -> AppError {
+        AppError::Api {
+            status,
+            message: "密钥无效或没有权限".into(),
+            detail: "Invalid token".into(),
+        }
+    }
+
+    /// 免费源的 403、「返回错误」也要排到后面；用户自己的源密钥错了不能排后，不然改对了还要等五分钟
+    #[test]
+    fn free_providers_are_benched_on_any_refusal() {
+        for err in [api(403), api(429), api(500), AppError::Network("有道翻译返回错误：50".into())] {
+            assert!(should_bench(true, &err), "{err}");
+        }
+        assert!(!should_bench(false, &api(401)));
+        assert!(!should_bench(false, &api(403)));
+        assert!(should_bench(false, &api(429)));
+        assert!(should_bench(false, &AppError::Network("请求超时".into())));
+        assert!(should_bench(false, &AppError::Network(TOO_SLOW.into())));
+        // 没发出去的（没有要翻译的内容之类）不关源的事
+        assert!(!should_bench(true, &AppError::msg("翻译结果为空")));
+    }
+
+    /// 卡片上只有一行：免费源归成四种说法；自己填密钥的源不套「网络请求失败」
+    #[test]
+    fn picked_provider_errors_are_short_and_do_not_blame_the_network() {
+        let say = |free: bool, err: AppError| explain(free, err).to_string();
+        let net = |t: &str| AppError::Network(t.into());
+        assert_eq!(say(true, net("请求超时")), "连接超时");
+        assert_eq!(say(true, net("无法连接服务器")), "连不上");
+        assert_eq!(say(true, api(403)), "被限流了，过会儿再试");
+        assert_eq!(say(true, api(429)), "被限流了，过会儿再试");
+        assert_eq!(say(true, api(500)), "暂时不可用");
+        assert_eq!(say(true, net("必应翻译返回格式异常")), "暂时不可用");
+        assert_eq!(say(false, api(401)), "密钥无效或没有权限（401）：Invalid token");
+        assert_eq!(say(false, net("请求超时")), "连接超时");
+        assert_eq!(say(false, net(TOO_SLOW)), TOO_SLOW);
+        assert_eq!(say(false, net("error decoding response body")), "返回的内容认不出来");
+        assert_eq!(say(false, net("error sending request")), "连不上");
+        assert_eq!(say(false, net("builder error")), "接口地址或密钥的格式不对");
+        assert_eq!(say(false, net("模型返回格式异常")), "模型返回格式异常");
+        assert_eq!(say(false, AppError::msg("未填写 DeepL 密钥")), "未填写 DeepL 密钥");
+    }
+
+    /// 同一张卡片又来了新的，旧的马上停（连接也跟着断，不占着人家的模型）；别的卡片、别的窗口不受影响
+    #[tokio::test]
+    async fn a_new_request_drops_the_old_one_on_the_same_card() {
+        struct Guard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let latest = std::sync::Arc::new(Latest::default());
+        // 一直回不来的请求，和「它被丢掉了没有」
+        let stuck = |lane: &'static str, card: &'static str| {
+            let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (latest, guard) = (latest.clone(), Guard(dropped.clone()));
+            let task = tokio::spawn(async move {
+                latest
+                    .run(lane, card, async move {
+                        let _connection = guard;
+                        std::future::pending::<()>().await;
+                    })
+                    .await
+            });
+            (task, dropped)
+        };
+        let is_dropped = |d: &std::sync::Arc<std::sync::atomic::AtomicBool>| d.load(std::sync::atomic::Ordering::SeqCst);
+        let (old, old_dropped) = stuck("translate", "openai");
+        let (_other_card, other_card_dropped) = stuck("translate", "bing");
+        let (_other_window, other_window_dropped) = stuck("ocr", "openai");
+        tokio::task::yield_now().await;
+        assert!(!is_dropped(&old_dropped));
+
+        assert_eq!(latest.run("translate", "openai", async { 7 }).await, Some(7));
+        assert_eq!(old.await.unwrap(), None);
+        assert!(is_dropped(&old_dropped));
+        assert!(!is_dropped(&other_card_dropped));
+        assert!(!is_dropped(&other_window_dropped));
+
+        // 做完了的不占地方
+        latest.run("ocr", "bing", async {}).await;
+        assert_eq!(latest.0.lock().len(), 3);
+    }
+
+    /// 免费源永远 5 秒；自己的源按原文长度放宽，后面还有源可换时少等一会儿
+    #[test]
+    fn own_providers_get_time_to_finish_long_texts() {
+        let secs = |free, writes, chars, picked| time_limit(free, writes, chars, picked).as_secs();
+        assert_eq!(secs(true, false, 20_000, true), 5);
+        // AI：一句话 20 秒，一千来字 40 秒，再长最多一分半
+        assert_eq!(secs(false, true, 13, true), 20);
+        assert_eq!(secs(false, true, 1_000, true), 40);
+        assert_eq!(secs(false, true, 20_000, true), 90);
+        assert_eq!(secs(false, true, 20_000, false), 40);
+        // DeepL、百度这些
+        assert_eq!(secs(false, false, 13, true), 15);
+        assert_eq!(secs(false, false, 20_000, false), 35);
+    }
+
+    #[test]
+    fn custom_ai_and_http_providers_count_as_slow() {
+        let custom = |id: &str, kind: &str| crate::settings::CustomTranslator {
+            id: id.into(),
+            kind: kind.into(),
+            ..Default::default()
+        };
+        let settings = TranslateSettings {
+            custom: vec![custom("a", "ai"), custom("h", "http"), custom("x", "deeplx")],
+            ..Default::default()
+        };
+        for (id, slow) in [("openai", true), ("a", true), ("h", true), ("x", false), ("deepl", false), ("bing", false)] {
+            assert_eq!(writes_slowly(&settings, id), slow, "{id}");
+        }
+    }
+
+    /// 列表只看密钥表里有没有：密文解不开的也算填过，而且全程不解密
+    #[test]
+    fn listing_fields_only_checks_what_is_stored() {
+        let db = crate::storage::Db::open_in_memory().unwrap();
+        let stored = db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO secrets(key, cipher, updated_at) VALUES ('translate.baidu.appid', x'00', 0), ('deepl_api_key', x'00', 0)",
+                    [],
+                )?;
+                secrets::stored(c)
+            })
+            .unwrap();
+        let set = |id: &str| -> Vec<bool> {
+            fields_of(&stored, id, more::builtin(id).unwrap().fields).iter().map(|f| f.set).collect()
+        };
+        assert_eq!(set("baidu"), [true, false]);
+        assert_eq!(set("deepl"), [true]);
+        assert_eq!(set("caiyun"), [false]);
+    }
+
+    /// 连着划三段：都排得上，隔够了再发；自动降级的不愿意等太久
+    #[test]
+    fn quick_selections_queue_instead_of_failing() {
+        let mut slots = Slots::default();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let wait = |b: Option<(Instant, u64)>| b.map(|(s, _)| s.saturating_duration_since(t0).as_millis());
+        assert_eq!(wait(slots.book("bing", None, at(0), PICKED_MAX_WAIT)), Some(0));
+        assert_eq!(wait(slots.book("bing", None, at(400), PICKED_MAX_WAIT)), Some(1200));
+        assert_eq!(wait(slots.book("bing", None, at(800), PICKED_MAX_WAIT)), Some(2400));
+        // 别的源互不影响
+        assert_eq!(wait(slots.book("google", None, at(800), PICKED_MAX_WAIT)), Some(800));
+        // 下一个位置在 3600：自动降级的不等，也不占位
+        assert!(slots.book("bing", None, at(900), AUTO_MAX_WAIT).is_none());
+        assert_eq!(wait(slots.book("bing", None, at(900), PICKED_MAX_WAIT)), Some(3600));
+    }
+
+    /// 同一个窗口里还没轮到的旧请求被新的顶掉，不越排越长；别的窗口的不受影响
+    #[test]
+    fn a_newer_request_takes_over_the_waiting_one() {
+        let mut slots = Slots::default();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut book = |lane: &str, ms: u64| slots.book("bing", Some(lane), at(ms), PICKED_MAX_WAIT).unwrap();
+        let first = book("translate", 0);
+        assert_eq!(first.0, at(0));
+        let second = book("translate", 300);
+        let third = book("translate", 700);
+        assert_eq!(second.0, at(1200));
+        assert_eq!(third.0, at(1200));
+        let other = book("ocr", 700);
+        assert_eq!(other.0, at(2400));
+        assert!(!slots.still_wanted("bing", Some("translate"), second.1));
+        assert!(slots.still_wanted("bing", Some("translate"), third.1));
+        assert!(slots.still_wanted("bing", Some("ocr"), other.1));
+        assert!(slots.still_wanted("bing", None, first.1));
+        // 已经发出去的那次不会被"顶"：新的排在它后面
+        let later = slots.book("bing", Some("translate"), at(1300), PICKED_MAX_WAIT).unwrap();
+        assert_eq!(later.0, at(3600));
+    }
 
     #[test]
     fn rate_limits_and_timeouts_bench_a_provider() {
@@ -563,6 +1014,10 @@ mod tests {
         assert!(is_transient(&AppError::Network("请求超时".into())));
         assert!(!is_transient(&AppError::Network("必应翻译返回格式异常".into())));
         assert!(!is_transient(&AppError::msg("未填写 DeepL 密钥")));
+        // AI 类服务回的状态码：限流要退避，密钥不对不用
+        assert!(is_transient(&api(429)));
+        assert!(!is_transient(&api(401)));
+        assert!(!is_transient(&api(500)));
 
         assert!(!benched("test-provider"));
         bench("test-provider");

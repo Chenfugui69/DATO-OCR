@@ -21,6 +21,7 @@ use tauri::{AppHandle, Emitter};
 use crate::error::{AppError, AppResult};
 use crate::state::state;
 use crate::storage::ocr as repo;
+use crate::totp::guard;
 use crate::{events, i18n, imaging, platform, wm};
 
 /// 一次最多排多少个文件
@@ -553,6 +554,12 @@ fn recognize_and_save(app: &AppHandle, image: &RgbaImage, pdf_page: bool) -> App
     if testing || result.plain_text.trim().is_empty() {
         return Ok(result.plain_text);
     }
+    // 图会跟着记录一直留着：里面有两步验证的二维码就先抹掉
+    let mut clean = std::borrow::Cow::Borrowed(image);
+    if guard::has_secret(image) {
+        guard::redact(clean.to_mut());
+    }
+    let image = clean.as_ref();
     let st = state(app);
     // PDF 页面存 JPEG：渲染出来的页面很大，PNG 一页要好几百 KB 到几 MB，几百页太占地方
     let (rel, bytes) = if pdf_page {

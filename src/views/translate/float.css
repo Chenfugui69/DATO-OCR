@@ -1,0 +1,194 @@
+/* 浮动面板（划词翻译面板、聚焦翻译）里译文列表的样子（docs/改版-留白设计规范.md）。
+ *
+ * 排版骨架（折叠、入场动画、滚动）在 views/ocr/ocr.css，识字窗口也用那一份；这里只管浮动面板里的颜色、字号和留白，
+ * 全部挂在 .tr-float 下面，不影响识字窗口。
+ *
+ * 层级：每个源都是同样的一块凹下去的浅灰底，默认源只靠字大两号、中等字重和「默认」小标签分出来。
+ * （试过默认源不垫底、直接写在面板上：别的都有底，唯独第一张没有，用户看着像底丢了。不要再改回去。）
+ * 都不描边。左边所有的字（语言、译文、来源的标志）对齐在同一条线上：面板边 12 + 内边距 12。 */
+
+/* 面板和译文、对话共用的几种底色，按"面板 → 凹下去的块 → 控件"分。
+   面板是毛玻璃，底下透什么画面不一定，所以凹下去的块和控件都用半透明的灰叠出来，不写死颜色 */
+.pop-shell,
+.sp-panel {
+  --fl-sunk: rgba(16, 17, 20, 0.04);
+  --fl-sunk-hover: rgba(16, 17, 20, 0.07);
+  --fl-control: rgba(16, 17, 20, 0.06);
+  --fl-control-hover: rgba(16, 17, 20, 0.1);
+}
+/* 深色：块比面板更深（和设置里的卡片一样），控件比面板更亮 */
+[data-theme='dark'] .pop-shell,
+[data-theme='dark'] .sp-panel {
+  --fl-sunk: rgba(0, 0, 0, 0.24);
+  --fl-sunk-hover: rgba(0, 0, 0, 0.34);
+  --fl-control: rgba(242, 243, 245, 0.08);
+  --fl-control-hover: rgba(242, 243, 245, 0.13);
+}
+
+/* ── 语言那一行：两颗胶囊，中间的对调按钮点一下转半圈 ── */
+.tr-float .tr-box__langs {
+  gap: 2px;
+}
+.tr-float .tr-box__langs .cn-select-trigger {
+  height: 28px;
+  gap: 2px;
+  padding: 0 4px 0 12px;
+  border-radius: var(--cn-radius-full);
+  background: var(--fl-control);
+  font: 500 12px/16px var(--cn-font-sans);
+}
+.tr-float .tr-box__langs .cn-select-trigger:hover,
+.tr-float .tr-box__langs .cn-select-trigger[data-state='open'] {
+  background: var(--fl-control-hover);
+}
+/* 地方不够时只省略右边那个（字长），左边的写全：两个都省的话哪种语言都看不出来 */
+.tr-float .tr-box__langs > .cn-icon-btn + .cn-select-trigger {
+  flex-shrink: 999;
+}
+/* 默认宽度下 Windows 的面板只有 348 宽，两颗胶囊刚放得下，还剩 8：对调按钮往两边各借 2，胶囊右边的留白也收着 */
+.tr-float .tr-box__langs > .cn-icon-btn {
+  margin: 0 -2px;
+}
+.tr-float .tr-box__langs > .cn-icon-btn svg {
+  transition: transform 260ms var(--cn-ease-out);
+}
+.tr-float .tr-box__langs > .cn-icon-btn:active svg {
+  transform: rotate(180deg);
+}
+
+/* ── 译文 ── */
+.tr-float .tr-box__cards {
+  gap: 6px;
+}
+/* 右边留 5：小按钮自己有 7 的空，图标正好也离面板边 24，和左边的字对称。
+   上下写的是 6 和 8，加上标题行、行高自带的空，看着四边都是 12 */
+.tr-float .tr-card {
+  padding: 6px 5px 8px 12px;
+  border-radius: var(--cn-radius-card);
+  background: var(--fl-sunk);
+  box-shadow: none;
+}
+.tr-float .tr-card:hover {
+  background: var(--fl-sunk-hover);
+}
+.tr-float .tr-card[data-collapsed] {
+  padding-bottom: 6px;
+}
+.tr-float .tr-card[data-primary]:not([data-collapsed]) .tr-card__body {
+  margin-top: 2px;
+}
+/* 默认源字大，底下多留一点才和上面看着一样宽 */
+.tr-float .tr-card[data-primary]:not([data-collapsed]) {
+  padding-bottom: 12px;
+}
+/* 面板自己有出场，卡片跟着一张接一张地慢慢浮上来就显得拖：缩短、错开得少一点 */
+.tr-float .tr-card {
+  animation: tr-card-rise 200ms var(--cn-ease-out) both;
+  animation-delay: calc(var(--tr-i, 0) * 20ms);
+}
+/* 不带缩放：字缩放着画要一帧帧重新描 */
+@keyframes tr-card-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tr-float .tr-card {
+    animation: none;
+  }
+}
+/* 左边往外借 6：焦点框画在里面（画在外面的话第一张会被列表的顶边裁掉一条），又不贴着标志 */
+.tr-float .tr-card__head {
+  min-height: 28px;
+  margin-left: -6px;
+  padding-left: 6px;
+  border-radius: 8px;
+}
+.tr-float .tr-card__head:focus-visible {
+  outline: var(--cn-focus-width) solid var(--cn-accent);
+  outline-offset: -2px;
+}
+.tr-float .tr-card__name {
+  font: 500 12px/16px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+  white-space: nowrap;
+}
+.tr-float .tr-card__badge {
+  padding: 0 7px;
+  background: var(--cn-accent-subtle);
+  color: var(--cn-accent-on-subtle);
+  font: 500 12px/18px var(--cn-font-sans);
+  white-space: nowrap;
+}
+/* 折叠箭头挪到名字后面：放最前面的话来源的标志被推进去一截，和下面的译文对不齐 */
+.tr-float .tr-card__chev {
+  order: 1;
+  margin-left: -2px;
+  color: var(--cn-label-secondary);
+}
+.tr-float .tr-card__peek {
+  order: 2;
+  font: 400 13px/18px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+}
+.tr-float .tr-card__tools {
+  order: 3;
+  gap: 0;
+}
+/* 别的源的朗读、复制平时退后一点，鼠标或焦点到这张卡片上才清楚（刚复制成功的那颗对勾一直亮着） */
+.tr-float .tr-card:not([data-primary]) .tr-card__tools {
+  opacity: 0.75;
+  transition: opacity 140ms var(--cn-ease-out);
+}
+.tr-float .tr-card:hover .tr-card__tools,
+.tr-float .tr-card .tr-card__tools:focus-within,
+.tr-float .tr-card .tr-card__tools:has(.tr-card__copied) {
+  opacity: 1;
+}
+.tr-float .tr-card[data-primary] .tr-card__tools .cn-icon-btn:not(:disabled, [data-active='true']) {
+  color: var(--cn-label);
+}
+/* 复制成功：主色的对勾，不用绿 */
+.tr-float .tr-card__tools .tr-card__copied {
+  color: var(--cn-accent) !important;
+}
+/* 字号按设置来（--tr-font）：默认源大两号，别的源小一号 */
+.tr-float .tr-card__body {
+  margin-top: 0;
+  padding-right: 7px;
+  font-size: max(12px, calc(var(--tr-font, 14px) - 1px));
+  line-height: var(--tr-line, 1.55);
+}
+.tr-float .tr-card[data-primary] .tr-card__body {
+  font-size: calc(var(--tr-font, 14px) + 2px);
+  font-weight: 500;
+  line-height: var(--tr-line-big, 1.5);
+}
+.tr-float .tr-wait,
+.tr-float .tr-wait__line {
+  --tr-bar: var(--fl-control-hover);
+}
+.tr-float .tr-box__error {
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+
+/* 只看一个源：同样装在一块底里，来源、朗读、复制在下面一行 */
+.tr-float .tr-box__result {
+  flex: 0 1 auto;
+  padding: 10px 12px;
+  border-radius: var(--cn-radius-card);
+  background: var(--fl-sunk);
+  font-size: calc(var(--tr-font, 14px) + 2px);
+  font-weight: 500;
+  line-height: var(--tr-line-big, 1.5);
+}
+.tr-float .tr-box__foot {
+  gap: 4px;
+  padding-left: 12px;
+}
+.tr-float .tr-box__provider {
+  margin-right: auto;
+  color: var(--cn-label-secondary);
+}

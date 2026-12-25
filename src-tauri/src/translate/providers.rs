@@ -31,6 +31,30 @@ pub struct Output {
     pub detected: Option<String>,
 }
 
+/// 免费的网页接口回了错误状态码：带着状态码报上去，403 / 429 是被限流了，上层据此先把它排到后面。
+/// 回的内容不留：不是网页就是验证码，对用户没用
+fn free_ok(resp: reqwest::Response) -> AppResult<reqwest::Response> {
+    let status = resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        return Err(AppError::Api {
+            status: status.as_u16(),
+            message: "翻译源拒绝了请求".into(),
+            detail: String::new(),
+        });
+    }
+    Ok(resp)
+}
+
+/// 自己填密钥的源回了错误状态码：和 AI 对话一样整理成一句人话加服务给的原文。
+/// 以前统统算成「网络请求失败」，密钥填错的人会被引去查网络
+pub(super) async fn own_ok(resp: reqwest::Response) -> AppResult<reqwest::Response> {
+    let status = resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        return Err(crate::ai::api_error(resp).await);
+    }
+    Ok(resp)
+}
+
 // ───────────────────────── 必应（网页版） ─────────────────────────
 //
 // 先 GET 翻译页拿 IG / IID / key / token（页面里的 params_AbusePreventionHelper，
@@ -73,11 +97,7 @@ async fn bing_token(
             }
         }
     }
-    let html = client
-        .get("https://www.bing.com/translator")
-        .send()
-        .await?
-        .error_for_status()?
+    let html = free_ok(client.get("https://www.bing.com/translator").send().await?)?
         .text()
         .await?;
     let bad = || AppError::Network("必应翻译页面格式已变化".into());
@@ -127,7 +147,7 @@ pub async fn bing(ctx: &Ctx<'_>) -> AppResult<Output> {
             ])
             .send()
             .await?;
-        let body: Value = match resp.error_for_status() {
+        let body: Value = match free_ok(resp) {
             // 不是 JSON 也留着原文（日志里要看到对面到底回了什么）
             Ok(r) => {
                 let raw = r.text().await.unwrap_or_default();
@@ -137,7 +157,7 @@ pub async fn bing(ctx: &Ctx<'_>) -> AppResult<Output> {
                 tracing::debug!("必应翻译令牌可能过期，刷新重试：{err}");
                 continue;
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         };
         let item = &body[0];
         match item["translations"][0]["text"].as_str() {
@@ -187,13 +207,8 @@ pub async fn transmart(ctx: &Ctx<'_>, detected: &str) -> AppResult<Output> {
         "source": { "lang": source, "text_list": lines },
         "target": { "lang": ctx.to },
     });
-    let resp: Value = ctx
-        .client
-        .post("https://transmart.qq.com/api/imt")
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?
+    let resp = ctx.client.post("https://transmart.qq.com/api/imt").json(&body).send().await?;
+    let resp: Value = free_ok(resp)?
         .json()
         .await?;
     if resp["header"]["ret_code"].as_str() != Some("succ") {
@@ -296,11 +311,11 @@ async fn youdao_keys(
     }
     let mut query = youdao_params(YOUDAO_KEY_SIGN);
     query.push(("keyid", "webfanyi-key-getter".into()));
-    let resp: Value = youdao_request(client.get("https://dict.youdao.com/webtranslate/key"))
+    let resp = youdao_request(client.get("https://dict.youdao.com/webtranslate/key"))
         .query(&query)
         .send()
-        .await?
-        .error_for_status()?
+        .await?;
+    let resp: Value = free_ok(resp)?
         .json()
         .await?;
     let data = &resp["data"];
@@ -371,13 +386,11 @@ pub async fn youdao(ctx: &Ctx<'_>) -> AppResult<Output> {
             ("dictResult", "false".into()),
             ("keyid", "webfanyi".into()),
         ]);
-        let body = youdao_request(ctx.client.post("https://dict.youdao.com/webtranslate"))
+        let resp = youdao_request(ctx.client.post("https://dict.youdao.com/webtranslate"))
             .form(&form)
             .send()
-            .await?
-            .error_for_status()?
-            .text()
             .await?;
+        let body = free_ok(resp)?.text().await?;
         let resp = match youdao_decrypt(&body, &key, &iv) {
             Ok(v) => v,
             // 密钥换了：刷新一次再试
@@ -434,15 +447,8 @@ async fn google_dict(ctx: &Ctx<'_>) -> AppResult<Output> {
         ctx.from.map(google_lang).unwrap_or("auto"),
         google_lang(ctx.to)
     );
-    let resp: Value = ctx
-        .client
-        .post(url)
-        .form(&[("q", ctx.text)])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let resp = ctx.client.post(url).form(&[("q", ctx.text)]).send().await?;
+    let resp: Value = free_ok(resp)?.json().await?;
     // 自动检测时是 [["译文","en"]]，指定源语言时是 ["译文"]
     let first = &resp[0];
     let (text, detected) = match first.as_array() {
@@ -465,15 +471,8 @@ async fn google_gtx(ctx: &Ctx<'_>) -> AppResult<Output> {
         ctx.from.map(google_lang).unwrap_or("auto"),
         google_lang(ctx.to)
     );
-    let resp: Value = ctx
-        .client
-        .post(url)
-        .form(&[("q", ctx.text)])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let resp = ctx.client.post(url).form(&[("q", ctx.text)]).send().await?;
+    let resp: Value = free_ok(resp)?.json().await?;
     let segments = resp[0]
         .as_array()
         .ok_or_else(|| AppError::Network("谷歌翻译返回格式异常".into()))?;
@@ -506,16 +505,25 @@ pub async fn deepl(ctx: &Ctx<'_>, key: &str) -> AppResult<Output> {
         let src = deepl_lang(from);
         body["source_lang"] = json!(src.split('-').next().unwrap_or(&src));
     }
-    let resp: Value = ctx
+    let resp = ctx
         .client
         .post(format!("{host}/v2/translate"))
         .header("Authorization", format!("DeepL-Auth-Key {key}"))
         .json(&body)
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    let resp: Value = match own_ok(resp).await {
+        Ok(r) => r.json().await?,
+        // DeepL 自己定的状态码：这个月的字数用完了
+        Err(AppError::Api { status: 456, detail, .. }) => {
+            return Err(AppError::Api {
+                status: 456,
+                message: "请求太频繁或额度用完了".into(),
+                detail,
+            })
+        }
+        Err(err) => return Err(err),
+    };
     let t = &resp["translations"][0];
     Ok(Output {
         text: t["text"].as_str().unwrap_or_default().to_string(),
@@ -580,7 +588,7 @@ pub async fn openai(
     if !key.is_empty() {
         request = request.bearer_auth(key);
     }
-    let resp: Value = request
+    let resp = request
         .json(&json!({
             "model": model,
             "temperature": 0.2,
@@ -590,10 +598,12 @@ pub async fn openai(
             ]
         }))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    let resp: Value = own_ok(resp).await?.json().await?;
+    // 有的聚合服务出错时也回 200，错误写在内容里
+    if let Some(error) = resp.get("error").filter(|e| e.is_object()) {
+        return Err(crate::ai::stream_error(error));
+    }
     let text = resp["choices"][0]["message"]["content"]
         .as_str()
         .ok_or_else(|| AppError::Network("模型返回格式异常".into()))?;

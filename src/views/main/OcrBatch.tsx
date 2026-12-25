@@ -1,10 +1,10 @@
-// 批量识字：识字记录页顶上的按钮、进度卡片和拖放提示。
+// 批量识字：识字记录页顶上的按钮、进度块和拖放提示。
 // 排队、识别、存记录、导出都在后端（ocr/batch.rs）；这里只显示进度、发命令。
 // 文件路径不经过页面：对话框在后端弹，拖进窗口的文件由后端的窗口事件记下，页面只知道有几个。
 
 import './ocrBatch.css';
 
-import { FileDown, Files, X } from 'lucide-react';
+import { Check, FileDown, Files, X } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -74,11 +74,11 @@ export function useOcrBatch(): OcrBatchState {
   };
 }
 
-/** 页面标题栏里的"批量识字…"按钮 */
+/** 页头右边的"批量识字…"按钮：这一页唯一的主按钮，位置和截图库的"新截图"一样 */
 export function OcrBatchButton({ batch }: { batch: OcrBatchState }) {
   const { t } = useTranslation();
   return (
-    <Button icon={Files} onClick={batch.pick} disabled={batch.running} title={t('ocrBatch.hint')}>
+    <Button variant="primary" icon={Files} onClick={batch.pick} disabled={batch.running} title={t('ocrBatch.hint')}>
       {t('ocrBatch.start')}
     </Button>
   );
@@ -98,7 +98,7 @@ export function OcrBatchDropOverlay({ batch }: { batch: OcrBatchState }) {
   );
 }
 
-/** 进度卡片：跑着的时候是进度条和当前文件，结束后是结果和导出按钮 */
+/** 进度块（列表上面一块灰底）：跑着的时候是进度条和当前文件，结束后是结果和导出按钮 */
 export function OcrBatchPanel({ batch }: { batch: OcrBatchState }) {
   const { t } = useTranslation();
   const p = batch.progress;
@@ -131,7 +131,7 @@ export function OcrBatchPanel({ batch }: { batch: OcrBatchState }) {
   return (
     <div className="ocr-batch" data-status={p.status}>
       <div className="ocr-batch__head">
-        <Icon icon={Files} size={18} className="ocr-batch__icon" />
+        <Icon icon={p.status === 'done' ? Check : Files} size={18} className="ocr-batch__icon" />
         <div className="ocr-batch__text">
           <div className="ocr-batch__title">{title}</div>
           {sub && <div className="ocr-batch__sub">{sub}</div>}

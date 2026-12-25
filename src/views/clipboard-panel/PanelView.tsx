@@ -550,9 +550,10 @@ export default function PanelView() {
       }
       const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? el.clientWidth : 1;
       const dy = e.deltaY * unit;
-      // 触控板：一次来很多个小增量（常带小数）。几乎直接跟手
-      const pad = e.deltaMode === 0 && (Math.abs(dy) < 40 || !Number.isInteger(dy));
       const now = performance.now();
+      // 触控板：一次来很多个小增量（常带小数）。几乎直接跟手。
+      // macOS 上普通滚轮已经在 Rust 那边平滑过、一帧来一个：拨得快时一帧能有五六十，也是连续的，别当成一格再加速一遍
+      const pad = e.deltaMode === 0 && (Math.abs(dy) < 40 || !Number.isInteger(dy) || (isMac && now - lastWheel < 40));
       streak = now - lastWheel < 140 ? Math.min(streak + 1, 6) : 0;
       lastWheel = now;
       const boost = pad ? 1 : 1 + streak * 0.18;
@@ -668,6 +669,10 @@ export default function PanelView() {
       .catch(() => undefined);
     return () => unlisten?.();
   }, [hide]);
+  // 鼠标按在面板外面了（Rust 报的）：面板没拿到过键盘焦点时等不到上面的失焦。收不收和失焦一个判断
+  useEvent('clipboard-outside', () => {
+    if (!draggingRef.current && !isNativeMenuOpen() && !isAppMenuOpen()) hide();
+  });
 
   const paste = useCallback((item: ClipItem | undefined, plain = false) => {
     if (!item || hiding.current) return;
@@ -683,6 +688,23 @@ export default function PanelView() {
       window.setTimeout(go, 150);
     } else go();
   }, []);
+  /** 勾了几张按回车：勾上的按列表里的顺序全部粘贴。一张都不在眼前的列表里就返回 false */
+  const pastePicked = useCallback(
+    (plain: boolean) => {
+      const ids = pickedInOrder();
+      if (ids.length < 2) {
+        const one = items.find((i) => i.id === ids[0]);
+        paste(one, plain);
+        return !!one;
+      }
+      if (hiding.current) return true;
+      hiding.current = true;
+      setVisible(false);
+      clipboard.pasteMany(ids, plain).catch(notify.error).finally(() => (hiding.current = false));
+      return true;
+    },
+    [pickedInOrder, items, paste],
+  );
 
   const openPreview = useCallback(async (item: ClipItem, withTranslation = false) => {
     setPreview({ item, translation: withTranslation ? 'loading' : undefined });
@@ -924,6 +946,7 @@ export default function PanelView() {
       }
       if (e.key === 'Enter') {
         e.preventDefault();
+        if (picked.size && !e.shiftKey && pastePicked(modKey(e))) return;
         if (!item) return;
         if (e.shiftKey) {
           void clipboard.copy(item.id).then(() => notify.success(t('clip.copied')), notify.error);
@@ -991,7 +1014,7 @@ export default function PanelView() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [visible, items, selected, showSel, horizontal, preview, snippetDraft, filter, app, range, filterOpen, keyword, smart, clearSmart, hide, paste, openPreview, qc, t, picked, clearPicks, copyPicked]);
+  }, [visible, items, selected, showSel, horizontal, preview, snippetDraft, filter, app, range, filterOpen, keyword, smart, clearSmart, hide, paste, pastePicked, openPreview, qc, t, picked, clearPicks, copyPicked]);
 
   // 每张卡片的回调按卡片 id 缓存成固定的函数，调用时再取最新的状态。卡片组件做了 memo，
   // 回调要是每次渲染都新建，memo 就白做了：面板跟着滚动、悬停换卡片一次次重新渲染时，

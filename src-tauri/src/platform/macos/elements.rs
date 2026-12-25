@@ -9,10 +9,11 @@
 //! 其他格、其他行和它们的格）也取回来，遮罩那边先存着，鼠标在附近挪动时直接在本地找，不用等。
 //!
 //! 浏览器（Chromium 系、Electron）默认不建网页的辅助功能树，第一次问到某个应用时打开它
-//! （AXManualAccessibility，Chromium 系再加 AXEnhancedUserInterface，和读屏软件的做法一样），
+//! （AXManualAccessibility，Chromium 系再加 AXEnhancedUserInterface，和读屏软件的做法一样；划词、验证码提示
+//! 也要用，见 `TreeUser`），
 //! 树建好之前只能问到窗口那一层。没有「辅助功能」权限时什么都不返回，照旧只按整个窗口框选。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -88,22 +89,94 @@ const NEAR_BUDGET: Duration = Duration::from_millis(160);
 const CHROMIUM: &[&str] = &[
     "com.google.Chrome",
     "com.google.Chrome.beta",
+    "com.google.Chrome.dev",
     "com.google.Chrome.canary",
     "com.microsoft.edgemac",
     "com.microsoft.edgemac.Beta",
+    "com.microsoft.edgemac.Dev",
     "com.brave.Browser",
+    // Arc 和同一家的 Dia
     "company.thebrowser.Browser",
+    "company.thebrowser.dia",
+    // ChatGPT Atlas
+    "com.openai.atlas",
     "com.vivaldi.Vivaldi",
     "com.operasoftware.Opera",
     "org.chromium.Chromium",
 ];
 
-/// 已经打开过辅助功能树的应用（进程号）
-static ENABLED: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
-/// 其中 AXEnhancedUserInterface 是我们从"关"拨到"开"的（Chromium 系）。这个开关一直开着会拖慢对方
-/// （窗口动画、网页渲染都要顾着辅助功能），划词监听关掉时拨回去（`restore_enhanced`）；
-/// 本来就开着的（用户开着读屏软件）不记，也不去关
-static ENHANCED: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
+/// 谁在用别的程序的辅助功能树。开着这棵树会拖慢对方（窗口动画、网页渲染都要顾着它），所以谁用谁登记，
+/// 都不用了才关回去；只按"有没有人开过"记的话，划词一停就把验证码提示还在用的也关了
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TreeUser {
+    /// 划词：划词监听停掉时放手
+    Selection = 1,
+    /// 截图框选元素、拖卡片认输入框：一阵子没用就放手（见 `CAPTURE_KEEP`）
+    Capture = 2,
+    /// 输入框旁边的验证码提示：一阵子没碰到像样的页面就放手（见 `crate::code_hint`）
+    Codes = 4,
+}
+
+/// 一个程序的树
+#[derive(Debug, Default)]
+struct Tree {
+    /// 在用的人，`TreeUser` 按位合在一起
+    users: u8,
+    /// 哪些开关是我们从"关"拨到"开"的。本来就开着的（用户开着读屏软件）不算，也不去关
+    ours: Switches,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Switches {
+    /// AXEnhancedUserInterface（Chromium 系）
+    enhanced: bool,
+    /// AXManualAccessibility（Electron 程序）
+    manual: bool,
+}
+
+/// 记账的部分单独放着，好测
+#[derive(Default)]
+struct Trees(HashMap<i32, Tree>);
+
+impl Trees {
+    /// 登记。返回 true = 这个程序还没人开过，要去打开
+    fn hold(&mut self, pid: i32, who: TreeUser) -> bool {
+        let first = !self.0.contains_key(&pid);
+        self.0.entry(pid).or_default().users |= who as u8;
+        first
+    }
+
+    /// 打开了，记下拨过哪些开关。返回 false = 打开的这一会儿里登记的人都走了，要马上关回去
+    fn opened(&mut self, pid: i32, ours: Switches) -> bool {
+        match self.0.get_mut(&pid) {
+            Some(tree) => {
+                // 一个在关、一个又在开时两边都会来记，谁先谁后都不能把"是我们拨开的"丢掉
+                tree.ours.enhanced |= ours.enhanced;
+                tree.ours.manual |= ours.manual;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `who` 不用了。返回没有人再用、有开关要拨回去的那些
+    fn release(&mut self, who: TreeUser) -> Vec<(i32, Switches)> {
+        let mut close = Vec::new();
+        self.0.retain(|pid, tree| {
+            tree.users &= !(who as u8);
+            if tree.users != 0 {
+                return true;
+            }
+            if tree.ours != Switches::default() {
+                close.push((*pid, tree.ours));
+            }
+            false
+        });
+        close
+    }
+}
+
+static TREES: Mutex<Option<Trees>> = Mutex::new(None);
 
 /// 自己持有的一个辅助功能对象，drop 时释放
 struct Ax(CFTypeRef);
@@ -123,61 +196,109 @@ fn cf<T>(obj: &T) -> CFTypeRef {
     std::ptr::from_ref(obj).cast()
 }
 
-/// 浏览器之类第一次被问到时，让它把网页的辅助功能树建起来
-pub(super) fn enable_tree(pid: i32, app: CFTypeRef) {
-    {
-        let mut guard = ENABLED.lock();
-        let set = guard.get_or_insert_with(HashSet::new);
-        if !set.insert(pid) {
-            return;
-        }
+/// 浏览器之类第一次被问到时，让它把网页的辅助功能树建起来，并登记是谁在用。
+/// 返回 true = 这一次才打开（树要过一会儿才建好，现在还问不出什么）
+pub(super) fn enable_tree(pid: i32, app: CFTypeRef, who: TreeUser) -> bool {
+    if !TREES.lock().get_or_insert_with(Trees::default).hold(pid, who) {
+        return false;
     }
     let chromium = super::window_enum::running_app(pid)
         .and_then(|a| a.bundleIdentifier())
         .is_some_and(|id| CHROMIUM.contains(&id.to_string().as_str()));
+    let mut ours = Switches::default();
     // SAFETY: app 是有效的辅助功能元素；属性名和布尔值都是常量。对方不支持就返回错误，忽略
     unsafe {
+        // 只有验证码提示要问"原来开没开"：它开得勤、放得快，Electron 程序也要关回去。
+        // 划词、截图不多问这一句（对方卡着的话又是四分之一秒），照旧开着不管
+        let manual_off = who == TreeUser::Codes
+            && copy_attr(app, "AXManualAccessibility").is_some_and(|v| std::ptr::eq(v.0, ffi::kCFBooleanFalse));
         let manual = attr("AXManualAccessibility");
-        AXUIElementSetAttributeValue(app, cf(&*manual), ffi::kCFBooleanTrue);
+        let err = AXUIElementSetAttributeValue(app, cf(&*manual), ffi::kCFBooleanTrue);
+        ours.manual = manual_off && err == 0;
         if chromium {
             let enhanced = attr("AXEnhancedUserInterface");
             // CFBoolean 只有两个单例，比指针就行；问不到当作没开
             let was_on = copy_attr(app, "AXEnhancedUserInterface")
                 .is_some_and(|v| std::ptr::eq(v.0, ffi::kCFBooleanTrue));
             let err = AXUIElementSetAttributeValue(app, cf(&*enhanced), ffi::kCFBooleanTrue);
-            if !was_on && err == 0 {
-                ENHANCED.lock().get_or_insert_with(HashSet::new).insert(pid);
-            }
+            ours.enhanced = !was_on && err == 0;
         }
     }
-    tracing::debug!(pid, chromium, "打开了应用的辅助功能树");
+    if !TREES.lock().get_or_insert_with(Trees::default).opened(pid, ours) {
+        switch(pid, ours, false);
+    }
+    tracing::debug!(pid, chromium, ?who, "打开了应用的辅助功能树");
+    true
 }
 
-/// 把我们拨开的 AXEnhancedUserInterface 拨回"关"（划词监听停掉时调）。这些应用同时从"已打开"里去掉，
-/// 之后截图框选元素再问到时重新打开。对方已经退出的话设置会失败，忽略
-pub(super) fn restore_enhanced() {
-    let Some(pids) = ENHANCED.lock().take() else {
-        return;
+/// 要先打开那棵树才问得到网页内容的浏览器（`app_id` 是小写的 bundle id）
+pub(super) fn is_chromium(app_id: &str) -> bool {
+    CHROMIUM.iter().any(|id| id.eq_ignore_ascii_case(app_id))
+}
+
+/// 这个程序的树我们打开着没有
+pub(super) fn tree_open(pid: i32) -> bool {
+    TREES.lock().as_ref().is_some_and(|t| t.0.contains_key(&pid))
+}
+
+/// `who` 不用了：没有别人在用的程序，把我们拨开的开关拨回去。对方已经退出的话设置会失败，忽略
+pub(super) fn release_trees(who: TreeUser) {
+    let close = match TREES.lock().as_mut() {
+        Some(trees) => trees.release(who),
+        None => return,
     };
-    if let Some(set) = ENABLED.lock().as_mut() {
-        for pid in &pids {
-            set.remove(pid);
+    for (pid, ours) in close {
+        switch(pid, ours, false);
+        // 关的这一下里又有人来用了：它刚打开就被这里关掉了，替它开回来
+        let back = TREES.lock().as_mut().is_some_and(|t| t.opened(pid, ours));
+        if back {
+            switch(pid, ours, true);
+        }
+        tracing::debug!(pid, ?who, back, "关回了应用的辅助功能树");
+    }
+}
+
+/// 拨 `which` 里的那几个开关
+fn switch(pid: i32, which: Switches, on: bool) {
+    // SAFETY: 新建的应用元素由 Ax 释放；属性名和布尔值都是常量，对方不支持、已退出就返回错误
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return;
+        }
+        let app = Ax(app);
+        // 对方卡住时别跟着卡
+        ffi::AXUIElementSetMessagingTimeout(app.0, 0.25);
+        let value = if on { ffi::kCFBooleanTrue } else { ffi::kCFBooleanFalse };
+        for (wanted, name) in [(which.manual, "AXManualAccessibility"), (which.enhanced, "AXEnhancedUserInterface")] {
+            if wanted {
+                AXUIElementSetAttributeValue(app.0, cf(&*attr(name)), value);
+            }
         }
     }
-    let enhanced = attr("AXEnhancedUserInterface");
-    for pid in pids {
-        // SAFETY: 新建的应用元素由 Ax 释放；属性名和布尔值都是常量，对方不支持、已退出就返回错误
-        unsafe {
-            let app = AXUIElementCreateApplication(pid);
-            if app.is_null() {
-                continue;
-            }
-            let app = Ax(app);
-            // 对方卡住时别跟着卡
-            ffi::AXUIElementSetMessagingTimeout(app.0, 0.25);
-            AXUIElementSetAttributeValue(app.0, cf(&*enhanced), ffi::kCFBooleanFalse);
+}
+
+/// 截图、拖卡片多久没问就放手。不能太短：树关掉之后再开要等两秒多，接着截下一张时网页里的元素就框不出来
+const CAPTURE_KEEP: Duration = Duration::from_secs(600);
+
+/// 截图这边刚用过。第一次用时起一条线程等着放手，放了就退出；平时没有这条线程
+fn capture_used() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if LAST.lock().replace(Instant::now()).is_some() {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("ax-release".into()).spawn(|| loop {
+        let idle = LAST.lock().map_or(CAPTURE_KEEP, |at| at.elapsed());
+        if let Some(rest) = CAPTURE_KEEP.checked_sub(idle).filter(|d| !d.is_zero()) {
+            std::thread::sleep(rest);
+            continue;
         }
-        tracing::debug!(pid, "关回了应用的 AXEnhancedUserInterface");
+        *LAST.lock() = None;
+        release_trees(TreeUser::Capture);
+        return;
+    });
+    if spawned.is_err() {
+        *LAST.lock() = None;
     }
 }
 
@@ -272,7 +393,8 @@ fn hit_chain(window: WindowHandle, x: i32, y: i32) -> Option<Chain> {
         let app = Ax(app);
         // 对方程序卡住时别跟着卡
         ffi::AXUIElementSetMessagingTimeout(app.0, 0.15);
-        enable_tree(pid, app.0);
+        enable_tree(pid, app.0, TreeUser::Capture);
+        capture_used();
         let mut element: CFTypeRef = std::ptr::null();
         let err = AXUIElementCopyElementAtPosition(app.0, at.x as f32, at.y as f32, &mut element);
         if err != 0 || element.is_null() {
@@ -436,4 +558,56 @@ pub fn elements_near(window: WindowHandle, x: i32, y: i32) -> AppResult<Vec<UiEl
         "附近的界面元素"
     );
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ON: Switches = Switches { enhanced: true, manual: false };
+
+    /// 只认浏览器本身：同一家的别的程序、浏览器带的小程序都不开树
+    #[test]
+    fn only_the_browsers_themselves_get_the_switch() {
+        for id in ["com.google.chrome.dev", "com.microsoft.edgemac.dev", "company.thebrowser.dia", "com.openai.atlas"] {
+            assert!(is_chromium(id), "{id}");
+        }
+        for id in ["com.openai.chat", "com.google.chrome.helper", "com.microsoft.edgemac.wdgextension", "com.apple.safari", ""] {
+            assert!(!is_chromium(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_tree_stays_open_while_anyone_uses_it() {
+        let mut t = Trees::default();
+        assert!(t.hold(1, TreeUser::Selection));
+        assert!(t.opened(1, ON));
+        assert!(!t.hold(1, TreeUser::Codes), "已经开着，不用再开");
+        assert!(!t.hold(1, TreeUser::Selection));
+        // 验证码提示放手，划词还在用
+        assert!(t.release(TreeUser::Codes).is_empty());
+        assert!(!t.hold(1, TreeUser::Selection));
+        assert_eq!(t.release(TreeUser::Selection), [(1, ON)]);
+        assert!(t.hold(1, TreeUser::Codes), "关掉之后要重新开");
+    }
+
+    #[test]
+    fn switches_that_were_on_already_are_left_alone() {
+        let mut t = Trees::default();
+        t.hold(1, TreeUser::Codes);
+        t.opened(1, Switches::default());
+        t.hold(2, TreeUser::Codes);
+        t.opened(2, ON);
+        assert_eq!(t.release(TreeUser::Codes), [(2, ON)]);
+        assert!(t.0.is_empty());
+    }
+
+    /// 还在打开的时候登记的人就走了：打开的那边要知道，马上关回去
+    #[test]
+    fn leaving_while_it_opens_closes_it() {
+        let mut t = Trees::default();
+        assert!(t.hold(1, TreeUser::Codes));
+        assert!(t.release(TreeUser::Codes).is_empty());
+        assert!(!t.opened(1, ON));
+    }
 }

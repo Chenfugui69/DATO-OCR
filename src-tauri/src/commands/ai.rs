@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::ai::{self, AiContext, ChatEvent, ChatImage, ChatRequest};
 use crate::error::AppResult;
+use crate::state::AppState;
 use crate::events;
 use crate::storage::{
     self,
@@ -44,6 +45,12 @@ pub async fn ai_keys(app: AppHandle) -> AppResult<HashMap<String, String>> {
     Ok(ai::masked_keys(&app))
 }
 
+/// 哪些服务商存过密钥（只看有没有，不解密）
+#[tauri::command]
+pub async fn ai_key_ids(app: AppHandle) -> AppResult<Vec<String>> {
+    ai::stored_key_ids(&app)
+}
+
 #[tauri::command]
 pub async fn ai_set_key(app: AppHandle, provider_id: String, key: Option<String>) -> AppResult<()> {
     ai::set_key(&app, &provider_id, key.as_deref())
@@ -55,70 +62,43 @@ pub async fn ai_open(app: AppHandle, context: AiContext) -> AppResult<()> {
     Ok(())
 }
 
+/// 加进来的一张图：图库里的 id 和缩好之后的大小（页面拿它占位置、判断是不是长图）
+#[derive(serde::Serialize)]
+pub struct Attached {
+    id: String,
+    w: u32,
+    h: u32,
+}
+
 /// 用户在对话里自己加的图片（点加号选的、拖进来的、粘贴的）：页面把图转成 PNG / JPEG 的 base64 送过来，
-/// 放进内存图库，返回图库里的 id（之后和截图一样随提问发给模型）。只在内存里，不落盘。
+/// 放进内存图库（之后和截图一样随提问发给模型）。只在内存里，不落盘。
 #[tauri::command]
-pub async fn ai_attach_image(app: AppHandle, data: String) -> AppResult<String> {
+pub async fn ai_attach_image(app: AppHandle, data: String) -> AppResult<Attached> {
     super::blocking(move || {
         use base64::Engine;
         let raw = data.split_once(',').map_or(data.as_str(), |(_, b)| b);
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(raw.trim())
             .map_err(|_| crate::error::AppError::msg("图片读不出来"))?;
-        let image = shrink(image::load_from_memory(&bytes)?.to_rgba8());
-        let id = format!("{ATTACH_PREFIX}{}", uuid::Uuid::new_v4().simple());
-        let st = crate::state::state(&app);
-        st.images.put(id.clone(), std::sync::Arc::new(image));
-        // 兜底：页面没来得及 `ai_release_images`（窗口被杀、页面出错）时图会一直留在内存里。
-        // 只留最近的几张，更早的放掉（真还要用时提问会报"图片已经释放"，重新加一次即可）
-        let mut order = ATTACH_ORDER.lock();
-        order.push_back(id.clone());
-        while order.len() > ATTACH_KEEP {
-            if let Some(old) = order.pop_front() {
-                st.images.remove(&old);
-            }
+        let image = image::load_from_memory(&bytes)?.to_rgba8();
+        match ai::images::keep(&app, std::sync::Arc::new(image)) {
+            ChatImage::Store { id, w, h } => Ok(Attached {
+                id,
+                w: w.unwrap_or(0),
+                h: h.unwrap_or(0),
+            }),
+            ChatImage::File { .. } => Err(crate::error::AppError::msg("图片读不出来")),
         }
-        Ok(id)
     })
     .await
 }
 
-/// 用户自己加的图最多同时留几张在内存里
-const ATTACH_KEEP: usize = 12;
-/// 入库前缩到的长边。发给模型时本来就缩到 2000（`ai::MAX_IMAGE_SIDE`），再大只是白占内存
-const ATTACH_MAX_SIDE: u32 = 2048;
-/// 加进来的先后（最早的在前），超出 `ATTACH_KEEP` 时从前面放
-static ATTACH_ORDER: parking_lot::Mutex<std::collections::VecDeque<String>> =
-    parking_lot::Mutex::new(std::collections::VecDeque::new());
-
-fn shrink(image: image::RgbaImage) -> image::RgbaImage {
-    let (w, h) = image.dimensions();
-    let long = w.max(h);
-    if long <= ATTACH_MAX_SIDE {
-        return image;
-    }
-    let s = f64::from(ATTACH_MAX_SIDE) / f64::from(long);
-    image::imageops::resize(
-        &image,
-        ((f64::from(w) * s).round() as u32).max(1),
-        ((f64::from(h) * s).round() as u32).max(1),
-        image::imageops::FilterType::Triangle,
-    )
-}
-
-/// 不要了的图（从输入框里删掉了、对话关了）从内存图库里放掉。只放用户自己加的那些。
+/// 不要了的图（从输入框里删掉了、开了新对话）从内存图库里放掉。只放对话自己的那些。
 #[tauri::command]
 pub async fn ai_release_images(app: AppHandle, ids: Vec<String>) -> AppResult<()> {
-    let st = crate::state::state(&app);
-    let mut order = ATTACH_ORDER.lock();
-    for id in ids.iter().filter(|id| id.starts_with(ATTACH_PREFIX)) {
-        st.images.remove(id);
-        order.retain(|o| o != id);
-    }
+    ai::images::release(&app, &ids);
     Ok(())
 }
-
-const ATTACH_PREFIX: &str = "ai-attach-";
 
 #[tauri::command]
 pub async fn ai_context() -> AppResult<Option<AiContext>> {
@@ -146,14 +126,18 @@ fn history_name(key: &str) -> String {
     format!("{HISTORY_DIR}/{hex}.png")
 }
 
-/// 缩到入库的长边上限（和用户加图时一样），小图原样
-fn write_history_image(abs: &std::path::Path, image: &image::RgbaImage) -> AppResult<()> {
-    let (w, h) = image.dimensions();
-    let png = if w.max(h) > ATTACH_MAX_SIDE {
-        crate::imaging::encode_png(&shrink(image.clone()))?
-    } else {
-        crate::imaging::encode_png(image)?
-    };
+/// 内存图库里的图在历史目录里有没有一份（相对路径）：图被挤出内存之后靠它找回来
+pub fn stored_copy(st: &AppState, id: &str) -> Option<String> {
+    if !id.starts_with(ai::images::PREFIX) {
+        return None;
+    }
+    let rel = history_name(&format!("s:{id}"));
+    st.paths.abs(&rel).exists().then_some(rel)
+}
+
+/// 缩到入库的大小（和加图时同一套规则，见 `ai::images`），小图原样
+fn write_history_image(abs: &std::path::Path, image: std::sync::Arc<image::RgbaImage>) -> AppResult<()> {
+    let png = crate::imaging::encode_png(&ai::images::shrink(image))?;
     if let Some(dir) = abs.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -172,20 +156,20 @@ fn write_history_image(abs: &std::path::Path, image: &image::RgbaImage) -> AppRe
 fn persist_image(app: &AppHandle, image: &ChatImage) -> Option<ChatImage> {
     let st = crate::state::state(app);
     match image {
-        ChatImage::File { path } if is_history_file(path) => Some(image.clone()),
-        ChatImage::Store { id } => {
+        ChatImage::File { path, .. } if is_history_file(path) => Some(image.clone()),
+        ChatImage::Store { id, w, h } => {
             let rel = history_name(&format!("s:{id}"));
             let abs = st.paths.abs(&rel);
             if !abs.exists() {
                 let img = st.images.get(id)?;
-                if let Err(err) = write_history_image(&abs, &img) {
+                if let Err(err) = write_history_image(&abs, img) {
                     tracing::warn!("保存对话图片失败：{err}");
                     return None;
                 }
             }
-            Some(ChatImage::File { path: rel })
+            Some(ChatImage::File { path: rel, w: *w, h: *h })
         }
-        ChatImage::File { path } => {
+        ChatImage::File { path, w, h } => {
             let p = std::path::Path::new(path);
             let abs = if p.is_absolute() { p.to_path_buf() } else { st.paths.abs(path) };
             let Some(key) = std::fs::metadata(&abs).ok().map(|meta| {
@@ -203,13 +187,13 @@ fn persist_image(app: &AppHandle, image: &ChatImage) -> Option<ChatImage> {
             if !target.exists() {
                 let written = image::open(&abs)
                     .map_err(crate::error::AppError::from)
-                    .and_then(|img| write_history_image(&target, &img.to_rgba8()));
+                    .and_then(|img| write_history_image(&target, std::sync::Arc::new(img.to_rgba8())));
                 if let Err(err) = written {
                     tracing::warn!("保存对话图片失败：{err}");
                     return Some(image.clone());
                 }
             }
-            Some(ChatImage::File { path: rel })
+            Some(ChatImage::File { path: rel, w: *w, h: *h })
         }
     }
 }

@@ -250,9 +250,42 @@ export function placeToolbar(sel: Rect, bar: Size, screen: Size, gap = 8): { x: 
   let x = right(sel) - bar.width;
   if (inside) x = right(sel) - gap - bar.width;
   if (x < 0) x = sel.x;
-  x = Math.max(0, Math.min(x, screen.width - bar.width));
+  // 离屏幕左右边留 4，和二级条一样：贴死在边上，圆角和外沿像被切掉一块。屏幕窄得放不下就居中
+  const edge = Math.max(0, Math.min(4, (screen.width - bar.width) / 2));
+  x = Math.max(edge, Math.min(x, screen.width - bar.width - edge));
   y = Math.max(0, Math.min(y, screen.height - bar.height));
   return { x, y, inside };
+}
+
+/** 提示条在屏幕右下角、离底 20、高 40：工具条连同它的二级条（隔 6、高 40）会不会伸到那一块，盖住「完成」 */
+export const overToast = (barY: number, barHeight: number, screenHeight: number): boolean => barY + barHeight + 46 > screenHeight - 68;
+
+/** 拼图时的工具条：固定在屏幕底部正中，不跟着哪个框跑（几个框轮着调，跟着跑的话一直跳来跳去） */
+export function dockToolbar(bar: Size, screen: Size, margin = 24): { x: number; y: number } {
+  return { x: Math.max(0, (screen.width - bar.width) / 2), y: Math.max(0, screen.height - margin - bar.height) };
+}
+
+/**
+ * 拉伸用的底块边长（CSS 像素，和 capture.css 里 .cap-mask / .cap-edge--fill 的宽高一致）。
+ * 不能是 1：150% 缩放下 1 个 CSS 像素是 1.5 个物理像素，底块被对齐成 2×2，拉伸之后整块大三分之一，
+ * 遮罩和框线全部错位。100 在 125% / 150% / 175% 下都是整数个物理像素。
+ */
+const STRETCH_BASE = 100;
+/** 把底块拉成 w×h（CSS 像素）的 scale 写法 */
+export const stretch = (w: number, h: number) => `scale(${Math.max(0, w) / STRETCH_BASE}, ${Math.max(0, h) / STRETCH_BASE})`;
+
+/** 弹层离录制栏 6，离屏幕边至少 8（capture.css 的 --room-below / --room-above 是同一个数） */
+const POP_GAP = 6 + 8;
+
+/**
+ * 录制栏的弹层往上开还是往下开：先往远离工具条的那边（`preferUp`），那边放不下、另一边更宽敞才换过去。
+ * 两边都放不下就用宽敞的那边，高度由 CSS 封顶、在里面滚
+ */
+export function popsUp(bar: { y: number; height: number }, popHeight: number, screenHeight: number, preferUp: boolean): boolean {
+  const above = bar.y - POP_GAP;
+  const below = screenHeight - bar.y - bar.height - POP_GAP;
+  const [first, second] = preferUp ? [above, below] : [below, above];
+  return popHeight <= first || first >= second ? preferUp : !preferUp;
 }
 
 /** 尺寸标签：选区上方外侧 6px、左对齐；上方不足 30px 时移到选区内部左上角。 */
@@ -260,6 +293,17 @@ export function placeSizeHint(sel: Rect, hint: Size, screen: Size): { x: number;
   const y = sel.y >= 30 ? sel.y - 6 - hint.height : sel.y + 6;
   const x = Math.max(0, Math.min(sel.x + (sel.y >= 30 ? 0 : 6), screen.width - hint.width));
   return { x, y: Math.max(0, y) };
+}
+
+/** 选区左上角留给尺寸标签的宽度，够放下 "3840 × 2160" */
+const SIZE_HINT_ROOM = 96;
+
+/**
+ * 选区上方靠右的那几条（译文条、表格 / 公式的操作条、「截图翻译」这类说明）的横坐标：和选区右边对齐；
+ * 选区太窄就排在尺寸标签右边，不压住它；靠近屏幕右边再往里收，和工具条一样留 4
+ */
+export function besideSizeHint(sel: { x: number; width: number }, width: number, screenWidth: number): number {
+  return Math.max(0, Math.min(Math.max(sel.x + SIZE_HINT_ROOM, sel.x + sel.width - width), screenWidth - width - 4));
 }
 
 /** 放大镜：默认在鼠标右下方 (16,16)；靠右翻到左侧，靠下翻到上方。 */

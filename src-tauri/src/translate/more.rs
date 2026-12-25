@@ -7,7 +7,7 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::providers::{md5_hex, normalize_detected, Ctx, Output};
+use super::providers::{md5_hex, normalize_detected, own_ok, Ctx, Output};
 use crate::error::{AppError, AppResult};
 
 /// 一个翻译源要用户填的一项（密钥、应用 ID、区域……）。
@@ -178,8 +178,14 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// 接口返回了报错：带上源的名字和它给的说明。
+/// 状态码是 200、错误写在内容里的（各家自己的错误码）。服务的原话放进 detail：有的会带上密钥的一截，不能进日志
 fn refused(name: &str, code: impl std::fmt::Display, message: &str) -> AppError {
-    AppError::msg(format!("{name}返回错误 {code}：{message}"))
+    AppError::Api {
+        status: 0,
+        // 彩云没有错误码：后面不留一个空格
+        message: format!("{name}返回错误 {code}").trim_end().to_string(),
+        detail: message.to_string(),
+    }
 }
 
 // ───────────────────────── 百度翻译 ─────────────────────────
@@ -200,7 +206,7 @@ fn baidu_lang(code: &str) -> &str {
 pub async fn baidu(ctx: &Ctx<'_>, appid: &str, key: &str) -> AppResult<Output> {
     let salt = uuid::Uuid::new_v4().simple().to_string();
     let sign = md5_hex(&format!("{appid}{}{salt}{key}", ctx.text));
-    let resp: Value = ctx
+    let resp = ctx
         .client
         .post("https://fanyi-api.baidu.com/api/trans/vip/translate")
         .form(&[
@@ -212,10 +218,8 @@ pub async fn baidu(ctx: &Ctx<'_>, appid: &str, key: &str) -> AppResult<Output> {
             ("sign", &sign),
         ])
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    let resp: Value = own_ok(resp).await?.json().await?;
     if let Some(code) = resp["error_code"].as_str().filter(|c| *c != "52000") {
         return Err(refused(
             "百度翻译",
@@ -292,7 +296,7 @@ pub async fn niutrans(ctx: &Ctx<'_>, apikey: &str) -> AppResult<Output> {
             code.to_string()
         }
     };
-    let resp: Value = ctx
+    let resp = ctx
         .client
         .post("https://api.niutrans.com/NiuTransServer/translation")
         .json(&json!({
@@ -302,10 +306,8 @@ pub async fn niutrans(ctx: &Ctx<'_>, apikey: &str) -> AppResult<Output> {
             "src_text": ctx.text,
         }))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    let resp: Value = own_ok(resp).await?.json().await?;
     match resp["tgt_text"].as_str() {
         Some(text) => Ok(Output {
             text: text.to_string(),
@@ -547,7 +549,7 @@ pub async fn deeplx(ctx: &Ctx<'_>, url: &str, key: &str) -> AppResult<Output> {
     if !key.is_empty() {
         request = request.bearer_auth(key);
     }
-    let resp: Value = request.send().await?.error_for_status()?.json().await?;
+    let resp: Value = own_ok(request.send().await?).await?.json().await?;
     match resp["data"].as_str() {
         Some(text) => Ok(Output {
             text: text.to_string(),
@@ -666,12 +668,8 @@ pub async fn http_template(
         }
     }
     let response = request.send().await?;
-    let status = response.status();
+    let response = own_ok(response).await?;
     let raw = response.text().await?;
-    if !status.is_success() {
-        let brief: String = raw.chars().take(160).collect();
-        return Err(AppError::msg(format!("接口返回 {status}：{brief}")));
-    }
     // 没写路径：整个返回内容就是译文
     if path.trim().is_empty() {
         return Ok(Output {

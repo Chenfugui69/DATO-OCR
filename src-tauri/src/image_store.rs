@@ -5,6 +5,9 @@
 //!
 //! 为什么不走 IPC：4K 一张 33MB，base64 过 IPC 要近一秒；自定义协议直接回二进制。
 //! 为什么不落盘：用完即丢的东西没必要写文件再读回来。
+//!
+//! 只要一个小方块预览的，地址后面加 `?s=<像素>`：先截成不超过 1:1.6 的一块，再把短边缩到这么大。
+//! 整张给的话一张 5K 截图约 44MB，只为画一个几十像素的方块。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,6 +54,35 @@ fn is_app_origin(origin: &str) -> bool {
     ) || (cfg!(debug_assertions) && origin == "http://localhost:1420")
 }
 
+/// 预览小图最大能要多大（像素，短边）
+const MAX_THUMB: u32 = 1024;
+/// 预览小图先截成这个比例以内：长截图整张缩小只剩一条线，要的是看得出顶上是什么
+const THUMB_RATIO: f64 = 1.6;
+
+/// 地址里的 `?s=168`（别的参数不管）
+fn thumb_side(query: Option<&str>) -> Option<u32> {
+    query?
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("s="))?
+        .parse()
+        .ok()
+        .filter(|s| (1..=MAX_THUMB).contains(s))
+}
+
+/// 从顶上（横的从左边）截一块、短边缩到 `side`。本来就不大的只截不放大
+fn thumbnail(img: &RgbaImage, side: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let keep = |long: u32, short: u32| long.min((f64::from(short) * THUMB_RATIO).ceil() as u32);
+    let (cw, ch) = if h >= w { (w, keep(h, w)) } else { (keep(w, h), h) };
+    let view = image::imageops::crop_imm(img, 0, 0, cw, ch);
+    let s = f64::from(side) / f64::from(cw.min(ch).max(1));
+    if s >= 1.0 {
+        return view.to_image();
+    }
+    let scale = |v: u32| ((f64::from(v) * s).round() as u32).max(1);
+    image::imageops::resize(&*view, scale(cw), scale(ch), image::imageops::FilterType::Triangle)
+}
+
 fn respond(
     status: StatusCode,
     mime: &str,
@@ -87,6 +119,7 @@ pub fn handle<R: Runtime>(
 ) {
     let app = ctx.app_handle().clone();
     let id = request.uri().path().trim_matches('/').to_string();
+    let side = thumb_side(request.uri().query());
     let origin = request
         .headers()
         .get(header::ORIGIN)
@@ -95,8 +128,17 @@ pub fn handle<R: Runtime>(
     // 编码放到工作线程，别占着 WebView 的协议回调线程
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
-        let response = match state.images.get(&id) {
-            Some(img) => match imaging::encode_for_webview(&img) {
+        // 对话里的图被挤出内存之后，历史目录里还有一份
+        let image = state.images.get(&id).or_else(|| {
+            let rel = crate::commands::ai::stored_copy(&state, &id)?;
+            imaging::load(&state.paths.abs(&rel)).ok().map(Arc::new)
+        });
+        let encoded = image.map(|img| match side {
+            Some(side) => imaging::encode_for_webview(&thumbnail(&img, side)),
+            None => imaging::encode_for_webview(&img),
+        });
+        let response = match encoded {
+            Some(encoded) => match encoded {
                 Ok((bytes, mime)) => respond(StatusCode::OK, mime, bytes, origin.as_deref()),
                 Err(err) => respond(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -114,4 +156,30 @@ pub fn handle<R: Runtime>(
         };
         responder.respond(response);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_are_cut_before_they_are_shrunk() {
+        let size = |w, h, s| thumbnail(&RgbaImage::new(w, h), s).dimensions();
+        // 长截图：只要顶上那一块
+        assert_eq!(size(1290, 12000, 168), (168, 269));
+        assert_eq!(size(6000, 900, 168), (269, 168));
+        assert_eq!(size(2560, 1440, 168), (269, 168));
+        // 小图不放大
+        assert_eq!(size(100, 60, 168), (96, 60));
+        assert_eq!(size(1, 5000, 168), (1, 2));
+    }
+
+    #[test]
+    fn only_a_sane_size_is_accepted() {
+        assert_eq!(thumb_side(Some("s=168")), Some(168));
+        assert_eq!(thumb_side(Some("v=3&s=88")), Some(88));
+        for bad in [None, Some(""), Some("v=3"), Some("s=0"), Some("s=99999"), Some("s=abc")] {
+            assert_eq!(thumb_side(bad), None);
+        }
+    }
 }

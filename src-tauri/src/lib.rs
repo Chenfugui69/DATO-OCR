@@ -12,10 +12,14 @@
 
 mod ai;
 mod apng;
+mod brand_icon;
+mod brand_ids;
 mod capture;
 mod cleanup;
 mod clipboard;
+mod code_hint;
 mod commands;
+mod crash_log;
 mod editor;
 mod error;
 mod events;
@@ -35,16 +39,24 @@ mod mcp;
 mod net;
 mod ocr;
 mod otp;
+mod outside;
 mod paths;
 mod pin;
+mod pin_live;
+mod pin_zoom;
 mod popmenu;
+mod record_camera;
 mod record_edit;
 mod record_fx;
+mod record_rescue;
 mod platform;
 mod settings;
+mod spring;
+mod startup_error;
 mod state;
 mod storage;
 mod sync;
+mod totp;
 mod translate;
 mod tray;
 mod update;
@@ -56,6 +68,7 @@ mod wm;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 #[cfg(target_os = "macos")]
@@ -73,6 +86,9 @@ pub fn run() {
     // `--mcp`：给 AI 工具用的命令行桥接，不启动界面（见 mcp::bridge）
     if std::env::args().any(|a| a == "--mcp") {
         mcp::bridge::run();
+        return;
+    }
+    if startup_error::show_if_asked() {
         return;
     }
     platform::init_process();
@@ -298,7 +314,9 @@ pub fn run() {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 if let Some(window) = webview.get_webview_window(webview.label()) {
                     webview_env::remember(&window);
+                    brand_icon::on_window(&window);
                     platform::unlock_frame_rate(&window);
+                    platform::track_wheel(&window, wm::wheel_use(window.label()));
                     // 截图遮罩藏着时也要先画好下一次截图的画面，不能停；它藏起来时缩成 1×1 省内存
                     if !window.label().starts_with(capture::overlay::LABEL_PREFIX) {
                         platform::track_webview_idle(&window);
@@ -322,6 +340,9 @@ pub fn run() {
             commands::capture::gif_set_regions,
             commands::capture::gif_set_capturable,
             commands::capture::capture_record_prep,
+            commands::capture::record_prep_esc_ack,
+            commands::capture::record_prep_start_ack,
+            commands::capture::record_prep_closing,
             commands::capture::gif_finish,
             commands::capture::gif_move_to,
             commands::capture::record_glyphs,
@@ -331,12 +352,19 @@ pub fn run() {
             commands::capture::record_edit_discard,
             commands::capture::media_access,
             commands::capture::media_request,
+            commands::capture::camera_probe,
             commands::capture::longshot_undo,
             commands::capture::longshot_auto_scroll,
             commands::capture::pin_info,
             commands::capture::pin_ready,
             commands::capture::pin_close,
-            commands::capture::pin_set_bounds,
+            commands::capture::pin_zoom_by,
+            commands::capture::pin_opacity_by,
+            commands::capture::pin_zoom_to,
+            commands::capture::pin_resize_start,
+            commands::capture::pin_set_opacity,
+            commands::capture::pin_set_collapsed,
+            commands::capture::pin_set_through,
             commands::system::web_pong,
             commands::capture::pin_close_all,
             commands::capture::pin_copy,
@@ -395,6 +423,7 @@ pub fn run() {
             commands::clipboard::clipboard_preview_current,
             commands::clipboard::clipboard_preview_close,
             commands::clipboard::clipboard_paste,
+            commands::clipboard::clipboard_paste_many,
             commands::clipboard::clipboard_copy,
             commands::clipboard::clipboard_copy_many,
             commands::clipboard::clipboard_peek_show,
@@ -440,9 +469,39 @@ pub fn run() {
             commands::sync::sync_webdav_disconnect,
             commands::sync::sync_webdav_now,
             commands::sync::sync_webdav_devices,
+            commands::code_hint::code_hint_current,
+            commands::code_hint::code_hint_place,
+            commands::code_hint::code_hint_reveal,
+            commands::code_hint::code_hint_cover,
+            commands::code_hint::code_hint_expand,
+            commands::code_hint::code_hint_fill,
+            commands::code_hint::code_hint_close,
+            commands::totp::totp_list,
+            commands::totp::totp_codes,
+            commands::totp::totp_copy,
+            commands::totp::totp_hotp_next,
+            commands::totp::totp_import_open,
+            commands::totp::totp_draft,
+            commands::totp::totp_draft_forget,
+            commands::totp::totp_scan_screen,
+            commands::totp::totp_images_pick,
+            commands::totp::totp_images_read,
+            commands::totp::totp_images_paste,
+            commands::totp::totp_add,
+            commands::totp::totp_add_manual,
+            commands::totp::totp_update,
+            commands::totp::totp_reorder,
+            commands::totp::totp_delete,
+            commands::totp::totp_restore,
+            commands::totp::totp_purge,
+            commands::totp::totp_export,
+            commands::totp::totp_backup_pick,
+            commands::totp::totp_backup_import,
             commands::update::update_status,
             commands::update::update_check,
-            commands::update::update_install,
+            commands::update::update_download,
+            commands::update::update_cancel,
+            commands::update::update_restart,
             commands::update::update_skip,
             commands::library::library_query,
             commands::library::library_delete,
@@ -478,6 +537,7 @@ pub fn run() {
             commands::library::ocr_batch_export,
             commands::tools::translate_text,
             commands::tools::translate_providers,
+            commands::tools::translate_field_values,
             commands::tools::translate_detect,
             commands::tools::translate_popup_text,
             commands::tools::translate_popup_input,
@@ -485,6 +545,11 @@ pub fn run() {
             commands::tools::system_language,
             commands::tools::translate_popup_reserve,
             commands::tools::translate_popup_preview,
+            commands::tools::translate_popup_hide,
+            commands::tools::translate_press_end,
+            commands::tools::translate_hold,
+            commands::tools::spotlight_hide,
+            commands::tools::ui_perf,
             commands::tools::translate_set_field,
             commands::tools::translate_history_save,
             commands::tools::translate_history_query,
@@ -501,6 +566,7 @@ pub fn run() {
             commands::ai::ai_chat,
             commands::ai::ai_cancel,
             commands::ai::ai_keys,
+            commands::ai::ai_key_ids,
             commands::ai::ai_set_key,
             commands::ai::ai_open,
             commands::ai::ai_context,
@@ -635,8 +701,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("清空 temp 目录失败：{err}");
     }
 
-    let db = match Db::open(&paths.db_file()) {
+    let db = match Db::open_waiting(&paths.db_file()) {
         Ok(db) => db,
+        // 一直被别的进程占着、磁盘满了：库没坏，不能挪走重建。这次不启动，腾出地方再开还是原来的
+        Err(err) if storage::trouble(&err).is_some() => dont_start(&err, &paths, log_guard),
         Err(err) => {
             // 库坏了不能让应用起不来：挪到一边，建个新的
             tracing::error!("打开数据库失败，改名保留后重建：{err}");
@@ -662,7 +730,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
             // 空库里没有引用：这次启动别让后台维护把文件当孤儿删光
             maintenance::DB_REBUILT.store(true, Ordering::Relaxed);
-            Db::open(&db_file)?
+            match Db::open(&db_file) {
+                Ok(db) => db,
+                Err(err) => dont_start(&err, &paths, log_guard),
+            }
         }
     };
 
@@ -680,8 +751,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     app.manage(AppState::new(paths, settings, db, log_guard));
-    // macOS：密钥表的加解密要先从钥匙串取主密钥，可能弹框等用户点。各处取密钥时都拿着数据库锁，
-    // 在那里第一次弹框会把整个数据库卡住。存过密钥的话，启动时先在后台线程（不持数据库锁）取一次，
+    // macOS：密钥表的加解密要先从钥匙串取主密钥，可能弹框等用户点。取密钥时已经不拿数据库锁了
+    // （见 storage/secrets.rs），但当时在做的那件事还是得等它。存过密钥的话，启动时先在后台线程取一次，
     // 弹框在这里弹、结果缓存下来（失败也会短时间缓存，不连着弹）
     #[cfg(target_os = "macos")]
     {
@@ -697,7 +768,35 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     tray::build(&handle)?;
+    #[cfg(target_os = "macos")]
+    if let Err(err) = own_quit_item(&handle) {
+        tracing::warn!("换不了应用菜单里的「退出」：{err}");
+    }
     Ok(())
+}
+
+/// 数据库打不开，这次不启动：告诉用户为什么，然后马上退出。
+/// 不把错误交回给 Tauri：它拿到就 panic，macOS 上还会弹「意外退出」的崩溃报告
+fn dont_start(err: &error::AppError, paths: &AppPaths, log: Option<tracing_appender::non_blocking::WorkerGuard>) -> ! {
+    tracing::error!("数据库打不开，不启动了：{err}");
+    startup_error::tell(storage::trouble(err).unwrap_or(storage::Trouble::Disk), paths.root());
+    // 日志是另一条线程写的，丢掉它才会写完
+    drop(log);
+    std::process::exit(1)
+}
+
+/// 应用菜单里的「退出」（⌘Q）默认当场结束程序，不经过 [`quit`]：在剪辑窗口里按一下，刚录的那段就没了。
+/// 换成我们自己的一项，字和快捷键照旧，点了和托盘菜单里的「退出」走同一条路（菜单事件是全局的，由 `tray::run` 接）
+#[cfg(target_os = "macos")]
+fn own_quit_item(app: &AppHandle) -> tauri::Result<()> {
+    let Some(menu) = app.menu() else { return Ok(()) };
+    let items = menu.items()?;
+    let Some(first) = items.first().and_then(|i| i.as_submenu()) else { return Ok(()) };
+    // Tauri 的默认菜单，第一组的最后一项就是「退出」
+    let Some(old) = first.items()?.pop() else { return Ok(()) };
+    let Some(text) = old.as_predefined_menuitem().map(|i| i.text()).transpose()? else { return Ok(()) };
+    first.remove(&old)?;
+    first.append(&tauri::menu::MenuItem::with_id(app, "quit", text, true, Some("CmdOrCtrl+Q"))?)
 }
 
 fn on_ready(app: &AppHandle) {
@@ -724,10 +823,17 @@ fn on_ready(app: &AppHandle) {
     clipboard::start(app);
     sync::start(app);
     otp::start(app);
+    totp::start(app);
+    code_hint::reconfigure(app);
     let ui = app.clone();
     std::thread::spawn(move || mcp::reconfigure(&ui));
     update::start(app);
+    brand_icon::start(app);
     platform::watch_system_events(on_system_event);
+    let general = state(app).settings().general;
+    platform::set_wheel_feel(general.smooth_scroll, general.scroll_speed);
+    platform::install_wheel();
+    platform::pins::on_input(pin_live::input);
     watchdog::start(app, state(app).paths.logs());
     web_watch::start(app);
     webview_env::init(app);
@@ -738,6 +844,7 @@ fn on_ready(app: &AppHandle) {
     maintenance::spawn(app);
     cleanup::spawn_schedule(app);
     wm::report_relocation(app);
+    record_rescue::start(app);
     let ui = app.clone();
     std::thread::spawn(move || after_rename(&ui));
 
@@ -811,13 +918,21 @@ fn on_system_event(event: SystemEvent) {
 #[cfg(target_os = "macos")]
 fn on_web_content_terminated(webview: &tauri::Webview) {
     let label = webview.label().to_string();
-    tracing::warn!(%label, "窗口的网页进程被系统结束了，重新加载页面");
+    // 连着崩的隔一阵再来，越崩等得越久：一加载就崩的页面不停地重来，费电又发热
+    let (times, wait) = web_watch::crashed(&label);
+    tracing::warn!(%label, times, wait_ms = wait.as_millis() as u64, "窗口的网页进程没了，重新加载页面");
     // 页面重新加载完会再报到；这之前发给它的事件它收不到，按需建的窗口要重新等
     lifecycle::forget(&label);
     // 别在 WebKit 的回调里同步重载（Tauri 默认的处理也是先试着借窗口表、借不到就放弃），稍后走事件循环
     let webview = webview.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // 正在录、录制准备中的那块屏：页面重新加载后不认识旧会话，先把录制停下保存、录制框收掉；
+        // 截图时连着崩的，也别让死了的遮罩盖着屏幕等
+        capture::overlay_process_gone(webview.app_handle(), &label, wait);
+        std::thread::sleep(wait);
+        if !web_watch::reload_due(&label) {
+            return;
+        }
         if let Err(err) = webview.reload() {
             tracing::error!(%label, "重新加载页面失败：{err}");
         }
@@ -858,10 +973,11 @@ fn schedule_overlay_prewarm(app: &AppHandle) {
 
 fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     let label = window.label();
-    // 往主窗口拖文件：交给批量识字（识字记录页接）
+    // 往主窗口拖文件：识字记录页拿去批量识字，两步验证页拿去认二维码。各发各的事件，哪一页开着哪一页接
     if let WindowEvent::DragDrop(drag) = event {
         if label == wm::MAIN {
             ocr::batch::on_main_drag(window.app_handle(), drag);
+            totp::images::on_main_drag(window.app_handle(), drag);
         }
     }
     if let WindowEvent::CloseRequested { api, .. } = event {
@@ -887,6 +1003,14 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
             _ => {}
         }
     }
+    if let WindowEvent::Focused(true) = event {
+        capture::keep_keyboard(window.app_handle(), label);
+    }
+    if let WindowEvent::ScaleFactorChanged { .. } = event {
+        if label.starts_with(pin::LABEL_PREFIX) {
+            pin_live::screen_changed(window.app_handle(), label);
+        }
+    }
     if let WindowEvent::Destroyed = event {
         lifecycle::forget(label);
         if label.starts_with(pin::LABEL_PREFIX) {
@@ -895,7 +1019,56 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
+/// 退出时录像最多等这么久存好：长的视频要重新导出一遍，几分钟也是有的。不想等的再点一次退出就马上走
+const SAVE_BEFORE_QUIT: Duration = Duration::from_secs(10 * 60);
+
+/// 正等着录像存好、存好就退出
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
+}
+
+/// 录像都存好了没有。还在录的先停下，剪辑窗口里没处理的按原样存（和直接关掉剪辑窗口一样）
+fn recordings_saved(app: &AppHandle) -> bool {
+    gif_record::finish();
+    record_edit::keep_pending(app);
+    // "正在保存"头尾各看一次：一段录像会从它挪到"等着剪辑"，也会从"等着剪辑"挪回来，只看一次可能正好两头都没看见
+    !(gif_record::is_active()
+        || webview_env::is_encoding()
+        || record_edit::has_pending()
+        || webview_env::is_encoding())
+}
+
+/// 退出。哪个线程都能调。
+///
+/// 录像要先存好：直接走的话，还在录、还在写的那一段就没了；已经录完的要等下次启动才搬到保存位置
+/// （见 `record_rescue`），剪过的也只剩原样。
+/// 等的时候界面照常能用（不在主线程上等）
 pub(crate) fn quit(app: &AppHandle) {
+    if !recordings_saved(app) && !QUITTING.swap(true, Ordering::SeqCst) {
+        let ui = app.clone();
+        let waiting = std::thread::Builder::new()
+            .name("quit-save".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let mut saved = recordings_saved(&ui);
+                while !saved && started.elapsed() < SAVE_BEFORE_QUIT {
+                    std::thread::sleep(Duration::from_millis(100));
+                    saved = recordings_saved(&ui);
+                }
+                tracing::info!(saved, waited_ms = started.elapsed().as_millis() as u64, "录像存好了才退出");
+                leave(&ui);
+            });
+        if waiting.is_ok() {
+            wm::toast(app, "info", "正在保存录制，存好就退出。不想等就再点一次退出");
+            return;
+        }
+    }
+    leave(app);
+}
+
+fn leave(app: &AppHandle) {
     shutdown(app);
     app.exit(0);
 }
@@ -911,5 +1084,6 @@ fn shutdown(app: &AppHandle) {
         // 删掉 mcp.json：命令行桥接就知道 DATO OCR 没在运行，不会去连一个没人听的端口
         let _ = std::fs::remove_file(st.paths.mcp_file());
     }
+    code_hint::shutdown();
     tracing::info!("DATO OCR 退出");
 }

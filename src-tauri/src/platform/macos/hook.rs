@@ -40,6 +40,13 @@ pub fn set_swallow_space(on: bool) {
     SWALLOW_SPACE.store(on, Ordering::SeqCst);
 }
 
+/// Enter / Esc / Backspace 还吞不吞（见 `platform::set_longshot_keys_capture`）
+static SWALLOW_KEYS: AtomicBool = AtomicBool::new(true);
+
+pub fn set_swallow_keys(on: bool) {
+    SWALLOW_KEYS.store(on, Ordering::SeqCst);
+}
+
 /// `NSEvent` 监听句柄。只在主线程上创建和移除，这里只是带着它跨线程。
 pub(super) struct Monitors(pub Vec<Retained<AnyObject>>);
 
@@ -77,6 +84,11 @@ impl Drop for Guard {
         *TX.lock() = None;
         SWALLOW_SPACE.store(false, Ordering::SeqCst);
     }
+}
+
+/// 长截图的监听正装着。这期间落在我们自己窗口上的滚轮，`wheel` 一概不改：它要靠每一个滚轮事件知道用户在滚
+pub(super) fn installed() -> bool {
+    TX.lock().is_some()
 }
 
 fn emit(event: HookEvent) {
@@ -121,6 +133,7 @@ fn emit_mouse_down() {
 
 pub fn install(tx: Sender<HookEvent>) -> AppResult<Guard> {
     *TX.lock() = Some(tx);
+    SWALLOW_KEYS.store(true, Ordering::SeqCst);
     let monitors = on_main(|_| {
         let mut list = Vec::new();
         let global = RcBlock::new(|event: NonNull<NSEvent>| {
@@ -152,8 +165,10 @@ pub fn install(tx: Sender<HookEvent>) -> AppResult<Guard> {
                 if kind == NSEventType::KeyDown && !e.isARepeat() {
                     emit(HookEvent::Key(key));
                 }
-                // 按下、松开都吞掉，别让页面再处理一遍
-                return std::ptr::null_mut();
+                // 按下、松开都吞掉，别让页面再处理一遍（采集线程卡住、没人处理时放行）
+                if SWALLOW_KEYS.load(Ordering::SeqCst) {
+                    return std::ptr::null_mut();
+                }
             } else if other_key(
                 i64::from(e.keyCode()),
                 kind == NSEventType::KeyDown && !e.isARepeat(),
@@ -273,7 +288,11 @@ unsafe extern "C" fn key_tap_callback(
             if kind == ffi::kCGEventKeyDown {
                 emit(HookEvent::Key(key));
             }
-            std::ptr::null_mut()
+            if SWALLOW_KEYS.load(Ordering::SeqCst) {
+                std::ptr::null_mut()
+            } else {
+                event
+            }
         }
         None if other_key(code, kind == ffi::kCGEventKeyDown) => std::ptr::null_mut(),
         None => event,

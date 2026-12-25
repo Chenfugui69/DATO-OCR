@@ -2,14 +2,18 @@
 
 use std::time::Duration;
 
-use windows::Win32::Foundation::POINT;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
-    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_LCONTROL, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMPAD0, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
@@ -20,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::util::hwnd;
 use crate::error::{AppError, AppResult};
+use crate::platform::fields::Typed;
 use crate::platform::WindowHandle;
 
 pub fn cursor_position() -> Option<(i32, i32)> {
@@ -73,6 +78,22 @@ pub fn focus_window(window: WindowHandle) -> AppResult<()> {
         }
         if !ok {
             tracing::debug!("SetForegroundWindow 未成功，目标窗口可能拿不到焦点");
+        }
+    }
+    Ok(())
+}
+
+/// 只切前台，不挂输入队列、不调 `SetFocus`、不还原最小化：这几样都会同步等对方处理消息
+/// （见 `platform::hand_over_focus`）
+pub fn hand_over_focus(window: WindowHandle) -> AppResult<()> {
+    let target = hwnd(window.0);
+    // SAFETY: 两个调用都容忍目标窗口已经销毁（返回失败而不是 UB）。
+    unsafe {
+        if !IsWindow(Some(target)).as_bool() {
+            return Err(AppError::msg("目标窗口已关闭"));
+        }
+        if !SetForegroundWindow(target).as_bool() {
+            tracing::debug!("开始录制：没能切到选区下面的窗口，它可能拿不到焦点");
         }
     }
     Ok(())
@@ -262,6 +283,87 @@ fn send_ctrl(letter: VIRTUAL_KEY) -> AppResult<()> {
 
 pub fn send_paste() -> AppResult<()> {
     send_ctrl(VK_V)
+}
+
+/// 见 `platform::fields::type_code`。发小键盘的数字键：主键盘上那排在有的布局里要按着 Shift，
+/// 中文输入法开着候选框时还会拿去选字；小键盘的虚拟键码不受布局和 NumLock 影响。
+pub fn type_code(code: &str, still_there: &mut dyn FnMut() -> bool) -> AppResult<Typed> {
+    // 按下到松开、松开到下一个。太快的话六格那种来不及把焦点挪到下一格
+    const HOLD: Duration = Duration::from_millis(4);
+    const GAP: Duration = Duration::from_millis(11);
+    if !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::msg("这个验证码的样子不对，没有填"));
+    }
+    // 对方是管理员身份、我们不是：SendInput 照样说成功，字却一个都到不了，要自己先看出来
+    if front_is_elevated() {
+        return Err(AppError::msg("这个程序是以管理员身份运行的，系统不让往里打字"));
+    }
+    release_modifiers();
+    for (at, digit) in code.bytes().enumerate() {
+        if !still_there() {
+            return Ok(Typed::Stopped(at));
+        }
+        let vk = VIRTUAL_KEY(VK_NUMPAD0.0 + u16::from(digit - b'0'));
+        press(vk, false)?;
+        std::thread::sleep(HOLD);
+        press(vk, true)?;
+        std::thread::sleep(GAP);
+    }
+    Ok(Typed::All)
+}
+
+fn press(vk: VIRTUAL_KEY, up: bool) -> AppResult<()> {
+    let mut input = key(vk, up);
+    // 带上扫描码：网页里有的脚本看的是「哪个键」。再标上是我们自己发的
+    // SAFETY: 查表；改的是刚建的键盘事件自己那一项。
+    unsafe {
+        input.Anonymous.ki.wScan = MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) as u16;
+        input.Anonymous.ki.dwExtraInfo = SYNTH_MARK;
+    }
+    // SAFETY: 输入数组和结构体大小都如实传入。
+    if unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } != 1 {
+        return Err(AppError::msg("模拟按键被系统拦截（目标可能是管理员权限窗口）"));
+    }
+    Ok(())
+}
+
+/// 前台程序比我们权限高（它是管理员身份，我们不是）
+fn front_is_elevated() -> bool {
+    let mut pid = 0u32;
+    // SAFETY: 只读查询。
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    // SAFETY: GetCurrentProcess 是伪句柄，不用关。
+    let ours = unsafe { is_elevated(GetCurrentProcess()) }.unwrap_or(false);
+    if ours || pid == 0 {
+        return false;
+    }
+    // SAFETY: 打开的进程句柄用完就关。
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        // 连令牌都不让看，也是因为它权限更高
+        let elevated = is_elevated(process).unwrap_or(true);
+        let _ = CloseHandle(process);
+        elevated
+    }
+}
+
+unsafe fn is_elevated(process: HANDLE) -> Option<bool> {
+    // SAFETY: 令牌用完就关；输出缓冲和长度一致。
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let got = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(std::ptr::from_mut(&mut elevation).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        got.ok().map(|()| elevation.TokenIsElevated != 0)
+    }
 }
 
 /// 在鼠标现在的位置点一下左键（拖卡片粘贴：松手的地方先点一下，那个窗口拿到焦点、光标落到那儿）

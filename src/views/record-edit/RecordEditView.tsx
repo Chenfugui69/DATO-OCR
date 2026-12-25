@@ -227,21 +227,25 @@ export default function RecordEditView() {
           <div className="re-head" style={{ left: pct(at) }} />
         </div>
       </div>
+      <div className="re-info cn-numeric">
+        <span className="re-time">
+          <b>{fmt(at)}</b> / {fmt(duration)}
+        </span>
+        <span>{t('recordEdit.span', { start: fmt(start), end: fmt(end), length: fmt(outLength) })}</span>
+      </div>
       <div className="re-bar">
-        <Button size="sm" variant="ghost" icon={playing ? Pause : Play} onClick={togglePlay} disabled={!info || saving}>
+        <Button className="re-play" icon={playing ? Pause : Play} onClick={togglePlay} disabled={!info || saving}>
           {playing ? t('recordEdit.pause') : t('recordEdit.play')}
         </Button>
-        <span className="re-time cn-numeric">
-          {fmt(at)} / {fmt(duration)}
-        </span>
-        <span className="re-span cn-numeric">{t('recordEdit.span', { start: fmt(start), end: fmt(end), length: fmt(outLength) })}</span>
+        <div className="re-speed">
+          <span>{t('recordEdit.speed')}</span>
+          <Segmented value={speed} options={SPEEDS.map((v) => ({ value: v, label: `${v}×` }))} onChange={setSpeed} />
+        </div>
         <span className="re-spacer" />
-        <span className="re-label">{t('recordEdit.speed')}</span>
-        <Segmented value={speed} options={SPEEDS.map((v) => ({ value: v, label: `${v}×` }))} onChange={setSpeed} />
-        <Button size="sm" variant="ghost" icon={Trash2} onClick={() => void discard()} disabled={!info || saving}>
+        <Button variant="ghost" icon={Trash2} onClick={() => void discard()} disabled={!info || saving}>
           {t('recordEdit.discard')}
         </Button>
-        <Button size="sm" variant="primary" onClick={save} disabled={!info || saving}>
+        <Button variant="primary" onClick={save} disabled={!info || saving}>
           {t('recordEdit.save')}
         </Button>
       </div>

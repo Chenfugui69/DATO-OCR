@@ -1,4 +1,4 @@
-//! 系统事件监听：显示器变化、睡眠唤醒、深浅色切换、注销关机。
+//! 系统事件监听：显示器变化、睡眠唤醒、深浅色 / 减少透明度 / 低电量模式切换、注销关机。
 //!
 //! 这几个通知分别来自三个通知中心（应用自己的、工作区的、跨进程的），回调在发通知的线程上
 //! 执行，上层的处理函数必须立刻返回。
@@ -66,6 +66,18 @@ pub fn install(handler: fn(SystemEvent)) {
         observe(
             &NSDistributedNotificationCenter::defaultCenter(),
             "AppleInterfaceThemeChangedNotification",
+            SystemEvent::ThemeChanged,
+        );
+        // 辅助功能里的"减少透明度""减少动态效果"、低电量模式：毛玻璃（选"自动"时）和动画跟着它们走，
+        // 不听的话要等重启或者下一次切深浅色才生效
+        observe(
+            &NSWorkspace::sharedWorkspace().notificationCenter(),
+            "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
+            SystemEvent::ThemeChanged,
+        );
+        observe(
+            &NSNotificationCenter::defaultCenter(),
+            "NSProcessInfoPowerStateDidChangeNotification",
             SystemEvent::ThemeChanged,
         );
     });

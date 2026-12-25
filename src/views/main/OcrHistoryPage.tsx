@@ -4,16 +4,19 @@ import { Copy, ScanText, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { formatDateTime } from '@/lib/format';
-import { capture, ocr } from '@/lib/ipc';
+import { dayLabel, formatDateTime, ocrEngineLabel } from '@/lib/format';
+import { ocr } from '@/lib/ipc';
 import { assetUrl, modKey } from '@/lib/platform';
 import { useOcrHistory } from '@/lib/queries';
-import { EmptyState, SearchField, Spinner } from '@/ui/controls';
+import { EmptyState, Spinner } from '@/ui/controls';
 import { ContextMenu, confirmDialog, notify } from '@/ui/overlays';
 import { useCardDrag, useKeyHeld, useMultiPick } from '@/views/clipboard-panel/cardGestures';
 import { ghostItem, PickBar, PickCheck, usePickKeys } from '@/views/clipboard-panel/PickBar';
 
 import { OcrBatchButton, OcrBatchDropOverlay, OcrBatchPanel, useOcrBatch } from './OcrBatch';
+import { PageSearch } from './PageSearch';
+import { BarTitle, PageTitle } from './PageTitle';
+import { useHeadEdge, useTopOnChange } from './useHeadEdge';
 
 export function OcrHistoryPage() {
   const { t } = useTranslation();
@@ -32,8 +35,16 @@ export function OcrHistoryPage() {
   const items = useMemo(() => query.data?.pages.flatMap((p) => p.items) ?? [], [query.data]);
   const total = query.data?.pages[0]?.total ?? 0;
 
-  // 多选（按住 Ctrl 点选 / 框选）、复制、拖出窗口粘贴，和剪贴板一样（见 cardGestures）
+  const head = { title: t('nav.ocr'), count: total > 0 && t('ocrHistory.count', { count: total }) };
+
+  // 顶栏盖在列表上面，滚起来之后底下垫一条玻璃（见 useHeadEdge）
+  const pageRef = useRef<HTMLElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  useHeadEdge(pageRef, barRef, bodyRef);
+  useTopOnChange(bodyRef, debounced, query.isPlaceholderData);
+
+  // 多选（按住 Ctrl 点选 / 框选）、复制、拖出窗口粘贴，和剪贴板一样（见 cardGestures）
   const { picked, toggle: togglePick, clear: clearPicks } = useMultiPick(bodyRef, true);
   const ctrlHeld = useKeyHeld('Control');
   const pickMode = ctrlHeld || picked.size > 0;
@@ -70,19 +81,16 @@ export function OcrHistoryPage() {
   }, [query]);
 
   return (
-    <section className="page ocr-history-page">
+    <section ref={pageRef} className="page page--under">
       <OcrBatchDropOverlay batch={batch} />
-      <div className="page__head">
-        <div>
-          <h1 className="page__title">{t('nav.ocr')}</h1>
-          <div className="page__sub">{t('ocrHistory.count', { count: total })}</div>
-        </div>
-        <PickBar count={picked.size} onCopy={copyPicked} onClear={clearPicks} />
-        <span className="page__spacer" />
+      <div ref={barRef} className="lib-bar edge-glass" data-tauri-drag-region>
+        {picked.size > 0 ? <PickBar count={picked.size} onCopy={copyPicked} onClear={clearPicks} /> : <BarTitle {...head} />}
+        <span className="page__spacer" data-tauri-drag-region />
+        <PageSearch value={keyword} onChange={setKeyword} placeholder={t('ocrHistory.search')} />
         <OcrBatchButton batch={batch} />
-        <SearchField value={keyword} onChange={setKeyword} placeholder={t('ocrHistory.search')} style={{ width: 240 }} />
       </div>
       <div ref={bodyRef} className="page__body page__body--pickable">
+        <PageTitle {...head} />
         <OcrBatchPanel batch={batch} />
         {query.isLoading ? (
           <div className="load-more">
@@ -100,9 +108,10 @@ export function OcrHistoryPage() {
                   {
                     label: t('ocrHistory.copy'),
                     icon: Copy,
+                    // 列表里只有前 240 个字，复制要到后端取全文
                     onSelect: () =>
-                      void capture
-                        .writeText(r.preview)
+                      void ocr
+                        .copyMany([r.id])
                         .then(() => notify.success(t('ocr.copied')))
                         .catch(notify.error),
                   },
@@ -123,6 +132,14 @@ export function OcrHistoryPage() {
                   data-clip-id={r.id}
                   data-picked={picked.has(r.id)}
                   data-dragging={draggingIds.has(r.id)}
+                  // 用 Tab 也走得到，回车、空格打开（里面的勾选框自己收着的按键不算）
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if ((e.key !== 'Enter' && e.key !== ' ') || e.target !== e.currentTarget) return;
+                    e.preventDefault();
+                    void ocr.openRecord(r.id).catch(notify.error);
+                  }}
                   onClick={(e) => !modKey(e) && void ocr.openRecord(r.id).catch(notify.error)}
                   onPointerDown={(e) => onPointerDown(e, r.id)}
                 >
@@ -130,8 +147,8 @@ export function OcrHistoryPage() {
                   <div className="ocr-item__thumb">{r.imagePath && <img src={assetUrl(r.imagePath)} alt="" loading="lazy" decoding="async" />}</div>
                   <div className="ocr-item__main">
                     <div className="ocr-item__text">{r.preview || t('ocr.nothing')}</div>
-                    <div className="ocr-item__meta">
-                      {formatDateTime(r.createdAt)} · {r.engine} · {t('ocrHistory.chars', { count: r.charCount })}
+                    <div className="ocr-item__meta cn-numeric" title={formatDateTime(r.createdAt)}>
+                      {dayLabel(r.createdAt)} {formatDateTime(r.createdAt).slice(11)} · {ocrEngineLabel(r.engine)} · {t('ocrHistory.chars', { count: r.charCount })}
                     </div>
                   </div>
                 </div>

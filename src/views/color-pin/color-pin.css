@@ -12,39 +12,51 @@ html[data-view='color-pin'] #root {
   user-select: none;
   -webkit-user-select: none;
 }
+/* 一律实底：窗口是透明的，后面的桌面模糊滤镜够不着，用玻璃只是一层透明，压在花的画面上看不清字。
+   阴影用小的那一档，窗口四周只留了 12px，大的会被切掉 */
 .cpin__card {
   display: flex;
   align-items: center;
   gap: 8px;
   height: 36px;
-  padding: 0 6px 0 8px;
-  border-radius: 10px;
+  padding: 0 4px 0 10px;
   color: var(--cn-label);
-  font: 500 12px/1 var(--cn-font-sans);
-  box-shadow:
-    0 4px 14px rgba(0, 0, 0, 0.18),
-    0 0 0 0.5px rgba(0, 0, 0, 0.2);
+  font: 500 13px/1 var(--cn-font-sans);
 }
+.cpin__card.cn-glass {
+  border: 0;
+  border-radius: var(--cn-radius-card);
+  background: var(--cn-bg-elevated);
+  backdrop-filter: none;
+  box-shadow:
+    inset 0 0 0 1px var(--cn-edge),
+    var(--cn-shadow-thumb);
+}
+.cpin__card.cn-glass::before {
+  display: none;
+}
+/* 展开后的窗口高 172、去掉四周留白是 148，这里正好 4 行 × 28 + 上下 8 / 12 */
 .cpin__card--open {
   flex-direction: column;
   align-items: stretch;
   gap: 4px;
   height: auto;
-  padding: 8px 8px 10px 12px;
+  padding: 8px 8px 12px 14px;
 }
 .cpin__head,
 .cpin__row {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 24px;
+  min-height: 28px;
 }
 .cpin__label,
 .cpin__key {
   color: var(--cn-label-secondary);
 }
 .cpin__key {
-  width: 34px;
+  width: 38px;
+  font-weight: 400;
 }
 .cpin__spacer {
   flex: 1;
@@ -53,8 +65,8 @@ html[data-view='color-pin'] #root {
   flex: none;
   width: 18px;
   height: 18px;
-  border-radius: 4px;
-  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.25);
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--cn-edge);
 }
 .cpin__swatch--btn {
   cursor: pointer;
@@ -70,10 +82,17 @@ html[data-view='color-pin'] #root {
   display: grid;
   place-items: center;
   flex: none;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--cn-radius-control);
   color: var(--cn-label-secondary);
+}
+.cpin__icon svg {
+  stroke-width: 2;
+}
+/* 收起时两个按钮挨着放，把宽度让给色值 */
+.cpin__card > .cpin__icon + .cpin__icon {
+  margin-left: -8px;
 }
 .cpin__icon:hover {
   background: var(--cn-bg-hover);

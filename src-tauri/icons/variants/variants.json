@@ -1,0 +1,56 @@
+{
+  "default": "blue",
+  "variants": [
+    {
+      "id": "blue",
+      "plate": ["#3C9BFF", "#0B5CFF", "#1238EE"],
+      "glow": { "color": "#38D6FF", "opacity": 0.7 },
+      "dots": ["#8FF3FF", "#35D0FF"],
+      "line": "#FFFFFF"
+    },
+    {
+      "id": "black",
+      "plate": ["#1C1C1E", "#0A0A0B"],
+      "dots": ["#FFFFFF", "#FFFFFF"],
+      "line": "#FFFFFF",
+      "edge": { "color": "#FFFFFF", "opacity": 0.24 }
+    },
+    {
+      "id": "white",
+      "plate": ["#FFFFFF", "#F4F4F5"],
+      "dots": ["#0B5CFF", "#0B5CFF"],
+      "line": "#111113",
+      "edge": { "color": "#000000", "opacity": 0.14 }
+    },
+    {
+      "id": "yellow",
+      "plate": ["#FFDB1F", "#FFCE00"],
+      "dots": ["#FF6F00", "#FF6F00"],
+      "line": "#16140C"
+    },
+    {
+      "id": "orange",
+      "plate": ["#FF7A1A", "#FF6A00"],
+      "dots": ["#FFDDB0", "#FFDDB0"],
+      "line": "#FFFFFF"
+    },
+    {
+      "id": "pink",
+      "plate": ["#FF3B78", "#F7276A"],
+      "dots": ["#FFC4D8", "#FFC4D8"],
+      "line": "#FFFFFF"
+    },
+    {
+      "id": "purple",
+      "plate": ["#7648FF", "#6936F5"],
+      "dots": ["#D3C2FF", "#D3C2FF"],
+      "line": "#FFFFFF"
+    },
+    {
+      "id": "wine",
+      "plate": ["#970F37", "#820A2D"],
+      "dots": ["#FF94A9", "#FF94A9"],
+      "line": "#FFFFFF"
+    }
+  ]
+}

@@ -10,7 +10,7 @@ import { isMac } from '@/lib/platform';
 import enUS from './en-US';
 import jaJP from './ja-JP';
 import koKR from './ko-KR';
-import { macEnUS, macZhCN } from './mac';
+import { macEnUS, macJaJP, macKoKR, macZhCN, macZhTW } from './mac';
 import zhCN from './zh-CN';
 import zhTW from './zh-TW';
 
@@ -41,9 +41,9 @@ void i18n.use(initReactI18next).init({
   resources: {
     'zh-CN': { translation: isMac ? overlay(zhCN, macZhCN) : zhCN },
     'en-US': { translation: isMac ? overlay(enUS, macEnUS) : enUS },
-    'zh-TW': { translation: zhTW },
-    'ja-JP': { translation: jaJP },
-    'ko-KR': { translation: koKR },
+    'zh-TW': { translation: isMac ? overlay(zhTW, macZhTW) : zhTW },
+    'ja-JP': { translation: isMac ? overlay(jaJP, macJaJP) : jaJP },
+    'ko-KR': { translation: isMac ? overlay(koKR, macKoKR) : koKR },
   },
   lng: 'zh-CN',
   fallbackLng: { 'zh-TW': ['zh-CN'], 'ja-JP': ['en-US'], 'ko-KR': ['en-US'], default: ['zh-CN'] },

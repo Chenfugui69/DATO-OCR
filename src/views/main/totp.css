@@ -1,0 +1,448 @@
+/* 两步验证：列表和几个弹窗。列表和识字记录一样不装卡片，靠留白和悬停的底色分开 */
+
+/* 一个都没有时顶栏里什么也不放，高度照留：标题的位置和别的页一样，加了第一个也不跳 */
+.totp-bar {
+  min-height: calc(var(--bar-h) + 44px);
+}
+
+/* ── 列表 ── */
+.totp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* 悬停的底色往两边多出 12，圆和字正好跟标题左边对齐 */
+  margin: -8px -12px 0;
+}
+.totp-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 64px;
+  padding: 0 12px;
+  border-radius: var(--cn-radius-card);
+}
+.totp-row:hover,
+.totp-row:has([data-state='open']) {
+  background: var(--cn-bg-hover);
+}
+.totp-row__logo {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--cn-control);
+  color: var(--cn-label-secondary);
+  font: 600 15px/1 var(--cn-font-sans);
+}
+.totp-row__main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+}
+/* 点得到的是整行，不只是名字 */
+.totp-row__main::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: var(--cn-radius-card);
+}
+.totp-row__main:focus-visible {
+  outline: none;
+}
+.totp-row__main:focus-visible::after {
+  box-shadow: inset 0 0 0 2px var(--cn-accent);
+}
+.totp-row__main:active::after {
+  background: var(--cn-bg-hover);
+}
+.totp-row__name {
+  font: 500 14px/20px var(--cn-font-sans);
+  color: var(--cn-label);
+}
+.totp-row__account {
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+/* 眼睛和更多：指针、键盘到了这一行才出来。放在验证码左边，右边的数字和环一直对齐页面的边 */
+.totp-row__tools {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--cn-duration-fast);
+}
+.totp-row:is(:hover, :focus-within) .totp-row__tools,
+.totp-row__tools:has([data-state='open']) {
+  opacity: 1;
+}
+/* 没有鼠标的（触屏）看不到悬停：一直在 */
+@media (hover: none) {
+  .totp-row__tools {
+    opacity: 1;
+  }
+}
+/* 数字一样宽（tabular-nums），一个一格：换下一个码、点开盖上，左右的东西都不挪 */
+.totp-digits {
+  --step: calc(1ch + 0.04em);
+  flex: none;
+  /* 位数 × 一格，中间空半格 */
+  width: calc(var(--n, 6) * var(--step) + 0.5ch);
+  /* 高度也写死成一行字高：盖着时里面没有字，不写的话矮一截 */
+  height: 28px;
+  display: flex;
+  justify-content: space-between;
+  font: 500 22px/28px var(--cn-font-sans);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  color: var(--cn-label);
+  transition: color 200ms;
+}
+/* 盖着的星号（CodeStar，和输入框旁边的小条同一种）：一个占一格，正对着数字的位置 */
+.totp-digits[data-covered] {
+  color: var(--cn-label-tertiary);
+}
+.totp-digits[data-covered] > span {
+  display: flex;
+  align-items: center;
+}
+.totp-digits i {
+  display: grid;
+  place-items: center;
+  width: var(--step);
+}
+.totp-digits svg {
+  width: 0.594em;
+  height: 0.594em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+/* 快换了：数字变淡，这时候抄多半来不及 */
+[data-ending] > .totp-digits:not([data-covered]) {
+  color: var(--cn-label-tertiary);
+}
+.totp-ring {
+  flex: none;
+  transform: rotate(-90deg);
+  fill: none;
+  stroke-width: 1.75;
+  stroke: var(--cn-control-hover);
+}
+/* 周长 2π×7 = 43.98。从头顶开始，逆着时针收短 */
+.totp-ring circle + circle {
+  stroke: var(--cn-label-tertiary);
+  stroke-linecap: round;
+  stroke-dasharray: 43.98;
+  stroke-dashoffset: calc(-43.98px * (1 - var(--left, 1)));
+}
+.totp-row__next {
+  position: relative;
+  z-index: 1;
+}
+.totp-row__locked {
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+/* 打不开的：名字也只淡到次要文字那一档，用户要靠它知道该去哪几个网站重新绑定 */
+.totp-row[data-locked] .totp-row__logo {
+  opacity: 0.5;
+}
+.totp-row[data-locked] .totp-row__name {
+  color: var(--cn-label-secondary);
+}
+
+/* 有打不开的：一块浅灰底写在列表上面 */
+.totp-alert {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 20px;
+  padding: 12px 16px;
+  border-radius: var(--cn-radius-card);
+  background: var(--cn-bg-grouped);
+}
+.totp-alert p {
+  flex: 1;
+  margin: 0;
+  font: var(--cn-text-body);
+  text-wrap: pretty;
+}
+.totp-alert .cn-btn {
+  flex: none;
+  background: var(--cn-control-on-grouped);
+}
+/* 还没备份：列表底下一句灰字，不抢眼，但一直在 */
+.totp-remind {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin: 20px 0 0;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.totp-remind button {
+  border-radius: 4px;
+  font: inherit;
+  color: var(--cn-accent);
+}
+.totp-remind button:hover {
+  text-decoration: underline;
+}
+.totp-empty__actions {
+  flex-direction: column;
+}
+.totp-empty__actions > span {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.totp-empty__actions .cn-btn--ghost {
+  color: var(--cn-label-secondary);
+}
+
+/* ── 最近删除 ── */
+.totp-trash {
+  margin-top: 28px;
+}
+.totp-trash .set-more__head {
+  gap: 6px;
+}
+.totp-trash__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+}
+.totp-trash__name {
+  flex: 1;
+  min-width: 0;
+  font: var(--cn-text-body);
+}
+.totp-trash__name span {
+  margin-left: 10px;
+  color: var(--cn-label-secondary);
+}
+.totp-trash__days {
+  flex: none;
+  margin-right: 8px;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.totp-trash__purge.cn-btn--secondary {
+  color: var(--cn-red-on-control);
+}
+
+/* ── 弹窗 ── 样子用设置里那种（.set-dialog），窄一点 */
+.cn-dialog.totp-dialog {
+  width: min(500px, calc(100vw - 48px));
+}
+.totp-dialog__form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.totp-dialog .svc-intro {
+  margin-bottom: 12px;
+  text-wrap: pretty;
+}
+.totp-note {
+  margin: 14px 0 0;
+  font: var(--cn-text-footnote);
+  color: var(--cn-label-secondary);
+  text-wrap: pretty;
+}
+.totp-dialog .set-more__head {
+  margin-top: 6px;
+}
+.totp-secret {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+.totp-secret input {
+  padding-right: 28px;
+}
+.totp-secret .cn-icon-btn {
+  position: absolute;
+  right: 3px;
+  top: 3px;
+}
+/* 网站：一个个小块，后面接着打下一个。多了自己换行 */
+.totp-sites {
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  height: auto;
+  min-height: var(--cn-field-height);
+  padding: 4px 12px;
+  cursor: text;
+}
+.totp-sites:has(.totp-site) {
+  padding-left: 5px;
+}
+.totp-sites input {
+  height: 26px;
+  min-width: 96px;
+}
+.totp-site {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 26px;
+  padding-left: 9px;
+  border-radius: 7px;
+  background: var(--cn-bg-elevated);
+  font: var(--cn-text-callout);
+}
+[data-theme='dark'] .totp-site {
+  background: var(--cn-control-hover);
+}
+.totp-sites:focus-within .totp-site {
+  background: var(--cn-control);
+}
+.totp-site button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 26px;
+  border-radius: 7px;
+  color: var(--cn-label-secondary);
+}
+.totp-site button:hover {
+  color: var(--cn-label);
+}
+.totp-file {
+  font: var(--cn-text-body);
+  color: var(--cn-label-secondary);
+}
+
+/* 一张码里有好几个：勾选要哪些 */
+.totp-picks {
+  margin: 0 -10px;
+}
+.totp-pick {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 40px;
+  padding: 0 10px;
+  border-radius: var(--cn-radius-control);
+  text-align: left;
+}
+.totp-pick:hover:not(:disabled) {
+  background: var(--cn-bg-hover);
+}
+.totp-pick:focus-visible {
+  outline: 2px solid var(--cn-accent);
+  outline-offset: -2px;
+}
+.totp-pick:disabled {
+  color: var(--cn-label-secondary);
+}
+.totp-pick.is-on .svc-model__box {
+  background: var(--cn-accent-solid);
+  color: var(--cn-label-on-accent);
+  box-shadow: none;
+}
+.totp-pick:disabled .svc-model__box {
+  opacity: 0.4;
+}
+.totp-pick__name {
+  flex: 0 1 auto;
+  font: 500 14px/20px var(--cn-font-sans);
+}
+.totp-pick__account {
+  flex: 1 1 0;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.totp-pick__state {
+  flex: none;
+  margin-left: auto;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.totp-skipped {
+  margin-top: 14px;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.totp-skipped__title {
+  margin-bottom: 4px;
+  color: var(--cn-label);
+}
+.totp-skipped p {
+  margin: 2px 0;
+  overflow-wrap: anywhere;
+}
+
+/* 刚加好的那一个：网站正等着填 */
+.totp-first {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 14px 0 10px;
+}
+.totp-first__code {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  /* 右边多一个环，数字还在正中间 */
+  padding-left: 36px;
+}
+.totp-first__code:not(:has(.totp-ring)) {
+  padding-left: 0;
+}
+.totp-first .totp-digits {
+  height: 48px;
+  font-size: 36px;
+  line-height: 48px;
+}
+.totp-first__hint {
+  margin: 0 0 14px;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+
+/* ── 从图片里认 ── 拖着图片时整页盖住，样子用识字记录页那种（ocrBatch.css） */
+/* 正在认：不是在等用户松手了，去掉虚线框，只留一个转圈和一句话。盖着时底下的不能点：看不见，点到哪个算哪个 */
+.totp-drop[data-reading] {
+  color: var(--cn-label-secondary);
+  pointer-events: auto;
+}
+.totp-drop[data-reading]::before {
+  border-color: transparent;
+  background: none;
+}
+/* 选的、粘贴的：多半一眨眼就认完了，慢了才盖上来 */
+.totp-drop[data-late] {
+  animation-delay: 250ms;
+  animation-fill-mode: backwards;
+}
+/* 确认框开着时盖在它上面：没有顶栏要让 */
+.totp-dialog .totp-drop {
+  padding: 24px;
+  background: var(--cn-bg-elevated);
+}
+.totp-dialog .totp-drop::before {
+  inset: 12px;
+  border-radius: 12px;
+}
+.totp-failed {
+  margin: 0 0 12px;
+}
+/* 少了哪张：漏看了就少几个账号，用正文的颜色 */
+.totp-dialog .totp-lacking {
+  white-space: pre-line;
+  color: var(--cn-label);
+}

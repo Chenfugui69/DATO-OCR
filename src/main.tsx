@@ -33,6 +33,7 @@ const views: [match: (label: string) => boolean, name: string, load: () => Promi
   [(l) => l === 'recedit', 'recedit', () => import('@/views/record-edit/RecordEditView')],
   [(l) => l === 'translate', 'translate', () => import('@/views/translate/TranslatePopup')],
   [(l) => l === 'selbtn', 'selbtn', () => import('@/views/translate/SelectionButton')],
+  [(l) => l === 'codehint', 'codehint', () => import('@/views/code-hint/CodeHintView')],
   [(l) => l === 'ai', 'ai', () => import('@/views/ai/AiView')],
   [() => true, 'main', () => import('@/views/main/MainView')],
 ];
@@ -43,9 +44,16 @@ const views: [match: (label: string) => boolean, name: string, load: () => Promi
  */
 function bailOutOverlay() {
   const monitorId = Number(windowLabel().replace('capture-', ''));
-  void capture
-    .sessionInfo(monitorId)
-    .then((info) => (info ? capture.cancel(info.sessionId) : undefined))
+  const end = async () => {
+    // 收两次：录制中开的截图收掉之后，底下那次录制也是这个页面画的，工具条没了、重新加载后还会盖上压暗层，
+    // 一起收（后端会停下录制、保存录到的）
+    for (let i = 0; i < 2; i++) {
+      const info = await capture.sessionInfo(monitorId);
+      if (!info) return;
+      await capture.cancel(info.sessionId);
+    }
+  };
+  void end()
     .catch(() => undefined)
     .finally(() => void capture.strayOverlay().catch(() => undefined));
 }

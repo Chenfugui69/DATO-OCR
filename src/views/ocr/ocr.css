@@ -1,7 +1,7 @@
-/* 识字窗口。有 Mica 时窗口底透明，没有时用不透明窗口底色。 */
-html[data-view='ocr'][data-glass='off'] body,
-html[data-view='editor'][data-glass='off'] body {
-  background: var(--cn-bg-window);
+/* 识字窗口、编辑窗口的底是实底白色，不透毛玻璃（data-glass 开或关都一样）：两个平台透出来的颜色对不齐 */
+html[data-view='ocr'] body,
+html[data-view='editor'] body {
+  background: var(--cn-bg-base);
 }
 
 .ocr-root {
@@ -10,21 +10,23 @@ html[data-view='editor'][data-glass='off'] body {
   flex-direction: column;
 }
 .ocr-info {
-  font: var(--cn-text-footnote);
+  font: var(--cn-text-callout);
   color: var(--cn-label-secondary);
-  margin-right: var(--cn-space-2);
+  margin-right: var(--cn-space-1);
 }
 .ocr-empty {
   flex: 1;
   display: grid;
   place-items: center;
 }
+/* 三列靠底色分开，不描边：图片、AI 各一块灰底，中间的文字直接写在白底上。
+   左右的 16 和 OcrView 里的 BODY_PAD 是同一个数，要改一起改 */
 .ocr-body {
   flex: 1;
   min-height: 0;
   display: grid;
   grid-template-rows: minmax(0, 1fr);
-  padding: 0 var(--cn-space-3) var(--cn-space-3);
+  padding: 0 var(--cn-space-4);
   /* 开 AI 列时窗口还没变宽的那一下，这一列排在窗口外面 */
   overflow: hidden;
 }
@@ -67,13 +69,9 @@ html[data-view='editor'][data-glass='off'] body {
 .ocr-image {
   position: relative;
   min-width: 0;
-  border-radius: var(--cn-radius-lg);
+  border-radius: var(--cn-radius-card);
   overflow: hidden;
-  background: repeating-conic-gradient(var(--cn-fill-quaternary) 0% 25%, transparent 0% 50%) 50% / 16px 16px;
-  box-shadow: 0 0 0 0.5px var(--cn-separator);
-}
-[data-glass='on'] .ocr-image {
-  background-color: var(--cn-mica-content);
+  background: var(--cn-bg-grouped);
 }
 /* 列 / 行之间的拖动条：平时只是一道短短的细线，悬停或拖动时变成一根胶囊把手 */
 .ocr-splitter {
@@ -89,7 +87,7 @@ html[data-view='editor'][data-glass='off'] body {
   width: 2px;
   height: 32px;
   border-radius: 2px;
-  background: var(--cn-separator);
+  background: var(--cn-control-hover);
   transform: translate(-50%, -50%);
   transition: background-color 120ms, height 160ms var(--cn-ease-out), width 160ms var(--cn-ease-out);
 }
@@ -124,29 +122,28 @@ html[data-view='editor'][data-glass='off'] body {
 .ocr-translate {
   min-height: 0;
   overflow: auto;
-  border-radius: var(--cn-radius-lg);
-  background: var(--cn-bg-elevated);
-  box-shadow: 0 0 0 0.5px var(--cn-separator);
 }
-[data-glass='on'] .ocr-text,
-[data-glass='on'] .ocr-translate {
-  background: var(--cn-mica-content);
-}
+/* 左边所有的字（正文、表格、翻译）都从这一列往里 16 的地方开始 */
 .ocr-text {
-  padding: var(--cn-space-2);
+  padding: 0 0 var(--cn-space-2) var(--cn-space-1);
 }
 .ocr-text__loading {
-  padding: var(--cn-space-3);
+  padding: 14px var(--cn-space-3);
   display: flex;
   flex-direction: column;
-  gap: var(--cn-space-6);
+  gap: var(--cn-space-8);
 }
+/* 识别失败、没认出字：说明放在这一列正中，不贴着顶 */
+.ocr-text > .cn-empty,
+.ocr-struct > .cn-empty {
+  min-height: 100%;
+}
+/* 正文是主角：比别处的字大一号，行距放开 */
 .ocr-para {
-  padding: 6px 8px;
-  margin-bottom: 2px;
-  border-radius: var(--cn-radius-sm);
-  font: var(--cn-text-body);
-  line-height: 20px;
+  padding: 5px var(--cn-space-3);
+  margin-bottom: 4px;
+  border-radius: var(--cn-radius-control);
+  font: 400 15px/26px var(--cn-font-sans);
   white-space: pre-wrap;
   word-break: break-word;
   outline: none;
@@ -162,35 +159,102 @@ html[data-view='editor'][data-glass='off'] body {
   outline: none;
   cursor: text;
 }
+/* 翻译区就写在正文下面，白底上只有译文一块块是灰的；左边和正文的字对齐 */
+.ocr-translate .tr-box {
+  padding: var(--cn-space-2) 0 0 var(--cn-space-4);
+}
+.ocr-translate .tr-card {
+  padding: 8px 8px 12px 14px;
+  border-radius: var(--cn-radius-card);
+  background: var(--cn-bg-grouped);
+}
+.ocr-translate .tr-card[data-collapsed] {
+  padding-bottom: 8px;
+}
+.ocr-translate .tr-card__name {
+  font: 500 13px/18px var(--cn-font-sans);
+}
+.ocr-translate .tr-card__peek {
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.ocr-translate .tr-card__chev {
+  color: var(--cn-label-secondary);
+}
+.ocr-translate .tr-card__head:hover .tr-card__chev {
+  color: var(--cn-label);
+}
+/* 标题行能用 Tab 走到、回车折叠：以前焦点只让箭头深一点点，看不出停在哪张卡片上 */
+.ocr-translate .tr-card__head {
+  border-radius: var(--cn-radius-sm);
+}
+.ocr-translate .tr-card__head:focus-visible {
+  outline: var(--cn-focus-width) solid var(--cn-accent);
+  outline-offset: 2px;
+}
+.ocr-translate .tr-card__body {
+  margin-top: 4px;
+  padding-right: 6px;
+  line-height: 1.6;
+}
+/* 只显示一个翻译源时底下那行：来源靠左，朗读和复制靠右 */
+.ocr-translate .tr-box__result {
+  line-height: 1.6;
+}
+.ocr-translate .tr-box__foot {
+  gap: var(--cn-space-1);
+}
+.ocr-translate .tr-box__foot > .cn-icon-btn {
+  margin-left: auto;
+}
+/* AI 列是一整块灰底，对话里的气泡、输入框跟着换成白的（ai.css） */
+.ocr-ai {
+  overflow: hidden;
+  border-radius: var(--cn-radius-card);
+  background: var(--cn-bg-grouped);
+}
 .ocr-scanning {
   position: absolute;
-  left: 50%;
-  bottom: var(--cn-space-4);
-  transform: translateX(-50%);
+  left: var(--cn-space-3);
+  bottom: var(--cn-space-3);
   display: flex;
   align-items: center;
   gap: var(--cn-space-2);
-  padding: 6px 14px;
+  height: 34px;
+  padding: 0 14px 0 10px;
   border-radius: var(--cn-radius-full);
-  background: var(--cn-glass-bg-thick);
-  backdrop-filter: blur(20px);
-  box-shadow: var(--cn-shadow-md);
+  background: var(--cn-bg-elevated);
+  box-shadow: var(--cn-shadow-thumb), 0 0 0 0.5px var(--cn-edge);
   font: var(--cn-text-callout);
 }
+/* 工具区不画线，靠上下留白和正文分开。窄窗口或文案长时，右边两个开关整个换到第二行，不挤在一起 */
 .ocr-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--cn-space-2);
-  height: 52px;
-  padding: 0 var(--cn-space-4);
+  gap: 10px var(--cn-space-2);
+  /* 主按钮比别的高 2：表格 / 公式出来时它变成普通按钮，定住高度，上面的图才不会跟着跳一下 */
+  min-height: 66px;
+  padding: 14px var(--cn-space-4) var(--cn-space-4);
   flex: none;
+}
+.ocr-foot__chev {
+  margin-right: -4px;
+  color: var(--cn-label-secondary);
+}
+.ocr-foot__toggles {
+  display: flex;
+  align-items: center;
+  gap: var(--cn-space-4);
+  margin-left: auto;
 }
 .ocr-toggle {
   display: flex;
   align-items: center;
   gap: var(--cn-space-2);
-  font: var(--cn-text-body);
+  font: var(--cn-text-callout);
   color: var(--cn-label-secondary);
+  white-space: nowrap;
 }
 
 /* ── 图片查看器 ── */
@@ -203,35 +267,33 @@ html[data-view='editor'][data-glass='off'] body {
 .viewer:active {
   cursor: grabbing;
 }
-/* 右下角的缩放按钮 */
+/* 右下角的缩放按钮：一颗浮在图上的胶囊 */
 .viewer__zoom {
   position: absolute;
-  right: 10px;
-  bottom: 10px;
+  right: var(--cn-space-3);
+  bottom: var(--cn-space-3);
   display: flex;
   align-items: center;
-  gap: 1px;
   padding: 3px;
-  border-radius: 9px;
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-bg-elevated);
+  box-shadow: var(--cn-shadow-thumb), 0 0 0 0.5px var(--cn-edge);
   cursor: default;
-  box-shadow:
-    0 2px 10px rgba(0, 0, 0, 0.14),
-    0 0 0 0.5px rgba(0, 0, 0, 0.18);
 }
 .viewer__zoom button {
   display: grid;
   place-items: center;
-  min-width: 26px;
-  height: 24px;
-  border-radius: 6px;
+  min-width: 28px;
+  height: 28px;
+  border-radius: var(--cn-radius-full);
   color: var(--cn-label);
 }
 .viewer__zoom button:hover {
-  background: var(--cn-bg-hover);
+  background: var(--cn-control);
 }
 .viewer__percent {
-  min-width: 44px !important;
-  font: 500 11.5px/24px var(--cn-font-sans);
+  min-width: 46px !important;
+  font: 500 12px/28px var(--cn-font-sans);
 }
 .viewer__stage {
   position: absolute;
@@ -240,7 +302,7 @@ html[data-view='editor'][data-glass='off'] body {
 }
 .viewer__stage img {
   display: block;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--cn-shadow-thumb);
 }
 .viewer__boxes {
   position: absolute;
@@ -255,7 +317,7 @@ html[data-view='editor'][data-glass='off'] body {
 }
 .viewer__box:hover,
 .viewer__box--active {
-  fill: rgba(0, 122, 255, 0.12);
+  fill: color-mix(in srgb, var(--cn-accent) 14%, transparent);
   stroke: var(--cn-accent);
 }
 
@@ -284,6 +346,10 @@ html[data-view='editor'][data-glass='off'] body {
 }
 .tr-box__langs > button {
   flex: none;
+}
+/* 两种语言左右排，对调的箭头也横过来 */
+.tr-box__langs > .cn-icon-btn svg {
+  rotate: 90deg;
 }
 .tr-box__result {
   flex: 1;
@@ -362,20 +428,76 @@ html[data-view='editor'][data-glass='off'] body {
 .tr-card[data-collapsed] .tr-card__body {
   margin-top: 0;
 }
-/* 译文出来的那一下：从略模糊、偏下一点浮上来 */
+/* 译文出来的那一下：从偏下一点浮上来。以前还带一点模糊：四张卡一起出来时四块字都要离屏糊一遍，
+   这是整个面板里最费显卡的一下，看着却和不糊差不多 */
 .tr-reveal {
-  animation: tr-reveal 320ms var(--cn-ease-out) both;
+  animation: tr-reveal 220ms var(--cn-ease-out) both;
+  transition: opacity 120ms var(--cn-ease-out);
+}
+/* 又换了一段原文：旧译文先变淡，等新的来了再换掉 */
+.tr-reveal[data-stale] {
+  opacity: 0.45;
 }
 @keyframes tr-reveal {
   from {
     opacity: 0;
     transform: translateY(4px);
-    filter: blur(3px);
   }
+}
+/* 换掉的是一段已经变淡的旧译文：从同样淡的地方接着变清楚，中间不空一下 */
+.tr-reveal[data-swap] {
+  animation-name: tr-swap;
+}
+@keyframes tr-swap {
+  from {
+    opacity: 0.45;
+    transform: translateY(2px);
+  }
+}
+/* 等译文时的占位：每条正好一行译文那么高（跟着这张卡片的字号、行高走），结果出来时卡片基本不变高 */
+.tr-wait {
+  --tr-bar: var(--cn-fill-tertiary);
+  animation: cn-skeleton 1.4s ease-in-out infinite;
+}
+.tr-wait > i {
+  display: flex;
+  align-items: center;
+  /* 老一点的系统（macOS 13 早期的 WebKit）不认 lh */
+  height: 1.5em;
+  height: 1lh;
+}
+.tr-wait > i::before {
+  content: '';
+  width: 100%;
+  height: 0.72em;
+  border-radius: 0.36em;
+  background: var(--tr-bar);
+}
+/* 刚失败过的源再等一次时只占标题一行：名字后面一小条 */
+.tr-wait__line {
+  display: block;
+  width: 56px;
+  height: 0.72em;
+  border-radius: 0.36em;
+  background: var(--tr-bar, var(--cn-fill-tertiary));
+  animation: cn-skeleton 1.4s ease-in-out infinite;
+}
+/* 等得久了（多半是 AI 在翻长文）：名字后面轻轻浮出一句「还在翻译」 */
+.tr-slow {
+  display: inline-block;
+  animation: tr-reveal 320ms var(--cn-ease-out) both;
+}
+/* 折着的里面还留着占位（TranslateBox 里有说明），看不见，别让它一直闪 */
+.tr-card[data-failed] .tr-wait {
+  animation: none;
+}
+/* 没翻出来的：标题一行，原因写在名字后面，读完整要展开 */
+.tr-card[data-failed] .tr-card__peek {
+  flex: 1 1 0;
 }
 /* 复制成功：图标换成对勾，弹一下 */
 .tr-card__copied {
-  color: var(--cn-green, #34c759) !important;
+  color: var(--cn-accent) !important;
   animation: tr-copied 320ms var(--cn-ease-out);
 }
 @keyframes tr-copied {
@@ -391,6 +513,7 @@ html[data-view='editor'][data-glass='off'] body {
   .tr-card,
   .tr-reveal,
   .tr-card__copied,
+  .tr-slow,
   .tr-card[data-collapsed] .tr-card__peek {
     animation: none;
   }
@@ -437,6 +560,14 @@ html[data-view='editor'][data-glass='off'] body {
   gap: 2px;
   flex: none;
 }
+/* 等新译文的那一小会儿复制按钮不能点：慢慢变淡，新译文来得快时几乎看不出变过，不是闪一下 */
+.tr-card__tools .cn-icon-btn {
+  transition:
+    background-color var(--cn-duration-fast) var(--cn-ease-out),
+    color var(--cn-duration-fast),
+    transform 60ms var(--cn-ease-out),
+    opacity 160ms var(--cn-ease-out);
+}
 .tr-card[data-collapsed] {
   padding-bottom: 6px;
 }
@@ -446,11 +577,11 @@ html[data-view='editor'][data-glass='off'] body {
   color: var(--cn-label-secondary);
 }
 .tr-card__badge {
-  padding: 0 5px;
+  padding: 0 7px;
   border-radius: var(--cn-radius-full);
-  background: var(--cn-accent);
-  color: #fff;
-  font: 500 10px/15px var(--cn-font-sans);
+  background: var(--cn-accent-subtle);
+  color: var(--cn-accent-on-subtle);
+  font: 500 12px/18px var(--cn-font-sans);
 }
 .tr-box__spacer {
   flex: 1;

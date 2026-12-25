@@ -8,6 +8,7 @@
 
 mod app_colors;
 pub mod ghost;
+mod one_by_one;
 pub mod panel;
 pub mod peek;
 pub mod preview;
@@ -274,6 +275,65 @@ pub fn write_own(app: &AppHandle, payload: &ClipboardPayload, touch: Option<i64>
     result
 }
 
+/// 写收到的验证码（短信、邮件）：自己的历史照常记（`touch` 是已经存好的那条），
+/// 但标上让别的剪贴板工具别记、不经系统的云剪贴板传走
+pub fn write_code(app: &AppHandle, payload: &ClipboardPayload, touch: Option<i64>) -> AppResult<()> {
+    let token = begin_range(app);
+    let result = platform::clipboard_write_secret(payload);
+    finish_ignore(app, token, touch);
+    result
+}
+
+/// 写两步验证码、框住了两步验证二维码的图：能粘贴，但自己的历史不记，也标上让别的剪贴板工具别记、
+/// 不经系统的云剪贴板传走（见 `platform::clipboard_write_secret`）
+pub fn write_secret(app: &AppHandle, payload: &ClipboardPayload) -> AppResult<()> {
+    let _ignore = IgnoreGuard::begin(app);
+    platform::clipboard_write_secret(payload)
+}
+
+/// 把自己写进去的东西清掉（复制的验证码过期了）。清空也算一次变化，同样不进历史
+pub fn clear_own(app: &AppHandle) {
+    let _ignore = IgnoreGuard::begin(app);
+    if let Err(err) = platform::clipboard_clear() {
+        tracing::debug!("清空剪贴板失败：{err}");
+    }
+}
+
+/// 两步验证的密钥不进历史（不进历史也就不会同步、不会被 MCP 和手机网页读到）：
+/// 我们自己标过的、整段文字里夹着密钥的、自己截的图里有两步验证二维码的
+fn keep_out(app: &AppHandle, snap: &ClipboardSnapshot) -> bool {
+    if snap.own_secret {
+        return true;
+    }
+    // 字面上只是「点这里」、链接里才是密钥的，在 HTML、RTF 里
+    if [&snap.text, &snap.html, &snap.rtf].into_iter().flatten().any(|t| crate::totp::uri::contains_secret(t)) {
+        tracing::info!("复制的文字里有两步验证的密钥，不记");
+        return true;
+    }
+    // 只查自己写的图：截图时来不及知道的（没扫完就按了复制、关了自动扫码）、从贴图和编辑窗口复制的。
+    // 别的程序复制来的图不扫，免得每复制一张照片都要多花力气
+    let Some(image) = snap.image.as_ref().filter(|_| platform::is_own_image(snap.sequence)) else {
+        return false;
+    };
+    if !crate::totp::guard::has_secret(image) {
+        return false;
+    }
+    tracing::info!("自己写的图里有两步验证的二维码，不记");
+    // 剪贴板里还是这张的话，补上「别记」的标记
+    if platform::clipboard_sequence() == snap.sequence {
+        let payload = ClipboardPayload::Image {
+            image: image.clone(),
+            png: snap.image_png.clone(),
+            scale: snap.image_scale.max(1.0),
+        };
+        if let Err(err) = write_secret(app, &payload) {
+            tracing::warn!("给剪贴板里的图补标记失败：{err}");
+        }
+    }
+    crate::totp::guard::tell_kept_out(app);
+    true
+}
+
 /// 模拟 Ctrl+C / 恢复备份这类"拿不到确切写入时机"的操作：开始前 `begin`（入库线程遇到新
 /// 变化会等待），操作完成后守卫丢掉时把当前序列号记为这段的终点。
 ///
@@ -426,6 +486,9 @@ fn ingest(app: &AppHandle, mut snap: ClipboardSnapshot) -> AppResult<()> {
     let st = state(app);
     let settings = st.settings.read().clipboard.clone();
     if !settings.enabled || snap.is_empty() {
+        return Ok(());
+    }
+    if keep_out(app, &snap) {
         return Ok(());
     }
     // 应用标了"别记"（密码管理器）：按设置不记 / 记成隐藏内容 / 照常记
@@ -670,6 +733,9 @@ fn trim_sms(text: &str) -> String {
 
 /// 别处交给 DATO OCR 的一段文字（AI 工具经 MCP 存进来的）进历史：按内容去重，返回记录 ID。
 pub(crate) fn store_external_text(app: &AppHandle, text: &str, source: &str) -> AppResult<i64> {
+    if crate::totp::uri::contains_secret(text) {
+        return Err(crate::error::AppError::msg("里面有两步验证的密钥，不能存进剪贴板历史"));
+    }
     let st = state(app);
     let hash = sha(text.replace("\r\n", "\n").as_bytes());
     if let Some(id) = st.db.with(|c| repo::find_duplicate(c, &hash))? {
@@ -1144,8 +1210,9 @@ pub fn payload_of_many(app: &AppHandle, ids: &[i64], plain: bool) -> AppResult<C
 
 /// 多选粘贴：几条按列表顺序分成几段，一段一段粘。文字和图片 / 文件混在一起时一份剪贴板装不下
 /// （合成文件列表的话文字就丢了，多数程序也只认一种格式），所以挨着的文字合成一段、图片和文件各自一段。
-/// 只有文字、或者只有图片文件时还是合成一份（`payload_of_many`），一次粘完
-pub fn paste_runs(app: &AppHandle, ids: &[i64]) -> AppResult<Vec<ClipboardPayload>> {
+/// 只有文字、或者只有图片文件时还是合成一份（`payload_of_many`），一次粘完。
+/// 对方一次只收一个文件的不走这里，见 `one_by_one`
+pub fn paste_runs(app: &AppHandle, ids: &[i64], plain: bool) -> AppResult<Vec<ClipboardPayload>> {
     let st = state(app);
     let kinds = st.db.with(|c| {
         ids.iter()
@@ -1155,11 +1222,11 @@ pub fn paste_runs(app: &AppHandle, ids: &[i64]) -> AppResult<Vec<ClipboardPayloa
     let is_text = |k: &str| k != "image" && k != "files";
     let mixed = kinds.iter().any(|k| is_text(k)) && kinds.iter().any(|k| !is_text(k));
     if !mixed {
-        return Ok(vec![payload_of_many(app, ids, false)?]);
+        return Ok(vec![payload_of_many(app, ids, plain)?]);
     }
     let mut runs: Vec<ClipboardPayload> = Vec::new();
     for (id, kind) in ids.iter().zip(&kinds) {
-        let payload = payload_of(app, *id, false)?;
+        let payload = payload_of(app, *id, plain)?;
         if is_text(kind) {
             if let (Some(ClipboardPayload::Text { text: prev, html, rtf }), ClipboardPayload::Text { text, .. }) =
                 (runs.last_mut(), &payload)

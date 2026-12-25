@@ -231,7 +231,7 @@ const releaseMd = [
   `- **Windows 绿色版**：下载 \`DATO-OCR_${version}_x64-portable.zip\`，解压后打开 \`DATO OCR.exe\`，设置和历史都放在旁边的 data 文件夹里`,
   `- **macOS（Apple 芯片）**：下载 \`DATO-OCR_${version}_macos-arm64.dmg\`，把 DATO OCR 拖进「应用程序」`,
   '',
-  '已经装了旧版的，打开「设置 → 更新」检查更新就能直接升级。',
+  '已经装了旧版的，打开「设置 → 更新和关于」检查更新就能直接升级。',
   '',
 ].join('\n');
 

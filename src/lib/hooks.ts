@@ -53,3 +53,32 @@ export function useThrottled<T>(value: T, ms: number): T {
 
 /** 内容类的更新最多这么勤（毫秒）。略小于 60Hz 的一帧，60Hz 的屏上每帧都放行 */
 export const CONTENT_INTERVAL = 15;
+
+/**
+ * 按 Esc 收起整个窗口（划词面板、输入翻译）。下拉框开着时这一下归它：先收下拉框，再按一次才轮到 `onEscape`。
+ *
+ * 下拉框开没开要在捕获阶段看：它自己也听 Esc、一收到就把菜单拆掉，等冒泡到 window 时已经看不出它刚才开着。
+ * 收窗口留到冒泡时，里面的输入框还能自己拦下 Esc（改划词原文时只退出编辑）。
+ * 按住不放只算第一下，不然下拉框刚收，自动重复的下一下就把窗口也收了。
+ */
+export function useEscape(onEscape: () => void): void {
+  useEffect(() => {
+    let forMenu: KeyboardEvent | null = null;
+    const onCapture = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && document.querySelector('[role="listbox"]')) forMenu = e;
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.repeat || e === forMenu) return;
+      // 输入法正开着：这一下是取消还没上屏的拼音，不是要收窗口（229 见 lib/platform.ts 的 isImeEnter）
+      if (e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      onEscape();
+    };
+    window.addEventListener('keydown', onCapture, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onCapture, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onEscape]);
+}

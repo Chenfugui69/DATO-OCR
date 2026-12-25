@@ -1,20 +1,21 @@
-// 首次启动引导：盖在主窗口上的几步卡片（欢迎 → 权限（仅 macOS）→ 核心快捷键 → 完成）。
+// 首次启动引导：铺满主窗口的几步（欢迎 → 权限（仅 macOS）→ 核心快捷键 → 完成）。
+// 左边是话，右边一块淡蓝底放这一步的东西（小插画、权限、快捷键）；换步时标题、按钮都不挪位置。
 // 由 settings.general.onboarded 控制：全新安装是 false；升级上来的老用户后端读配置时就置 true，不打扰。
 // 点"跳过"或"开始使用"都算看过；设置 → 关于里可以把它重新打开。
 
 import './Onboarding.css';
 
 import { useQuery } from '@tanstack/react-query';
-import { Check, Keyboard, ShieldCheck } from 'lucide-react';
-import { useState } from 'react';
+import { Check } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { system } from '@/lib/ipc';
-import { accelLabel } from '@/lib/platform';
 import { useSettingsStore } from '@/lib/settings';
 import type { HotkeyAction, Permissions, Settings } from '@/lib/types';
+import { AppIcon } from '@/ui/AppIcon';
 import { BrandMark } from '@/ui/BrandMark';
-import { Button } from '@/ui/controls';
+import { Button, Kbd } from '@/ui/controls';
 import { notify } from '@/ui/overlays';
 import { TitleBar } from '@/ui/TitleBar';
 
@@ -41,120 +42,153 @@ export function Onboarding({ settings }: { settings: Settings }) {
     update((d) => void (d.general.onboarded = true)).catch(notify.error);
   };
 
+  let title: string;
+  let text: string;
+  let hint: string | null = null;
+  let side: ReactNode;
+  if (step === 'welcome') {
+    title = t('onboarding.welcomeTitle');
+    text = t('onboarding.welcomeBody');
+    side = <WelcomeScene />;
+  } else if (step === 'permissions') {
+    title = t('onboarding.permissionsTitle');
+    text = t('onboarding.permissionsBody');
+    hint = t('onboarding.permissionsHint');
+    side = (
+      <div>
+        {permRows.map((k) => {
+          const name = k === 'screenCapture' ? 'screen' : 'accessibility';
+          return (
+            <div key={k} className="onboarding__perm">
+              <div className="onboarding__perm-title">{t(`settings.permissions.${name}`)}</div>
+              <div className="onboarding__perm-desc">{t(`settings.permissions.${name}Desc`)}</div>
+              {perms.data?.[k] ? (
+                <span className="onboarding__ok">
+                  <Check size={16} strokeWidth={2.5} />
+                  {t('settings.permissions.granted')}
+                </span>
+              ) : (
+                <Button onClick={() => void system.requestPermission(k).catch(notify.error)}>{t('settings.permissions.grant')}</Button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  } else if (step === 'hotkeys') {
+    title = t('onboarding.hotkeysTitle');
+    text = t('onboarding.hotkeysBody');
+    hint = t('onboarding.hotkeysHint');
+    side = (
+      <div>
+        {CORE_HOTKEYS.map((action) => {
+          const accel = settings.hotkeys[action];
+          return (
+            <div key={action} className="onboarding__key">
+              <span>{t(`settings.hotkeys.${action}`)}</span>
+              {accel ? <Kbd keys={accel} /> : <span className="onboarding__none">{t('hotkey.none')}</span>}
+            </div>
+          );
+        })}
+      </div>
+    );
+  } else {
+    title = t('onboarding.doneTitle');
+    text = t('onboarding.doneBody');
+    side = <DoneScene hotkey={settings.hotkeys.capture} />;
+  }
+
   return (
     <div className="onboarding" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
       <TitleBar />
       <div className="onboarding__body">
-        <div className="onboarding__card">
-          <div className="onboarding__dots" aria-hidden>
-            {steps.map((s, i) => (
-              <span key={s} className="onboarding__dot" data-active={i === index} />
-            ))}
+        <div className="onboarding__stage">
+          <div className="onboarding__main">
+            <AppIcon size={52} />
+            {/* 换步时重新入场 */}
+            <div key={step} className="onboarding__step">
+              <h2 id="onboarding-title" className="onboarding__title">
+                {title}
+              </h2>
+              <p className="onboarding__text">{text}</p>
+              {hint && <p className="onboarding__hint">{hint}</p>}
+            </div>
+            <div className="onboarding__actions">
+              {step === 'done' ? (
+                <Button variant="primary" size="lg" onClick={finish}>
+                  {t('onboarding.start')}
+                </Button>
+              ) : (
+                <Button variant="primary" size="lg" onClick={next}>
+                  {t('onboarding.next')}
+                </Button>
+              )}
+              {index > 0 && (
+                <Button variant="ghost" size="lg" onClick={back}>
+                  {t('onboarding.back')}
+                </Button>
+              )}
+              {step !== 'done' && (
+                <Button variant="ghost" size="lg" className="onboarding__skip" onClick={finish}>
+                  {t('onboarding.skip')}
+                </Button>
+              )}
+              <div className="onboarding__dots" aria-hidden>
+                {steps.map((s, i) => (
+                  <span key={s} className="onboarding__dot" data-active={i === index} />
+                ))}
+              </div>
+            </div>
           </div>
-
-          {step === 'welcome' && (
-            <div className="onboarding__step">
-              <span className="onboarding__logo">
-                <BrandMark size={44} />
-              </span>
-              <h2 id="onboarding-title" className="onboarding__title">
-                {t('onboarding.welcomeTitle')}
-              </h2>
-              <p className="onboarding__text">{t('onboarding.welcomeBody')}</p>
+          <div className="onboarding__side">
+            <div key={step} className="onboarding__side-inner">
+              {side}
             </div>
-          )}
-
-          {step === 'permissions' && (
-            <div className="onboarding__step">
-              <span className="onboarding__icon" style={{ '--tile': '#007aff' } as React.CSSProperties}>
-                <ShieldCheck size={24} strokeWidth={2} />
-              </span>
-              <h2 id="onboarding-title" className="onboarding__title">
-                {t('onboarding.permissionsTitle')}
-              </h2>
-              <p className="onboarding__text">{t('onboarding.permissionsBody')}</p>
-              <div className="onboarding__list">
-                {permRows.map((k) => {
-                  const name = k === 'screenCapture' ? 'screen' : 'accessibility';
-                  return (
-                    <div key={k} className="onboarding__row">
-                      <div className="onboarding__row-text">
-                        <div className="onboarding__row-title">{t(`settings.permissions.${name}`)}</div>
-                        <div className="onboarding__row-desc">{t(`settings.permissions.${name}Desc`)}</div>
-                      </div>
-                      {perms.data?.[k] ? (
-                        <span className="onboarding__ok">
-                          <Check size={14} strokeWidth={2} />
-                          {t('settings.permissions.granted')}
-                        </span>
-                      ) : (
-                        <Button size="sm" onClick={() => void system.requestPermission(k).catch(notify.error)}>
-                          {t('settings.permissions.grant')}
-                        </Button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-              <p className="onboarding__hint">{t('onboarding.permissionsHint')}</p>
-            </div>
-          )}
-
-          {step === 'hotkeys' && (
-            <div className="onboarding__step">
-              <span className="onboarding__icon" style={{ '--tile': '#636366' } as React.CSSProperties}>
-                <Keyboard size={24} strokeWidth={2} />
-              </span>
-              <h2 id="onboarding-title" className="onboarding__title">
-                {t('onboarding.hotkeysTitle')}
-              </h2>
-              <p className="onboarding__text">{t('onboarding.hotkeysBody')}</p>
-              <div className="onboarding__list">
-                {CORE_HOTKEYS.map((action) => {
-                  const accel = settings.hotkeys[action];
-                  return (
-                    <div key={action} className="onboarding__row">
-                      <div className="onboarding__row-title">{t(`settings.hotkeys.${action}`)}</div>
-                      {accel ? <kbd className="onboarding__kbd">{accelLabel(accel)}</kbd> : <span className="onboarding__row-desc">{t('hotkey.none')}</span>}
-                    </div>
-                  );
-                })}
-              </div>
-              <p className="onboarding__hint">{t('onboarding.hotkeysHint')}</p>
-            </div>
-          )}
-
-          {step === 'done' && (
-            <div className="onboarding__step">
-              <span className="onboarding__icon" style={{ '--tile': '#34c759' } as React.CSSProperties}>
-                <Check size={24} strokeWidth={2.5} />
-              </span>
-              <h2 id="onboarding-title" className="onboarding__title">
-                {t('onboarding.doneTitle')}
-              </h2>
-              <p className="onboarding__text">{t('onboarding.doneBody')}</p>
-            </div>
-          )}
-
-          <div className="onboarding__actions">
-            {step !== 'done' && (
-              <Button variant="ghost" onClick={finish}>
-                {t('onboarding.skip')}
-              </Button>
-            )}
-            <span className="onboarding__spacer" />
-            {index > 0 && <Button onClick={back}>{t('onboarding.back')}</Button>}
-            {step === 'done' ? (
-              <Button variant="primary" onClick={finish}>
-                {t('onboarding.start')}
-              </Button>
-            ) : (
-              <Button variant="primary" onClick={next}>
-                {t('onboarding.next')}
-              </Button>
-            )}
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** 欢迎页的小插画：一页东西上框出两行字，字就复制好了。只用色块画，不写字，五种语言共用 */
+function WelcomeScene() {
+  const { t } = useTranslation();
+  return (
+    <div className="ob-scene" aria-hidden>
+      <div className="ob-page">
+        <i className="ob-line ob-line--head" />
+        <i className="ob-line" style={{ width: '88%' }} />
+        <i className="ob-line" style={{ width: '64%' }} />
+        <div className="ob-select">
+          <i className="ob-line" />
+          <i className="ob-line" style={{ width: '72%' }} />
+        </div>
+        <i className="ob-line" style={{ width: '94%' }} />
+        <i className="ob-line" style={{ width: '46%' }} />
+      </div>
+      <div className="ob-toast">
+        <Check size={16} strokeWidth={2.5} />
+        {t('ocr.copied')}
+      </div>
+    </div>
+  );
+}
+
+/** 最后一页：软件待在哪儿（macOS 是顶上的菜单栏，Windows 是底下的托盘，位置在样式里按平台换），按什么键叫出来 */
+function DoneScene({ hotkey }: { hotkey: string }) {
+  return (
+    <div className="ob-scene" aria-hidden>
+      <div className="ob-page ob-page--desk">
+        <div className="ob-tray">
+          <i />
+          <i />
+          <span className="ob-tray__logo">
+            <BrandMark size={18} />
+          </span>
+          <i />
+        </div>
+        <div className="ob-keys">{hotkey && <Kbd keys={hotkey} />}</div>
       </div>
     </div>
   );

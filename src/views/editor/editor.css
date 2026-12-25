@@ -1,25 +1,67 @@
+/* 标题栏是白的，下面整块是灰底的画布：图放在画布上，工具条浮在图和画布上面，中间不画线 */
 .ed-root {
   height: 100%;
   display: flex;
   flex-direction: column;
+  background: var(--cn-bg-grouped);
+}
+.ed-root > .cn-titlebar {
+  background: var(--cn-bg-base);
 }
 .ed-scroll {
   position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
-  background: repeating-conic-gradient(var(--cn-fill-quaternary) 0% 25%, transparent 0% 50%) 50% / 16px 16px;
-  box-shadow: inset 0 0.5px 0 var(--cn-separator), inset 0 -0.5px 0 var(--cn-separator);
 }
+/* 图摆在哪、四周留多少都由 EditorView 算好：缩放时要按住鼠标底下那一点，位置得是准数 */
 .ed-stage-wrap {
-  display: flex;
-  justify-content: center;
-  padding: 24px;
+  position: relative;
+}
+/* 能挪图：没拿工具，或者按着空格 */
+.ed-scroll[data-pan] .ed-stage-wrap {
+  cursor: grab;
+}
+.ed-scroll[data-pan] .ed-stage {
+  cursor: inherit;
+}
+.ed-scroll[data-panning],
+.ed-scroll[data-panning] .ed-stage-wrap {
+  cursor: grabbing;
+}
+/* 粗到指针画不下的笔：圆圈自己画，只画在图里面 */
+.ed-rings {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.ed-rings > span {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 50%;
+  border: 1.2px solid #fff;
+  box-shadow:
+    0 0 0 0.8px rgba(0, 0, 0, 0.55),
+    inset 0 0 0 0.8px rgba(0, 0, 0, 0.55);
+}
+/* 放大到百分之几：平时是一小行灰字，鼠标到了才看出是按钮 */
+.ed-zoom {
+  min-width: 52px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--cn-radius-full);
+  font: 500 12px/28px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+}
+.ed-zoom:hover {
+  background: var(--cn-control);
+  color: var(--cn-label);
 }
 .ed-stage {
-  position: relative;
-  flex: none;
-  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.2), 0 0 0 0.5px var(--cn-separator);
+  position: absolute;
+  box-shadow: var(--cn-shadow-thumb);
   background: #fff;
 }
 .ed-stage img {
@@ -38,22 +80,66 @@
 .ed-text-layer > * {
   pointer-events: auto;
 }
+/* 工具条、二级菜单都浮在画布上，画布一直铺到窗口底。工具条两边的空处点得到图 */
 .ed-dock {
-  position: relative;
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 14px;
+  z-index: 2;
   display: flex;
-  flex-direction: column;
+  justify-content: center;
+  pointer-events: none;
+}
+.ed-dock > * {
+  pointer-events: auto;
+}
+/* 窗口窄了换成两行，按钮保持 34px，不整体缩小。position: relative：二级菜单按"按钮离工具条左边多远"来对准 */
+.ed-dock .an-toolbar {
+  position: relative;
+  flex-wrap: wrap;
+  justify-content: center;
+  row-gap: 2px;
+  max-width: 100%;
+  height: auto;
+  min-height: 44px;
+}
+/* 整组整组地换行，不把一组拆在两行里。换行后分隔线正好落在行头行尾，藏起来（留着位置：真去掉的话宽度一变又排回一行，来回跳） */
+.ed-dock .an-cluster {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 10px 12px 12px;
-  flex: none;
+  gap: 1px;
 }
-.ed-dock .an-toolbar,
-.ed-dock .an-subtoolbar {
-  position: static;
+.ed-dock[data-wrapped] .an-toolbar .an-sep,
+.ed-dock[data-sub-wrapped] .an-subtoolbar .an-sep {
+  visibility: hidden;
 }
-[data-glass='on'] .ed-dock .an-toolbar,
-[data-glass='on'] .ed-dock .an-subtoolbar {
-  background: var(--cn-glass-bg-chrome);
+.ed-dock :is(.an-subtoolbar, .an-groupbar) {
+  position: absolute;
+  top: auto;
+  bottom: calc(100% + 8px);
+  flex-wrap: wrap;
+  row-gap: 2px;
+  /* 不写 max-content 的话，靠右的时候只剩右边那点地方可用，会提前换行 */
+  width: max-content;
+  max-width: 100%;
+  height: auto;
+  min-height: 40px;
+}
+.ed-dock .an-subtoolbar .an-group {
+  min-height: 30px;
+}
+/* 三种工具条样式（设置 → 截图）在这里都是一块实底加细边和轻阴影：下面是会滚动的大图，加模糊每滚一下都要重算，会拖慢 */
+.ed-root .ed-dock :is(.an-toolbar, .an-subtoolbar, .an-groupbar) {
+  background: var(--cn-bg-elevated);
+  backdrop-filter: none;
+  border: none;
+  box-shadow:
+    0 0 0 1px var(--cn-edge),
+    var(--cn-shadow-thumb);
+}
+.ed-root .ed-dock :is(.an-toolbar, .an-subtoolbar, .an-groupbar)::before {
+  display: none;
 }
 .ed-main {
   position: relative;

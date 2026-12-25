@@ -1,20 +1,35 @@
-/* 工具条：高 44、圆角 12、玻璃材质，外面一圈细边 + 柔和投影，压在任何截图内容上都分得清。
-   按钮 34×34、圆角 9、图标 18；选中的绘制工具用浅主色底 + 主色图标（不再整块主色，太抢）；
-   完成按钮是主色实心的稍宽胶囊，取消按钮悬停时泛红。 */
+/* 工具条：高 44、圆角 14，外面一圈细边 + 一层淡投影，压在任何截图内容上都分得清。
+   按钮 34×34、图标 18；选中的绘制工具用淡主色底 + 主色图标（不整块主色、也不描边，太抢）；
+   完成按钮是主色实心的稍宽胶囊，取消按钮悬停时泛红。
+
+   阴影用小的那一档（thumb，只晕开 10px）：拖选区时工具条每一帧都跟着挪、阴影要重画，晕得越开越慢；
+   长截图、录制时条就贴在选区外面 8px，大阴影还会晕进选区、被拍进去 */
+.an-toolbar,
+.an-subtoolbar,
+.an-groupbar {
+  border-radius: var(--cn-radius-card);
+  box-shadow:
+    0 0 0 1px var(--cn-edge),
+    var(--cn-shadow-thumb);
+}
+/* 关掉毛玻璃时 base.css 给玻璃面板补的那圈边会占掉里面 1px，这里自己有外沿，不要它 */
+.an-toolbar.cn-glass,
+.an-subtoolbar.cn-glass,
+.an-groupbar.cn-glass {
+  border: 0;
+}
 .an-toolbar {
   display: flex;
   align-items: center;
   gap: 1px;
   height: 44px;
   padding: 5px;
-  border-radius: 12px;
   white-space: nowrap;
   user-select: none;
-  box-shadow:
-    0 10px 30px rgba(0, 0, 0, 0.22),
-    0 2px 6px rgba(0, 0, 0, 0.12),
-    0 0 0 0.5px rgba(0, 0, 0, 0.22),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+}
+/* 工具条上的一组按钮。平时不起作用；编辑窗口里工具条换行时整组一起换（editor.css） */
+.an-cluster {
+  display: contents;
 }
 /* 拖动把手（截图时工具条可以拖走）：一条窄的竖点，按住拖 */
 .an-toolbar__grip {
@@ -24,13 +39,39 @@
   width: 14px;
   height: 34px;
   margin-right: 2px;
-  border-radius: 6px;
+  border-radius: var(--cn-radius-sm);
   color: var(--cn-label-tertiary);
   cursor: grab;
 }
 .an-toolbar__grip:hover {
   color: var(--cn-label-secondary);
   background: var(--cn-bg-hover);
+}
+/* 屏幕放不下整条（竖屏、缩放开得大，见 Toolbar 的 maxWidth）：先收掉间距，还不够就让按钮一起变窄，
+   图标跟着变小，不叠在一起。「取消」「完成」不跟着缩，一直好点 */
+.an-toolbar[data-tight] {
+  gap: 0;
+  padding: 5px 3px;
+}
+.an-toolbar[data-tight] .an-toolbar__grip {
+  width: 10px;
+  margin-right: 0;
+}
+.an-toolbar[data-tight] .an-sep {
+  margin: 0 2px;
+}
+.an-toolbar[data-tight] .an-btn {
+  min-width: 0;
+}
+.an-toolbar[data-tight] .an-btn svg {
+  max-width: calc(100% - 4px);
+}
+.an-toolbar[data-tight] :is(.an-btn--danger, .an-btn--primary) {
+  flex: none;
+}
+.an-toolbar[data-tight] .an-btn--primary {
+  width: 40px;
+  margin-left: 2px;
 }
 html[data-bar-drag],
 html[data-bar-drag] * {
@@ -41,12 +82,28 @@ html[data-bar-drag] * {
   height: 34px;
   display: grid;
   place-items: center;
-  border-radius: 9px;
+  /* 和工具条的圆角同心：条的圆角减去四周 5px 的留白 */
+  border-radius: calc(var(--cn-radius-card) - 5px);
   color: var(--cn-label);
   transition:
     background-color var(--cn-duration-fast) var(--cn-ease-out),
     color var(--cn-duration-fast) var(--cn-ease-out),
     transform 80ms var(--cn-ease-out);
+}
+/* 图标线宽统一成 1.75（和主窗口一样），选中的粗一点。页面上各写各的：绘制工具按实际像素算、
+   录制那几个按画布算，同一条里一半粗一半细。停止按钮是实心方块（线宽 0），不能描 */
+.an-btn svg:not([stroke-width='0']) {
+  stroke-width: 1.75;
+}
+.an-btn--active svg:not([stroke-width='0']) {
+  stroke-width: 2;
+}
+/* 按钮一个挨一个，焦点框画在按钮里面，不压到旁边的 */
+.an-btn:focus-visible,
+.an-groupbar__item:focus-visible,
+.an-size:focus-visible,
+.an-choice:focus-visible {
+  outline-offset: -2px;
 }
 .an-btn:hover:not(:disabled) {
   background: var(--cn-bg-hover);
@@ -56,17 +113,16 @@ html[data-bar-drag] * {
   background: var(--cn-bg-active);
 }
 .an-btn:disabled {
-  opacity: 0.3;
+  opacity: 0.35;
   cursor: not-allowed;
 }
 /* 当前激活的绘制工具（规格 02 §3.6.10） */
 .an-btn--active,
 .an-btn--active:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--cn-accent) 18%, transparent);
-  color: var(--cn-accent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cn-accent) 35%, transparent);
+  background: var(--cn-accent-subtle);
+  color: var(--cn-accent-on-subtle);
 }
-/* 正在做（自动打码在识字）：图标转圈；按钮照样能点（再点一下取消） */
+/* 正在做（自动打码在识字）：图标转圈；按钮照样能点 */
 .an-spin {
   animation: cn-spin 0.9s linear infinite;
 }
@@ -76,45 +132,54 @@ html[data-bar-drag] * {
   }
 }
 .an-btn--danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--cn-red) 16%, transparent);
+  background: color-mix(in srgb, var(--cn-red) 10%, transparent);
   color: var(--cn-red);
 }
-/* 完成按钮：主色实心胶囊 */
+/* 完成按钮：主色实心胶囊，一条里唯一的大块颜色 */
 .an-btn--primary,
 .an-btn--primary:hover:not(:disabled) {
-  width: 44px;
-  margin-left: 2px;
-  background: var(--cn-accent);
+  width: 46px;
+  margin-left: 4px;
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-accent-solid);
   color: var(--cn-label-on-accent);
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--cn-accent) 40%, transparent);
 }
 .an-btn--primary:hover:not(:disabled) {
-  background: var(--cn-accent-hover);
+  background: var(--cn-accent-solid-hover);
+}
+.an-btn--primary:active:not(:disabled) {
+  background: var(--cn-accent-solid-active);
+}
+.an-btn--primary svg:not([stroke-width='0']) {
+  stroke-width: 2.25;
+}
+/* 实底上的焦点框要画在外面才看得见 */
+.an-btn--primary:focus-visible {
+  outline-offset: 2px;
 }
 .an-sep {
   width: 1px;
-  height: 18px;
-  margin: 0 5px;
-  border-radius: 1px;
-  background: var(--cn-separator);
+  height: 16px;
+  margin: 0 6px;
+  background: var(--cn-edge);
   flex: none;
 }
 
-/* 二级工具条：和主工具条同一套样子，矮一点；水平位置对准对应的工具按钮（useToolAnchor） */
 /* 工具条样式（设置 → 截图 → 工具条样式）。截图遮罩里的在 capture.css（按 .cap-root[data-toolbar-style]）。
    磨砂玻璃：编辑窗口里底下的图就在页面里，直接用模糊滤镜 */
 .an-toolbar.an-toolbar--frosted {
   background: color-mix(in srgb, var(--cn-glass-bg-thin) 80%, transparent);
   backdrop-filter: blur(36px) saturate(190%);
 }
-/* 扁平：不透明、不模糊、没有玻璃高光，阴影也压到最轻。给低配机器和不喜欢玻璃的人 */
+/* 扁平：不透明、不模糊、没有玻璃高光。给低配机器和不喜欢玻璃的人。
+   外沿画在条的里面：深色条的外沿是半透明的白，画在外面压到黑色画面上就和条一个颜色、看不出边了 */
 .an-toolbar.an-toolbar--flat,
 .an-flat :is(.an-toolbar, .an-subtoolbar, .an-groupbar) {
   background: var(--cn-bg-elevated);
   backdrop-filter: none;
   box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.18),
-    0 0 0 0.5px var(--cn-separator);
+    inset 0 0 0 1px var(--cn-edge),
+    var(--cn-shadow-thumb);
 }
 .an-toolbar.an-toolbar--flat::before,
 .an-flat :is(.an-toolbar, .an-subtoolbar, .an-groupbar)::before {
@@ -127,13 +192,13 @@ html[data-bar-drag] * {
 .an-btn--group::after {
   content: '';
   position: absolute;
-  right: 3px;
-  bottom: 3px;
+  right: 4px;
+  bottom: 4px;
   border: 3px solid transparent;
   border-right-color: currentColor;
   border-bottom-color: currentColor;
   border-radius: 1px;
-  opacity: 0.45;
+  opacity: 0.4;
 }
 /* 截图里识别到了这个组能处理的东西：右上角一个小点 */
 .an-btn[data-hint]::before {
@@ -145,7 +210,7 @@ html[data-bar-drag] * {
   height: 6px;
   border-radius: 50%;
   background: var(--cn-accent);
-  box-shadow: 0 0 0 1.5px var(--cn-glass-bg-thin, #fff);
+  box-shadow: 0 0 0 1.5px var(--cn-bg-elevated);
 }
 /* 按钮组展开的二级条：图标 + 名字 */
 .an-groupbar {
@@ -157,12 +222,8 @@ html[data-bar-drag] * {
   gap: 2px;
   height: 40px;
   padding: 4px;
-  border-radius: 12px;
   user-select: none;
   white-space: nowrap;
-  box-shadow:
-    0 10px 30px rgba(0, 0, 0, 0.22),
-    0 0 0 0.5px rgba(0, 0, 0, 0.22);
   animation: an-groupbar-in 140ms var(--cn-ease-out);
 }
 /* 出场只用独立的 translate 往下落一点：二级条本身是用 transform 定位的，关键帧里写 transform 会把定位盖掉，
@@ -178,10 +239,14 @@ html[data-bar-drag] * {
   align-items: center;
   gap: 6px;
   height: 32px;
-  padding: 0 10px 0 8px;
-  border-radius: 8px;
+  padding: 0 12px 0 10px;
+  border-radius: calc(var(--cn-radius-card) - 4px);
   color: var(--cn-label);
-  font: 500 12.5px/1 var(--cn-font-sans);
+  font: 500 13px/1 var(--cn-font-sans);
+  transition: background-color var(--cn-duration-fast);
+}
+.an-groupbar__item svg {
+  stroke-width: 1.75;
 }
 .an-groupbar__item:hover:not(:disabled) {
   background: var(--cn-bg-hover);
@@ -189,27 +254,22 @@ html[data-bar-drag] * {
 .an-groupbar__item:disabled {
   opacity: 0.4;
 }
-.an-groupbar__item--active {
-  background: var(--cn-accent);
-  color: #fff;
+/* 正在用的工具、截图里识别到了的（二维码、表格）：都是淡主色底，悬停时也不变灰 */
+.an-groupbar__item--active,
+.an-groupbar__item--active:hover:not(:disabled),
+.an-groupbar__item--hint,
+.an-groupbar__item--hint:hover:not(:disabled) {
+  background: var(--cn-accent-subtle);
+  color: var(--cn-accent-on-subtle);
 }
-.an-groupbar__item--hint {
-  color: var(--cn-accent);
-  background: color-mix(in srgb, var(--cn-accent) 12%, transparent);
-}
+/* 二级工具条：和主工具条同一套样子，矮一点；水平位置对准对应的工具按钮（useToolAnchor） */
 .an-subtoolbar {
   display: flex;
   align-items: center;
   gap: 2px;
   height: 40px;
-  padding: 5px 8px;
-  border-radius: 12px;
+  padding: 5px;
   user-select: none;
-  box-shadow:
-    0 10px 30px rgba(0, 0, 0, 0.2),
-    0 2px 6px rgba(0, 0, 0, 0.1),
-    0 0 0 0.5px rgba(0, 0, 0, 0.22),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
 }
 .an-group {
   display: flex;
@@ -222,13 +282,21 @@ html[data-bar-drag] * {
   height: 30px;
   display: grid;
   place-items: center;
-  border-radius: 8px;
+  border-radius: calc(var(--cn-radius-card) - 5px);
   color: var(--cn-label);
   transition: background-color var(--cn-duration-fast);
 }
+/* 14px 的小图标线宽 2，不然比旁边 1.5px 的箭头、线型示意细一截。粗细箭头的线宽本身就是选项，不动它 */
+.an-choice svg.lucide:not(.lucide-arrow-up-right) {
+  stroke-width: 2;
+}
 .an-size:hover,
-.an-choice:hover {
+.an-choice:hover:not(:disabled) {
   background: var(--cn-bg-hover);
+}
+.an-choice:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 .an-size span {
   display: block;
@@ -238,37 +306,43 @@ html[data-bar-drag] * {
 .an-size--active span {
   background: var(--cn-accent);
 }
+.an-size--active,
+.an-size--active:hover,
 .an-choice--active,
-.an-choice--active:hover {
+.an-choice--active:hover:not(:disabled) {
   background: var(--cn-accent-subtle);
-  color: var(--cn-accent);
+  color: var(--cn-accent-on-subtle);
 }
 .an-choice__row {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 0 8px 0 6px;
-  font: 500 12px/1 var(--cn-font-sans);
+  padding: 0 10px 0 8px;
+  font: 500 13px/1 var(--cn-font-sans);
   white-space: nowrap;
 }
 .an-choice__text {
-  padding: 0 6px;
-  font: 500 12px/1 var(--cn-font-sans);
+  padding: 0 8px;
+  font: 500 13px/1 var(--cn-font-sans);
 }
-/* 二级工具条里的文字输入（水印文字） */
+/* 二级工具条里的文字输入（水印文字）：和旁边的按钮一样高 */
 .an-input {
   width: 150px;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 0.5px solid var(--cn-separator, rgba(128, 128, 128, 0.35));
-  background: var(--cn-fill-tertiary);
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--cn-radius-card) - 5px);
+  background: var(--cn-control);
   color: var(--cn-label);
-  font: 400 12px/26px var(--cn-font-sans);
+  font: 400 13px/30px var(--cn-font-sans);
   outline: none;
 }
+.an-input::placeholder {
+  color: var(--cn-label-secondary);
+}
 .an-input:focus {
-  border-color: var(--cn-accent);
+  background: var(--cn-bg-base);
+  box-shadow: inset 0 0 0 1.5px var(--cn-accent);
 }
 /* 模板：每个后面带一个删除的小叉，鼠标移上去才出来 */
 .an-template {
@@ -281,19 +355,19 @@ html[data-bar-drag] * {
   right: -3px;
   display: none;
   place-items: center;
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   background: var(--cn-label-secondary);
-  color: #fff;
+  color: var(--cn-bg-elevated);
 }
 .an-template:hover .an-template__del {
   display: grid;
 }
 /* 橡皮擦没有选项，二级工具条上只放一句提示 */
 .an-hint {
-  padding: 0 8px;
-  font: 400 12px/30px var(--cn-font-sans);
+  padding: 0 10px;
+  font: 400 13px/30px var(--cn-font-sans);
   color: var(--cn-label-secondary);
   white-space: nowrap;
 }
@@ -312,11 +386,13 @@ html[data-bar-drag] * {
 .an-textstyle--fill {
   background: currentColor;
 }
+/* 底是文字的颜色，字就用条的底色：深色主题下文字是白的，写死白字就看不见了 */
 .an-textstyle--fill i {
-  color: #fff;
+  color: var(--cn-bg-elevated);
 }
+/* 只掏空填充、不把 color 设成透明：描边用的 currentColor 会跟着变透明，整个示意就看不见了 */
 .an-textstyle--outline i {
-  color: transparent;
+  -webkit-text-fill-color: transparent;
   -webkit-text-stroke: 1.2px currentColor;
 }
 /* 不透明度滑块：细轨道，已选的那段用强调色 */
@@ -330,14 +406,14 @@ html[data-bar-drag] * {
 .an-range input {
   appearance: none;
   -webkit-appearance: none;
-  width: 84px;
+  width: 88px;
   height: 4px;
   margin: 0;
   border-radius: 2px;
   background: linear-gradient(
     to right,
-    var(--cn-accent) 0 var(--an-range-fill, 50%),
-    var(--cn-fill-secondary, rgba(128, 128, 128, 0.3)) var(--an-range-fill, 50%) 100%
+    var(--cn-accent-solid) 0 var(--an-range-fill, 50%),
+    var(--cn-switch-off) var(--an-range-fill, 50%) 100%
   );
   cursor: pointer;
 }
@@ -347,9 +423,7 @@ html[data-bar-drag] * {
   height: 14px;
   border-radius: 50%;
   background: #fff;
-  box-shadow:
-    0 0 0 0.5px rgba(0, 0, 0, 0.25),
-    0 1px 3px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 1px 5px rgba(16, 17, 20, 0.24);
 }
 .an-range input::-moz-range-thumb {
   width: 14px;
@@ -357,13 +431,11 @@ html[data-bar-drag] * {
   border: none;
   border-radius: 50%;
   background: #fff;
-  box-shadow:
-    0 0 0 0.5px rgba(0, 0, 0, 0.25),
-    0 1px 3px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 1px 5px rgba(16, 17, 20, 0.24);
 }
 .an-range__value {
   min-width: 32px;
-  font: 500 12px/1 var(--cn-font-sans);
+  font: 500 13px/1 var(--cn-font-sans);
   color: var(--cn-label-secondary);
   text-align: right;
 }
@@ -372,30 +444,50 @@ html[data-bar-drag] * {
   position: relative;
   width: 18px;
   height: 18px;
-  margin: 0 3px;
+  margin: 0 4px;
   border-radius: 50%;
-  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.25);
+  /* 白色块在浅色条上、黑色块在深色条上，靠这一圈才看得出边 */
+  box-shadow: inset 0 0 0 1px var(--cn-edge);
   cursor: pointer;
   transition: transform var(--cn-duration-fast) var(--cn-ease-out);
+}
+/* 色块只有 18，点得到的范围放大到上下 30、左右到相邻两个的正中间 */
+.an-color::after {
+  content: '';
+  position: absolute;
+  inset: -6px -5px;
 }
 .an-color:hover {
   transform: scale(1.15);
 }
 .an-color--active {
   box-shadow:
-    0 0 0 2px var(--cn-glass-bg-thick),
-    0 0 0 3.5px var(--cn-accent);
+    inset 0 0 0 1px var(--cn-edge),
+    0 0 0 2px var(--cn-bg-elevated),
+    0 0 0 4px var(--cn-accent);
+}
+/* 选中的已经有一圈主色了，焦点框再往外挪，两圈才分得开 */
+.an-color--active:focus-visible {
+  outline-offset: 5px;
 }
 .an-color--custom {
   background: conic-gradient(#ff3b30, #ffcc00, #34c759, #30b0c7, #007aff, #af52de, #ff3b30);
 }
+/* 透明的取色框盖满整个点得到的范围（和上面的 ::after 一样大）、压在它上面：点哪都是直接点在取色框上，
+   不靠 label 转一道，系统的取色窗口才弹得出来、也弹在对的位置 */
 .an-color--custom input {
   position: absolute;
-  inset: 0;
+  inset: -6px -5px;
+  z-index: 1;
   opacity: 0;
   cursor: pointer;
-  width: 100%;
-  height: 100%;
+  width: calc(100% + 10px);
+  height: calc(100% + 12px);
+}
+/* 取色框是透明的，自己的焦点框看不见，画在外面的圆上 */
+.an-color--custom:has(input:focus-visible) {
+  outline: var(--cn-focus-width) solid var(--cn-accent);
+  outline-offset: 5px;
 }
 
 /* 文字工具的输入框：字体、字号、颜色和最终绘制完全一致（所见即所得）。

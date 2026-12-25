@@ -1,4 +1,5 @@
 import i18n from '@/i18n';
+import { isMac } from '@/lib/platform';
 
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null) return '';
@@ -38,6 +39,42 @@ export function formatDateTime(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/**
+ * 识字引擎给人看的名字，和设置 → 识字里那几个选项同一种叫法。
+ * 后端记的是 RapidOCR / PaddleOCR / 系统引擎的本名（ocr/mod.rs 的 used），设置里存的是 rapid / paddle / system，两种都认；
+ * 不认识的照原样写（比如从另一个系统搬过来的记录）
+ */
+export function ocrEngineLabel(engine: string): string {
+  if (engine === 'rapid') return 'RapidOCR';
+  if (engine === 'paddle') return 'PaddleOCR';
+  if (engine === 'system' || engine === (isMac ? 'Apple Vision' : 'Windows OCR')) return i18n.t('settings.ocr.system');
+  return engine;
+}
+
+/** 建一个 DateTimeFormat 比较慢，截图库每接上一页就要给已经列出来的每一张都算一次标题：按语言留着，不每次新建 */
+const monthFormats = new Map<string, Intl.DateTimeFormat>();
+function monthName(d: Date): string {
+  const lang = i18n.language;
+  let format = monthFormats.get(lang);
+  if (!format) {
+    format = new Intl.DateTimeFormat(lang, { month: 'long' });
+    monthFormats.set(lang, format);
+  }
+  return format.format(d);
+}
+
+/** 按天分组的标题：今天 / 昨天 / 12 月 20 日，往年的带上年份（截图库）。 */
+export function dayLabel(ms: number, now = Date.now()): string {
+  const t = i18n.t.bind(i18n);
+  const d = new Date(ms);
+  const today = new Date(now);
+  if (d.toDateString() === today.toDateString()) return t('time.today');
+  if (d.toDateString() === new Date(now - 86400000).toDateString()) return t('time.yesterdayLabel');
+  // 英文写月份的名字（December 20），中日韩写数字
+  const parts = { year: d.getFullYear(), month: d.getMonth() + 1, monthName: monthName(d), day: d.getDate() };
+  return d.getFullYear() === today.getFullYear() ? t('time.dayLabel', parts) : t('time.dayLabelYear', parts);
+}
+
 /** 日期分组标题：今天 / 昨天 / 本周 / 更早的按月。 */
 export function dayGroup(ms: number, now = Date.now()): string {
   const t = i18n.t.bind(i18n);
@@ -46,8 +83,8 @@ export function dayGroup(ms: number, now = Date.now()): string {
   if (d.toDateString() === today.toDateString()) return t('time.today');
   if (d.toDateString() === new Date(now - 86400000).toDateString()) return t('time.yesterdayLabel');
   if (now - ms < 7 * 86400000) return t('time.thisWeek');
-  if (d.getFullYear() === today.getFullYear()) return t('time.month', { month: d.getMonth() + 1 });
-  return t('time.yearMonth', { year: d.getFullYear(), month: d.getMonth() + 1 });
+  const parts = { year: d.getFullYear(), month: d.getMonth() + 1, monthName: monthName(d) };
+  return t(d.getFullYear() === today.getFullYear() ? 'time.month' : 'time.yearMonth', parts);
 }
 
 export function rgbToHex(r: number, g: number, b: number): string {

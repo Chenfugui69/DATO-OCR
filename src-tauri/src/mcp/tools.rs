@@ -1,5 +1,6 @@
 //! MCP 工具：AI 能对 DATO OCR 做的事。结果都是给模型看的文字（JSON），图片给缩小过的图。
 //! 验证码（type = otp）一律不出现在结果里，也不能按 ID 读到。
+//! 两步验证的密钥平时就不进历史，这里再挡一道：以前记下的、别的程序复制来的二维码图片还在历史里。
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -11,6 +12,7 @@ use crate::platform::ClipboardPayload;
 use crate::state::state;
 use crate::storage::clipboard::{self as repo, ClipItem, ClipQuery};
 use crate::storage::ocr;
+use crate::totp::{guard, uri::contains_secret};
 use crate::{events, imaging};
 
 pub const INSTRUCTIONS: &str = "DATO OCR keeps the user's clipboard history (text, links, images, files copied on this \
@@ -284,6 +286,7 @@ pub fn call(app: &AppHandle, name: &str, args: &Value) -> AppResult<Vec<Value>> 
                 .items
                 .iter()
                 .filter(|i| i.kind != "otp" && !i.concealed)
+                .filter(|i| !i.preview.as_deref().is_some_and(contains_secret))
                 .filter(|i| after.is_none_or(|t| i.last_used_at >= t))
                 .take(limit as usize)
                 .map(|i| summary(i, &names))
@@ -297,7 +300,10 @@ pub fn call(app: &AppHandle, name: &str, args: &Value) -> AppResult<Vec<Value>> 
                 .ok_or_else(|| AppError::msg("id is required"))?;
             let detail = st.db.with(|c| repo::get_detail(c, id))?;
             // 验证码、隐藏内容（密码）都不给，报的错和"没有这条"分不出来
-            if detail.item.kind == "otp" || detail.item.concealed {
+            if detail.item.kind == "otp"
+                || detail.item.concealed
+                || detail.content_text.as_deref().is_some_and(contains_secret)
+            {
                 return Err(AppError::msg("this clip is not available"));
             }
             let names = group_names(app)?;
@@ -309,7 +315,8 @@ pub fn call(app: &AppHandle, name: &str, args: &Value) -> AppResult<Vec<Value>> 
                         .file_path
                         .clone()
                         .ok_or_else(|| AppError::msg("image file is missing"))?;
-                    let img = imaging::load(&st.paths.abs(&rel))?;
+                    let mut img = imaging::load(&st.paths.abs(&rel))?;
+                    guard::redact(&mut img);
                     let (w, h) = img.dimensions();
                     let scale = (MAX_IMAGE_SIDE as f64 / w.max(h) as f64).min(1.0);
                     let small = if scale < 1.0 {
@@ -429,6 +436,9 @@ pub fn call(app: &AppHandle, name: &str, args: &Value) -> AppResult<Vec<Value>> 
             let mut out = Vec::new();
             for s in page.items {
                 let rec = st.db.with(|c| ocr::get(c, s.id))?;
+                if contains_secret(&rec.plain_text) {
+                    continue;
+                }
                 out.push(json!({
                     "id": s.id,
                     "recognized_at": time_str(s.created_at),

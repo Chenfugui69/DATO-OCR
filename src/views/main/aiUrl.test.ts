@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { normalizeAiBaseUrl } from './aiUrl';
+import { isLocalAiUrl, normalizeAiBaseUrl } from './aiUrl';
 
 describe('normalizeAiBaseUrl', () => {
   it('补上缺的版本号', () => {
@@ -28,6 +28,8 @@ describe('normalizeAiBaseUrl', () => {
   it('补协议头', () => {
     expect(normalizeAiBaseUrl('api.moonshot.cn', 'openai')).toBe('https://api.moonshot.cn/v1');
     expect(normalizeAiBaseUrl('localhost:11434', 'openai')).toBe('http://localhost:11434/v1');
+    expect(normalizeAiBaseUrl('172.20.1.5:8000', 'openai')).toBe('http://172.20.1.5:8000/v1');
+    expect(normalizeAiBaseUrl('[::1]:8000/v1', 'openai')).toBe('http://[::1]:8000/v1');
   });
 
   it('Anthropic 填到域名为止', () => {
@@ -38,5 +40,19 @@ describe('normalizeAiBaseUrl', () => {
 
   it('空的保持空', () => {
     expect(normalizeAiBaseUrl('  ', 'openai')).toBe('');
+  });
+});
+
+describe('isLocalAiUrl', () => {
+  it('本机、局域网', () => {
+    for (const url of ['http://localhost:11434/v1', 'LOCALHOST', '127.0.0.1:8080', 'http://0.0.0.0:1', 'http://10.1.2.3', '192.168.1.2:1234', '172.16.0.1', 'http://mac.local:1234', 'http://[::1]:1', 'http://[fd00::1]/v1']) {
+      expect(isLocalAiUrl(url), url).toBe(true);
+    }
+  });
+
+  it('外面的，和只是长得像的', () => {
+    for (const url of ['https://api.openai.com/v1', '172.32.0.1', '11.0.0.1', 'https://localhost.example.com', 'https://127.example.com', '10.example.com', 'http://0.0.0.0.example.com', '']) {
+      expect(isLocalAiUrl(url), url).toBe(false);
+    }
   });
 });

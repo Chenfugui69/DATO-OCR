@@ -438,7 +438,7 @@ mod tests {
     }
 
     fn file(path: &str) -> ChatImage {
-        ChatImage::File { path: path.into() }
+        ChatImage::file(path)
     }
 
     #[test]

@@ -390,7 +390,8 @@ impl Uia {
         }
     }
 
-    fn selection_bounds(&self, x: i32, y: i32) -> Option<TextBounds> {
+    /// 见下面的 `selection`
+    fn selection(&self, x: i32, y: i32, want_text: bool, want_bounds: bool) -> Option<Picked> {
         // SAFETY: UIA 查询。
         unsafe {
             // 先问有焦点的元素（编辑框、文档），不行再问鼠标下面的
@@ -404,15 +405,27 @@ impl Uia {
                     self.text_pattern(el)
                 })?;
             let range = tp.GetSelection().ok()?.GetElement(0).ok()?;
-            let lines = range_rects(&range);
-            let whole = union(&lines)?;
+            // 比翻译的上限多要一个字：真的太长时上层看得出来
+            let text = want_text
+                .then(|| range.GetText(20_001).ok())
+                .flatten()
+                .map(|b| b.to_string())
+                .filter(|t| !t.trim().is_empty());
+            let bounds = want_bounds.then(|| Self::bounds_of(&range)).flatten();
+            Some(Picked { text, bounds })
+        }
+    }
+
+    fn bounds_of(range: &IUIAutomationTextRange) -> Option<TextBounds> {
+        let whole = union(&range_rects(range))?;
+        Some(TextBounds {
+            whole,
             // 第一个、最后一个"看得见的字"：从选区开头往后、从结尾往前一个字一个字地看，跳过空白、换行和
             // 嵌在网页里的对象（文本框、图片在文字里是一个占位字符，框常常只有 1×1 或者是整个文本框）。
             // 拖过了头、在空白处松手时，选区结尾往往就是这种东西
-            let first = visible_char(&range, true);
-            let last = visible_char(&range, false);
-            Some(TextBounds { whole, first, last })
-        }
+            first: visible_char(range, true),
+            last: visible_char(range, false),
+        })
     }
 }
 
@@ -443,16 +456,25 @@ pub fn warm_up(x: i32, y: i32) {
     let _ = worker().lock().send(job);
 }
 
-/// 现在选中的字在屏幕上的位置（划词按钮"跟着文段"用）。`(x, y)` 是松开鼠标的点，有焦点的元素问不到时
-/// 从它下面的元素往上找。程序不支持 UIA 的文字模式（不少原生程序、老程序）就是 None
-pub fn selection_bounds(x: i32, y: i32) -> Option<TextBounds> {
+/// 问选区问到的；没要的、问不到的是 None
+#[derive(Default)]
+pub struct Picked {
+    pub text: Option<String>,
+    pub bounds: Option<TextBounds>,
+}
+
+/// 现在选中的字，和它在屏幕上的位置（划词按钮"跟着文段"用），要哪样问哪样。`(x, y)` 是松开鼠标的点，
+/// 有焦点的元素问不到时从它下面的元素往上找。最多等 `wait`：按钮要跟着手出来。
+/// 程序不支持 UIA 的文字模式（不少原生程序、老程序）、太久没答就是空的
+pub fn selection(x: i32, y: i32, want_text: bool, want_bounds: bool, wait: Duration) -> Picked {
     let (tx, rx) = mpsc::channel();
     let job: Job = Box::new(move |uia| {
-        let _ = tx.send(uia.and_then(|u| u.selection_bounds(x, y)));
+        let _ = tx.send(uia.and_then(|u| u.selection(x, y, want_text, want_bounds)));
     });
-    worker().lock().send(job).ok()?;
-    // 等不了太久：按钮要跟着手出来
-    rx.recv_timeout(Duration::from_millis(250)).ok().flatten()
+    if worker().lock().send(job).is_err() {
+        return Picked::default();
+    }
+    rx.recv_timeout(wait).ok().flatten().unwrap_or_default()
 }
 
 /// 屏幕上这个点下面是不是能打字的地方（输入框、编辑器、网页里的可编辑区域）：拖剪贴板卡片经过时

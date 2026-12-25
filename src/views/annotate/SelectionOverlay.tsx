@@ -60,17 +60,30 @@ export function ringCursor(diameter: number, fill?: string): string {
   return css;
 }
 
-/** 当前工具在选区里的指针。 */
-export function toolCursor(tool: Tool | null, o: ToolOptions): string {
+/** 圆圈指针最大多少（浏览器不收更大的图） */
+export const MAX_RING = 120;
+
+/** 拿着画笔、荧光笔、涂抹时，笔画在屏幕上多粗（CSS 像素）；别的工具 null。`zoom`：图放大了多少 */
+export function brushSize(tool: Tool | null, o: ToolOptions, zoom = 1): number | null {
+  if (tool === 'pen') return o.pen.lineWidth * zoom;
+  if (tool === 'highlight' && o.highlight.shape === 'brush') return o.highlight.lineWidth * zoom;
+  if (tool === 'mosaic' && o.mosaic.shape === 'brush') return o.mosaic.brushSize * zoom;
+  return null;
+}
+
+/** 当前工具在选区里的指针。圆圈和画出来的一样粗；太粗的指针画不下，返回十字，圆圈由界面自己画（编辑窗口的 .ed-rings） */
+export function toolCursor(tool: Tool | null, o: ToolOptions, zoom = 1): string {
+  const size = brushSize(tool, o, zoom);
+  if (size !== null && size > MAX_RING) return 'crosshair';
   switch (tool) {
     case 'pen':
-      return ringCursor(o.pen.lineWidth, o.pen.color);
+      return ringCursor(size!, o.pen.color);
     case 'highlight':
-      return o.highlight.shape === 'brush' ? ringCursor(o.highlight.lineWidth, o.highlight.color) : 'crosshair';
+      return size !== null ? ringCursor(size, o.highlight.color) : 'crosshair';
     case 'eraser':
       return ringCursor(12);
     case 'mosaic':
-      return o.mosaic.shape === 'rect' ? 'crosshair' : ringCursor(o.mosaic.brushSize);
+      return size !== null ? ringCursor(size) : 'crosshair';
     case 'text':
       return 'text';
     case null:

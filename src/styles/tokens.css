@@ -1,18 +1,28 @@
 /*
- * 设计令牌（规格 06 §2）。组件里禁止出现裸的十六进制颜色和裸的像素间距。
- * 浅色写在 :root，深色写在 [data-theme='dark']。
+ * 设计令牌（docs/改版-留白设计规范.md）。组件里禁止出现裸的十六进制颜色和裸的像素间距。
+ * 浅色写在 :root，深色写在 [data-theme='dark']；文件最后是剪贴板那几个窗口沿用的改版前的值。
  */
 :root {
   color-scheme: light;
 
   /* ── 语义色 ── */
-  --cn-accent: #007aff;
-  --cn-accent-hover: #0066d6;
-  --cn-accent-active: #0055b3;
-  --cn-accent-subtle: rgba(0, 122, 255, 0.12);
-  --cn-accent-ring: rgba(0, 122, 255, 0.28);
+  /* 主色：文字、图标、选中用 accent；按钮、开关这种上面压白字的实底用 accent-solid（深色下比 accent 深一档，白字才看得清） */
+  --cn-accent: #0b5cff;
+  --cn-accent-hover: #0a55eb;
+  --cn-accent-active: #094dd6;
+  --cn-accent-solid: #0b5cff;
+  --cn-accent-solid-hover: #0a55eb;
+  --cn-accent-solid-active: #094dd6;
+  --cn-accent-subtle: #e7eeff;
+  /* 压在 accent-subtle 上的字 */
+  --cn-accent-on-subtle: #0b5cff;
+  --cn-accent-ring: rgba(11, 92, 255, 0.28);
 
-  --cn-red: #ff3b30;
+  /* 红色只表示危险和正在录制。实底按钮用 red-solid；字压在灰底上（菜单高亮那一项）用 red-on-control */
+  --cn-red: #e0301e;
+  --cn-red-solid: #e0301e;
+  --cn-red-solid-hover: #ce2c1c;
+  --cn-red-on-control: #ce2c1c;
   --cn-orange: #ff9500;
   --cn-yellow: #ffcc00;
   --cn-green: #34c759;
@@ -22,37 +32,60 @@
   --cn-purple: #af52de;
   --cn-pink: #ff2d55;
 
-  --cn-success: var(--cn-green);
+  /* 成功不用绿：主色的对勾 */
+  --cn-success: var(--cn-accent);
   --cn-warning: var(--cn-orange);
   --cn-danger: var(--cn-red);
 
-  /* ── 文字（label 层级） ── */
-  --cn-label: rgba(0, 0, 0, 0.85);
-  --cn-label-secondary: rgba(60, 60, 67, 0.6);
-  --cn-label-tertiary: rgba(60, 60, 67, 0.3);
-  --cn-label-quaternary: rgba(60, 60, 67, 0.18);
+  /* ── 文字（label 层级） ──
+   * tertiary 只放在白底上（占位、辅助图标）；压在控件底、侧边栏上的字用 secondary，不然对比度不到 4.5 */
+  --cn-label: #101114;
+  --cn-label-secondary: #65676f;
+  --cn-label-tertiary: #73757d;
+  --cn-label-quaternary: rgba(16, 17, 20, 0.18);
   --cn-label-on-accent: #ffffff;
 
   /* ── 背景 ── */
   --cn-bg-base: #ffffff;
-  --cn-bg-grouped: #f2f2f7;
+  --cn-bg-window: #ffffff;
+  --cn-bg-sidebar: #f6f6f7;
+  --cn-bg-grouped: #f6f6f7;
   --cn-bg-elevated: #ffffff;
-  --cn-bg-window: #f6f6f8;
-  --cn-bg-hover: rgba(0, 0, 0, 0.04);
-  --cn-bg-active: rgba(0, 0, 0, 0.08);
-  --cn-bg-selected: rgba(0, 122, 255, 0.12);
+  --cn-bg-hover: rgba(16, 17, 20, 0.04);
+  --cn-bg-active: rgba(16, 17, 20, 0.08);
+  --cn-bg-nav-active: #e6e7ea;
+  --cn-bg-selected: #e7eeff;
+  /* 弹窗背后压暗的一层 */
+  --cn-scrim: rgba(16, 17, 20, 0.28);
+  /* 反色的小浮层：提示条、悬停提示（浅色主题是深底白字） */
+  --cn-bg-inverse: #101114;
+  --cn-label-on-inverse: #ffffff;
+  --cn-accent-on-inverse: #4d8bff;
+  --cn-red-on-inverse: #ff5c4d;
 
-  /* ── 填充（控件底色） ── */
+  /* ── 控件底色（下拉、次按钮、输入框）── */
+  --cn-control: #f1f1f3;
+  --cn-control-hover: #e8e9ec;
+  /* 放在灰底（侧边栏、分组底）上的控件：灰上叠灰看不清，换成白底 */
+  --cn-control-on-grouped: #ffffff;
+  --cn-switch-off: #d3d5db;
+  --cn-switch-on: var(--cn-accent-solid);
+  /* 分段控件里选中的那一块 */
+  --cn-segment: #ffffff;
+
+  /* ── 填充（叠在任意底上的半透明灰，浮动面板用） ── */
   --cn-fill: rgba(120, 120, 128, 0.2);
   --cn-fill-secondary: rgba(120, 120, 128, 0.16);
   --cn-fill-tertiary: rgba(118, 118, 128, 0.12);
   --cn-fill-quaternary: rgba(116, 116, 128, 0.08);
 
-  /* ── 分隔线（0.5px，见 base.css） ── */
-  --cn-separator: rgba(60, 60, 67, 0.29);
-  --cn-separator-opaque: #c6c6c8;
+  /* ── 线 ──
+   * separator 只在表格、长列表里用；edge 是浮在任意画面上的面板的外沿 */
+  --cn-separator: #e9eaed;
+  --cn-separator-opaque: #e9eaed;
+  --cn-edge: rgba(16, 17, 20, 0.12);
 
-  /* ── 玻璃材质 ── */
+  /* ── 玻璃材质：只给浮在别的画面上的面板，弹窗、菜单都是实底（主窗口的侧栏和顶上那一条见 main.css） ── */
   --cn-glass-bg: rgba(255, 255, 255, 0.62);
   --cn-glass-bg-thin: rgba(255, 255, 255, 0.45);
   --cn-glass-bg-thick: rgba(255, 255, 255, 0.78);
@@ -62,11 +95,15 @@
   --cn-glass-border: rgba(255, 255, 255, 0.5);
   --cn-glass-highlight: rgba(255, 255, 255, 0.85);
   --cn-glass-shade: rgba(0, 0, 0, 0.06);
-  /* 窗口有 Mica 时，侧边栏/内容区用的半透明底 */
-  --cn-mica-sidebar: rgba(255, 255, 255, 0.18);
-  --cn-mica-content: rgba(255, 255, 255, 0.72);
 
-  /* ── 阴影 ── */
+  /* 主窗口侧栏的宽度。macOS 的侧栏材质是按同一个数垫在窗口底下的（wm.rs 的 SIDEBAR_WIDTH），要改一起改 */
+  --cn-sidebar-width: 212px;
+  /* macOS 上标题让开红黄绿灯：灯从 16 开始（effects.rs 的 frame_window），macOS 26 起最右到 76，再空 14 */
+  --cn-lights-inset: 90px;
+
+  /* ── 阴影 ── 只有两档：缩略图、浮层。sm ~ xl 是老的四档，还没改到的窗口在用，新写的不要用 */
+  --cn-shadow-thumb: 0 1px 10px rgba(16, 17, 20, 0.1);
+  --cn-shadow-float: 0 18px 50px rgba(16, 17, 20, 0.18);
   --cn-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05), 0 1px 1px rgba(0, 0, 0, 0.04);
   --cn-shadow-md: 0 2px 8px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.06);
   --cn-shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.08);
@@ -83,7 +120,10 @@
   --cn-space-10: 40px;
   --cn-space-12: 48px;
 
-  /* ── 圆角 ── */
+  /* ── 圆角 ── 按用途取：控件 10、卡片和缩略图 14、弹窗 20，主按钮和搜索框全圆角 */
+  --cn-radius-control: 10px;
+  --cn-radius-card: 14px;
+  --cn-radius-dialog: 20px;
   --cn-radius-xs: 4px;
   --cn-radius-sm: 6px;
   --cn-radius-md: 8px;
@@ -99,15 +139,15 @@
     'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
   --cn-font-mono: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', Consolas, monospace;
 
-  /* ── 字号（Text Style 映射到桌面尺寸） ── */
-  --cn-text-large-title: 600 26px/32px var(--cn-font-sans);
+  /* ── 字号 ── 正文 14、说明 13，最小 12 */
+  --cn-text-large-title: 600 34px/42px var(--cn-font-sans);
   --cn-text-title-1: 600 22px/28px var(--cn-font-sans);
-  --cn-text-title-2: 600 17px/22px var(--cn-font-sans);
-  --cn-text-title-3: 600 15px/20px var(--cn-font-sans);
-  --cn-text-body: 400 13px/18px var(--cn-font-sans);
-  --cn-text-callout: 400 12px/16px var(--cn-font-sans);
-  --cn-text-footnote: 400 11px/14px var(--cn-font-sans);
-  --cn-text-caption: 500 10px/13px var(--cn-font-sans);
+  --cn-text-title-2: 600 19px/26px var(--cn-font-sans);
+  --cn-text-title-3: 600 16px/24px var(--cn-font-sans);
+  --cn-text-body: 400 14px/20px var(--cn-font-sans);
+  --cn-text-callout: 400 13px/18px var(--cn-font-sans);
+  --cn-text-footnote: 400 12px/16px var(--cn-font-sans);
+  --cn-text-caption: 500 12px/16px var(--cn-font-sans);
 
   /* ── 动效 ── */
   --cn-ease-out: cubic-bezier(0, 0, 0.2, 1);
@@ -119,18 +159,94 @@
   --cn-duration-fast: 150ms;
   --cn-duration-normal: 240ms;
   --cn-duration-slow: 320ms;
+
+  /* ── 控件的尺寸和配色（ui.css 用）──
+   * 单独列出来是因为剪贴板面板也用这些控件、但要保持原样，文件最后给它留了旧值 */
+  --cn-focus-width: 2px;
+  --cn-focus-offset: 2px;
+
+  --cn-btn-height: 34px;
+  --cn-btn-height-primary: 36px;
+  --cn-btn-height-sm: 28px;
+  --cn-btn-pad: 14px;
+  --cn-btn-pad-primary: 18px;
+  --cn-btn-pad-sm: 12px;
+  --cn-btn-pad-sm-primary: 14px;
+  --cn-btn-size: 14px;
+  --cn-btn-size-sm: 13px;
+  --cn-btn-gap: 6px;
+  --cn-btn-radius: var(--cn-radius-control);
+  --cn-btn-radius-sm: var(--cn-radius-control);
+  --cn-btn-radius-primary: var(--cn-radius-full);
+  --cn-btn-radius-sm-primary: var(--cn-radius-full);
+  --cn-btn-weight-primary: 600;
+  --cn-btn-danger-hover: none;
+
+  --cn-field-height: 34px;
+  --cn-field-pad: 12px;
+  --cn-field-gap: 8px;
+  --cn-field-radius: var(--cn-radius-control);
+  --cn-field-radius-search: var(--cn-radius-full);
+  --cn-field-bg: var(--cn-control);
+  --cn-field-placeholder: var(--cn-label-secondary);
+  --cn-textarea-pad: 8px 12px;
+
+  --cn-menu-pad: 6px;
+  --cn-menu-radius: var(--cn-radius-card);
+  --cn-menu-bg: var(--cn-bg-elevated);
+  --cn-menu-filter: none;
+  --cn-menu-shadow: var(--cn-shadow-float);
+  --cn-menu-item-height: 32px;
+  --cn-menu-item-pad: 10px;
+  --cn-menu-item-radius: 8px;
+  --cn-menu-item-gap: 10px;
+  --cn-menu-active-bg: var(--cn-control);
+  --cn-menu-active-fg: var(--cn-label);
+  --cn-menu-active-sub: var(--cn-label-secondary);
+  --cn-menu-active-danger: var(--cn-red-on-control);
+  --cn-menu-danger-icon: var(--cn-red);
+  /* 菜单里分组靠留白，不画线 */
+  --cn-menu-sep-height: 10px;
+  --cn-menu-sep-margin: 0;
+  --cn-menu-sep-color: transparent;
+  --cn-menu-label: 400 12px/16px var(--cn-font-sans);
+
+  --cn-tooltip-pad: 6px 10px;
+  --cn-tooltip-radius: 8px;
+  --cn-tooltip-bg: var(--cn-bg-inverse);
+  --cn-tooltip-fg: var(--cn-label-on-inverse);
+  --cn-tooltip-sub: color-mix(in srgb, var(--cn-label-on-inverse) 72%, transparent);
+  --cn-tooltip-filter: none;
+  --cn-tooltip-shadow: none;
+
+  --cn-dialog-width: 420px;
+  --cn-dialog-pad: 24px;
+  --cn-dialog-radius: var(--cn-radius-dialog);
+  --cn-dialog-shadow: var(--cn-shadow-float);
+  --cn-dialog-gap: 24px;
+  --cn-dialog-btn-min: 76px;
+  --cn-dialog-form-top: 12px;
+
+  --cn-empty-icon: var(--cn-label-tertiary);
 }
 
 [data-theme='dark'] {
   color-scheme: dark;
 
-  --cn-accent: #0a84ff;
-  --cn-accent-hover: #3b9bff;
-  --cn-accent-active: #0070e0;
-  --cn-accent-subtle: rgba(10, 132, 255, 0.18);
-  --cn-accent-ring: rgba(10, 132, 255, 0.4);
+  --cn-accent: #4d8bff;
+  --cn-accent-hover: #4780eb;
+  --cn-accent-active: #4175d6;
+  --cn-accent-solid: #2e6aff;
+  --cn-accent-solid-hover: #2a62eb;
+  --cn-accent-solid-active: #2759d6;
+  --cn-accent-subtle: rgba(77, 139, 255, 0.18);
+  --cn-accent-on-subtle: #8fb5ff;
+  --cn-accent-ring: rgba(77, 139, 255, 0.4);
 
-  --cn-red: #ff453a;
+  --cn-red: #ff5c4d;
+  --cn-red-solid: #d63b2c;
+  --cn-red-solid-hover: #c53628;
+  --cn-red-on-control: #ff5c4d;
   --cn-orange: #ff9f0a;
   --cn-yellow: #ffd60a;
   --cn-green: #30d158;
@@ -140,27 +256,42 @@
   --cn-purple: #bf5af2;
   --cn-pink: #ff375f;
 
-  --cn-label: rgba(255, 255, 255, 0.92);
-  --cn-label-secondary: rgba(235, 235, 245, 0.6);
-  --cn-label-tertiary: rgba(235, 235, 245, 0.3);
-  --cn-label-quaternary: rgba(235, 235, 245, 0.16);
+  --cn-label: #f2f3f5;
+  --cn-label-secondary: #a6a6a8;
+  --cn-label-tertiary: #8e8e90;
+  --cn-label-quaternary: rgba(242, 243, 245, 0.18);
 
-  /* 深色主背景不用纯黑：OLED 上滚动会拖影 */
-  --cn-bg-base: #1c1c1e;
-  --cn-bg-grouped: #000000;
-  --cn-bg-elevated: #2c2c2e;
-  --cn-bg-window: #1c1c1e;
-  --cn-bg-hover: rgba(255, 255, 255, 0.06);
-  --cn-bg-active: rgba(255, 255, 255, 0.1);
-  --cn-bg-selected: rgba(10, 132, 255, 0.2);
+  /* 深色主背景不用纯黑：OLED 上滚动会拖影。灰一律不带色相：侧栏会透出一点窗口后面的颜色，内容区再偏蓝就一边暖一边冷。
+     侧边栏比内容亮一档（和毛玻璃开着时同一个方向），分组底比内容深 */
+  --cn-bg-base: #181818;
+  --cn-bg-window: #181818;
+  --cn-bg-sidebar: #232323;
+  --cn-bg-grouped: #111111;
+  --cn-bg-elevated: #232324;
+  --cn-bg-hover: rgba(242, 243, 245, 0.06);
+  --cn-bg-active: rgba(242, 243, 245, 0.1);
+  --cn-bg-nav-active: #353536;
+  --cn-bg-selected: rgba(77, 139, 255, 0.18);
+  --cn-scrim: rgba(0, 0, 0, 0.56);
+  --cn-bg-inverse: #f2f3f5;
+  --cn-label-on-inverse: #101114;
+  --cn-accent-on-inverse: #0b5cff;
+  --cn-red-on-inverse: #ce2c1c;
+
+  --cn-control: #2d2d2e;
+  --cn-control-hover: #383839;
+  --cn-control-on-grouped: #2d2d2e;
+  --cn-switch-off: #474749;
+  --cn-segment: #474749;
 
   --cn-fill: rgba(120, 120, 128, 0.36);
   --cn-fill-secondary: rgba(120, 120, 128, 0.32);
   --cn-fill-tertiary: rgba(118, 118, 128, 0.24);
   --cn-fill-quaternary: rgba(118, 118, 128, 0.18);
 
-  --cn-separator: rgba(84, 84, 88, 0.65);
-  --cn-separator-opaque: #38383a;
+  --cn-separator: #2d2d2e;
+  --cn-separator-opaque: #2d2d2e;
+  --cn-edge: rgba(242, 243, 245, 0.14);
 
   --cn-glass-bg: rgba(30, 30, 32, 0.68);
   --cn-glass-bg-thin: rgba(30, 30, 32, 0.5);
@@ -169,9 +300,9 @@
   --cn-glass-border: rgba(255, 255, 255, 0.12);
   --cn-glass-highlight: rgba(255, 255, 255, 0.18);
   --cn-glass-shade: rgba(0, 0, 0, 0.3);
-  --cn-mica-sidebar: rgba(0, 0, 0, 0.12);
-  --cn-mica-content: rgba(28, 28, 30, 0.72);
 
+  --cn-shadow-thumb: 0 1px 10px rgba(0, 0, 0, 0.2);
+  --cn-shadow-float: 0 18px 50px rgba(0, 0, 0, 0.36);
   --cn-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3), 0 1px 1px rgba(0, 0, 0, 0.2);
   --cn-shadow-md: 0 2px 8px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.24);
   --cn-shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28);
@@ -191,4 +322,208 @@
 :root:lang(ko) {
   --cn-font-sans: -apple-system, 'SF Pro Text', 'Apple SD Gothic Neo', 'Segoe UI Variable Text', 'Segoe UI', 'Malgun Gothic',
     system-ui, sans-serif;
+}
+
+/*
+ * ── 剪贴板面板沿用改版前的样子 ──
+ * 面板（clipboard）、大预览（preview）、悬浮预览（clip-peek）、拖拽影子（clip-ghost）是上一版专门设计过的，
+ * 用户要求不动。它们和别的窗口共用令牌和 ui.css，所以这里把改版前的值原样留一份，浅色、深色各一份：
+ * 上面的令牌怎么调都影响不到这四个窗口。这里的值不要跟着新规范改。
+ */
+:root:is([data-view='clipboard'], [data-view='preview'], [data-view='clip-peek'], [data-view='clip-ghost']) {
+  --cn-accent: #007aff;
+  --cn-accent-hover: #0066d6;
+  --cn-accent-active: #0055b3;
+  --cn-accent-subtle: rgba(0, 122, 255, 0.12);
+  --cn-accent-ring: rgba(0, 122, 255, 0.28);
+  --cn-red: #ff3b30;
+  --cn-orange: #ff9500;
+  --cn-yellow: #ffcc00;
+  --cn-green: #34c759;
+  --cn-mint: #00c7be;
+  --cn-teal: #30b0c7;
+  --cn-indigo: #5856d6;
+  --cn-purple: #af52de;
+  --cn-pink: #ff2d55;
+  --cn-success: var(--cn-green);
+  --cn-warning: var(--cn-orange);
+  --cn-danger: var(--cn-red);
+  --cn-label: rgba(0, 0, 0, 0.85);
+  --cn-label-secondary: rgba(60, 60, 67, 0.6);
+  --cn-label-tertiary: rgba(60, 60, 67, 0.3);
+  --cn-label-quaternary: rgba(60, 60, 67, 0.18);
+  --cn-label-on-accent: #ffffff;
+  --cn-bg-base: #ffffff;
+  --cn-bg-grouped: #f2f2f7;
+  --cn-bg-elevated: #ffffff;
+  --cn-bg-window: #f6f6f8;
+  --cn-bg-hover: rgba(0, 0, 0, 0.04);
+  --cn-bg-active: rgba(0, 0, 0, 0.08);
+  --cn-bg-selected: rgba(0, 122, 255, 0.12);
+  --cn-fill: rgba(120, 120, 128, 0.2);
+  --cn-fill-secondary: rgba(120, 120, 128, 0.16);
+  --cn-fill-tertiary: rgba(118, 118, 128, 0.12);
+  --cn-fill-quaternary: rgba(116, 116, 128, 0.08);
+  --cn-separator: rgba(60, 60, 67, 0.29);
+  --cn-separator-opaque: #c6c6c8;
+  --cn-glass-bg: rgba(255, 255, 255, 0.62);
+  --cn-glass-bg-thin: rgba(255, 255, 255, 0.45);
+  --cn-glass-bg-thick: rgba(255, 255, 255, 0.78);
+  --cn-glass-bg-chrome: rgba(255, 255, 255, 0.85);
+  --cn-glass-blur: 20px;
+  --cn-glass-saturate: 180%;
+  --cn-glass-border: rgba(255, 255, 255, 0.5);
+  --cn-glass-highlight: rgba(255, 255, 255, 0.85);
+  --cn-glass-shade: rgba(0, 0, 0, 0.06);
+  --cn-mica-sidebar: rgba(255, 255, 255, 0.18);
+  --cn-mica-content: rgba(255, 255, 255, 0.72);
+  --cn-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05), 0 1px 1px rgba(0, 0, 0, 0.04);
+  --cn-shadow-md: 0 2px 8px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.06);
+  --cn-shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.08);
+  --cn-shadow-xl: 0 16px 48px rgba(0, 0, 0, 0.2), 0 4px 12px rgba(0, 0, 0, 0.1);
+  --cn-radius-xs: 4px;
+  --cn-radius-sm: 6px;
+  --cn-radius-md: 8px;
+  --cn-radius-lg: 10px;
+  --cn-radius-xl: 12px;
+  --cn-radius-2xl: 16px;
+  --cn-radius-full: 9999px;
+  --cn-text-large-title: 600 26px/32px var(--cn-font-sans);
+  --cn-text-title-1: 600 22px/28px var(--cn-font-sans);
+  --cn-text-title-2: 600 17px/22px var(--cn-font-sans);
+  --cn-text-title-3: 600 15px/20px var(--cn-font-sans);
+  --cn-text-body: 400 13px/18px var(--cn-font-sans);
+  --cn-text-callout: 400 12px/16px var(--cn-font-sans);
+  --cn-text-footnote: 400 11px/14px var(--cn-font-sans);
+  --cn-text-caption: 500 10px/13px var(--cn-font-sans);
+
+  /* 改版前没有单独的令牌、写死在 ui.css / base.css 里的数值 */
+  --cn-edge: var(--cn-separator);
+  --cn-scrim: rgba(0, 0, 0, 0.18);
+  --cn-accent-solid: var(--cn-accent);
+  --cn-accent-solid-hover: var(--cn-accent-hover);
+  --cn-accent-solid-active: var(--cn-accent-hover);
+  --cn-red-solid: var(--cn-red);
+  --cn-red-solid-hover: var(--cn-red);
+  --cn-control: var(--cn-fill-tertiary);
+  --cn-control-hover: var(--cn-fill-secondary);
+
+  --cn-focus-width: 1.5px;
+  --cn-focus-offset: 1px;
+
+  --cn-btn-height: 28px;
+  --cn-btn-height-primary: 28px;
+  --cn-btn-height-sm: 24px;
+  --cn-btn-pad: 14px;
+  --cn-btn-pad-primary: 14px;
+  --cn-btn-pad-sm: 10px;
+  --cn-btn-pad-sm-primary: 10px;
+  --cn-btn-size: 13px;
+  --cn-btn-size-sm: 12px;
+  --cn-btn-gap: 4px;
+  --cn-btn-radius: 8px;
+  --cn-btn-radius-sm: 6px;
+  --cn-btn-radius-primary: 8px;
+  --cn-btn-radius-sm-primary: 6px;
+  --cn-btn-weight-primary: 500;
+  --cn-btn-danger-hover: brightness(1.06);
+
+  --cn-field-height: 28px;
+  --cn-field-pad: 8px;
+  --cn-field-gap: 4px;
+  --cn-field-radius: 8px;
+  --cn-field-radius-search: 8px;
+  --cn-field-bg: var(--cn-fill-quaternary);
+  --cn-field-placeholder: var(--cn-label-tertiary);
+  --cn-textarea-pad: 8px;
+
+  --cn-menu-pad: 5px;
+  --cn-menu-radius: 10px;
+  --cn-menu-bg: var(--cn-glass-bg-thick);
+  --cn-menu-filter: blur(32px) saturate(180%);
+  --cn-menu-shadow: var(--cn-shadow-xl), 0 0 0 0.5px var(--cn-separator);
+  --cn-menu-item-height: 26px;
+  --cn-menu-item-pad: 8px;
+  --cn-menu-item-radius: 5px;
+  --cn-menu-item-gap: 8px;
+  --cn-menu-active-bg: var(--cn-accent);
+  --cn-menu-active-fg: var(--cn-label-on-accent);
+  --cn-menu-active-sub: var(--cn-label-on-accent);
+  --cn-menu-active-danger: var(--cn-label-on-accent);
+  --cn-menu-danger-icon: var(--cn-label-secondary);
+  --cn-menu-sep-height: 0.5px;
+  --cn-menu-sep-margin: 5px 8px;
+  --cn-menu-sep-color: var(--cn-separator);
+  --cn-menu-label: 600 11px/14px var(--cn-font-sans);
+
+  --cn-tooltip-pad: 5px 8px;
+  --cn-tooltip-radius: 6px;
+  --cn-tooltip-bg: var(--cn-glass-bg-thick);
+  --cn-tooltip-fg: var(--cn-label);
+  --cn-tooltip-sub: var(--cn-label-secondary);
+  --cn-tooltip-filter: blur(20px) saturate(180%);
+  --cn-tooltip-shadow: var(--cn-shadow-md), 0 0 0 0.5px var(--cn-separator);
+
+  --cn-dialog-width: 380px;
+  --cn-dialog-pad: 20px;
+  --cn-dialog-radius: 16px;
+  --cn-dialog-shadow: var(--cn-shadow-xl), 0 0 0 0.5px var(--cn-separator);
+  --cn-dialog-gap: 20px;
+  --cn-dialog-btn-min: 0;
+  --cn-dialog-form-top: 0;
+
+  --cn-empty-icon: var(--cn-label-quaternary);
+}
+[data-theme='dark']:is([data-view='clipboard'], [data-view='preview'], [data-view='clip-peek'], [data-view='clip-ghost']) {
+  --cn-accent: #0a84ff;
+  --cn-accent-hover: #3b9bff;
+  --cn-accent-active: #0070e0;
+  --cn-accent-subtle: rgba(10, 132, 255, 0.18);
+  --cn-accent-ring: rgba(10, 132, 255, 0.4);
+  --cn-red: #ff453a;
+  --cn-orange: #ff9f0a;
+  --cn-yellow: #ffd60a;
+  --cn-green: #30d158;
+  --cn-mint: #66d4cf;
+  --cn-teal: #40c8e0;
+  --cn-indigo: #5e5ce6;
+  --cn-purple: #bf5af2;
+  --cn-pink: #ff375f;
+  --cn-label: rgba(255, 255, 255, 0.92);
+  --cn-label-secondary: rgba(235, 235, 245, 0.6);
+  --cn-label-tertiary: rgba(235, 235, 245, 0.3);
+  --cn-label-quaternary: rgba(235, 235, 245, 0.16);
+  --cn-bg-base: #1c1c1e;
+  --cn-bg-grouped: #000000;
+  --cn-bg-elevated: #2c2c2e;
+  --cn-bg-window: #1c1c1e;
+  --cn-bg-hover: rgba(255, 255, 255, 0.06);
+  --cn-bg-active: rgba(255, 255, 255, 0.1);
+  --cn-bg-selected: rgba(10, 132, 255, 0.2);
+  --cn-fill: rgba(120, 120, 128, 0.36);
+  --cn-fill-secondary: rgba(120, 120, 128, 0.32);
+  --cn-fill-tertiary: rgba(118, 118, 128, 0.24);
+  --cn-fill-quaternary: rgba(118, 118, 128, 0.18);
+  --cn-separator: rgba(84, 84, 88, 0.65);
+  --cn-separator-opaque: #38383a;
+  --cn-glass-bg: rgba(30, 30, 32, 0.68);
+  --cn-glass-bg-thin: rgba(30, 30, 32, 0.5);
+  --cn-glass-bg-thick: rgba(30, 30, 32, 0.8);
+  --cn-glass-bg-chrome: rgba(30, 30, 32, 0.88);
+  --cn-glass-border: rgba(255, 255, 255, 0.12);
+  --cn-glass-highlight: rgba(255, 255, 255, 0.18);
+  --cn-glass-shade: rgba(0, 0, 0, 0.3);
+  --cn-mica-sidebar: rgba(0, 0, 0, 0.12);
+  --cn-mica-content: rgba(28, 28, 30, 0.72);
+  --cn-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3), 0 1px 1px rgba(0, 0, 0, 0.2);
+  --cn-shadow-md: 0 2px 8px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.24);
+  --cn-shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --cn-shadow-xl: 0 16px 48px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.3);
+}
+/* 关掉毛玻璃时，菜单和悬停提示也是实底（和改版前一样） */
+[data-glass='off']:is([data-view='clipboard'], [data-view='preview'], [data-view='clip-peek'], [data-view='clip-ghost']) {
+  --cn-menu-bg: var(--cn-bg-elevated);
+  --cn-menu-filter: none;
+  --cn-tooltip-bg: var(--cn-bg-elevated);
+  --cn-tooltip-filter: none;
 }

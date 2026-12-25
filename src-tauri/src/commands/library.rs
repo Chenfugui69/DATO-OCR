@@ -4,12 +4,14 @@ use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
 
 use super::blocking;
+use super::system::shell_open;
 use crate::error::{AppError, AppResult};
 use crate::platform::{self, ClipboardPayload};
 use crate::state::state;
 use crate::storage::clipboard as clip_repo;
 use crate::storage::ocr::{self as ocr_repo, OcrPage, OcrQuery};
 use crate::storage::screenshots::{self as repo, ShotPage, ShotQuery};
+use crate::totp::guard;
 use crate::{capture, imaging, library, ocr, pin, wm};
 
 #[tauri::command]
@@ -53,7 +55,8 @@ pub async fn library_copy(app: AppHandle, id: i64) -> AppResult<()> {
             return Ok(());
         }
         let (image, scale) = library::load_scaled(&app, id)?;
-        platform::clipboard_write(&ClipboardPayload::Image { image, png: None, scale })?;
+        let png = crate::imaging::alpha_png(&image, scale)?;
+        platform::clipboard_write(&ClipboardPayload::Image { image, png, scale })?;
         wm::toast(&app, "success", "已复制到剪贴板");
         Ok(())
     })
@@ -70,7 +73,8 @@ fn shots_payload(app: &AppHandle, ids: &[i64]) -> AppResult<ClipboardPayload> {
         [] => Err(AppError::msg("没有选中的记录")),
         [one] if one.kind != library::KIND_GIF => {
             let (image, scale) = library::load_scaled(app, one.id)?;
-            Ok(ClipboardPayload::Image { image, png: None, scale })
+            let png = crate::imaging::alpha_png(&image, scale)?;
+            Ok(ClipboardPayload::Image { image, png, scale })
         }
         _ => Ok(ClipboardPayload::Files(
             shots.iter().map(|s| st.paths.abs(&s.file_path)).collect(),
@@ -141,7 +145,7 @@ pub async fn library_pin(app: AppHandle, id: i64) -> AppResult<()> {
 pub async fn library_save_as(app: AppHandle, id: i64) -> AppResult<()> {
     blocking(move || {
         let (image, scale) = library::load_scaled(&app, id)?;
-        let settings = state(&app).settings.read().capture.clone();
+        let settings = capture::settings_for(&state(&app).settings.read().capture, &image);
         if let Some(path) = capture::ask_save_path(&app, &settings)? {
             capture::write_image_file(&image, &path, &settings, scale)?;
             wm::toast(&app, "success", "已保存");
@@ -155,9 +159,8 @@ pub async fn library_save_as(app: AppHandle, id: i64) -> AppResult<()> {
 pub async fn library_reveal(app: AppHandle, id: i64) -> AppResult<()> {
     let st = state(&app);
     let shot = st.db.with(|c| repo::get(c, id))?;
-    app.opener()
-        .reveal_item_in_dir(st.paths.abs(&shot.file_path))
-        .map_err(|e| AppError::msg(e.to_string()))
+    let path = st.paths.abs(&shot.file_path);
+    shell_open(app, move |app| app.opener().reveal_item_in_dir(path)).await
 }
 
 #[tauri::command]
@@ -322,6 +325,11 @@ pub async fn library_upload(app: AppHandle, id: i64) -> AppResult<String> {
                     "文件太大，超过 {} MB",
                     crate::upload::MAX_FILE / 1024 / 1024
                 )));
+            }
+            // 新截的带两步验证二维码的图不进截图库，这里防的是以前就存下的：发出去之前一样要问
+            let secret = imaging::load(&path).is_ok_and(|image| guard::has_secret(&image));
+            if secret && !guard::confirm_send(&app) {
+                return Err(AppError::msg("已取消"));
             }
             let name = path
                 .file_name()

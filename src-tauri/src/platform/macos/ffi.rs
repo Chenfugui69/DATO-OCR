@@ -75,6 +75,8 @@ pub const kVK_ANSI_C: u16 = 0x08;
 pub const kVK_ANSI_V: u16 = 0x09;
 /// 左 ⌘
 pub const kVK_Command: u16 = 0x37;
+/// 小键盘的 0–9（8 前面空了一个号）
+pub const kVK_ANSI_Keypad: [u16; 10] = [0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5B, 0x5C];
 pub const kVK_Return: i64 = 0x24;
 pub const kVK_Delete: i64 = 0x33;
 pub const kVK_Escape: i64 = 0x35;
@@ -192,6 +194,8 @@ extern "C" {
         button: u32,
     ) -> CGEventRef;
     pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    /// 这个按键打出来的是什么字（不写的话按键盘布局算）
+    pub fn CGEventKeyboardSetUnicodeString(event: CGEventRef, length: usize, string: *const u16);
     /// 滚轮事件（units：0 = 像素，1 = 行）
     pub fn CGEventCreateScrollWheelEvent2(
         source: CGEventSourceRef,

@@ -1,6 +1,6 @@
 // 自己画的右键菜单（贴图用，见 popmenu.rs）：和程序别处一样的样子 —— 图标、快捷键、勾选、深浅色。
 // 一排小操作（旋转、翻转）做成一行图标按钮，不占好几行。
-// ↑↓ 选、回车确定、Esc 或点别处（窗口失焦）收起。
+// ↑↓ 选、回车确定、Esc 或点别处收起（点别处主要由 Rust 的 outside.rs 盯着，失焦是第二条路）。
 
 import clsx from 'clsx';
 import {
@@ -19,6 +19,7 @@ import {
   Crop,
   History,
   ImageUp,
+  KeyRound,
   ChevronDown,
   ClipboardPaste,
   ExternalLink,
@@ -32,6 +33,7 @@ import {
   Power,
   ScrollText,
   Settings,
+  Square,
   Timer,
   Eye,
   FlipHorizontal2,
@@ -54,11 +56,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { useEvent } from '@/lib/events';
 import { SHEET_ICONS } from '@/views/capture/sheetMenu';
 import { popmenu } from '@/lib/ipc';
+import { shortcutLabel } from '@/lib/platform';
 import type { PopItem } from '@/lib/types';
 
 const ICONS: Record<string, LucideIcon> = {
@@ -67,6 +70,7 @@ const ICONS: Record<string, LucideIcon> = {
   ocr: ScanText,
   translate: Languages,
   qr: ScanQrCode,
+  key: KeyRound,
   table: Table2,
   formula: Sigma,
   edit: PenLine,
@@ -84,6 +88,7 @@ const ICONS: Record<string, LucideIcon> = {
   // 贴图里表格的右键菜单
   ...SHEET_ICONS,
   // 托盘菜单（Windows，见 tray.rs 的 open_menu）
+  stop: Square,
   capture: Crop,
   timer: Timer,
   instant: Camera,
@@ -129,11 +134,19 @@ export default function PopMenuView() {
   // 展开着的子菜单（"移动到分组"这种）：就地在下面展开，不另开一层
   const [open, setOpen] = useState<Set<string>>(() => new Set());
   const box = useRef<HTMLDivElement>(null);
+  /** 现在画着的是第几个菜单。收起时带上：菜单开着时又弹了一个新的，旧的那次失焦迟到了也关不掉新的 */
+  const seq = useRef(0);
+  const close = useCallback(() => void popmenu.close(seq.current), []);
 
   useEffect(() => {
-    void popmenu.items().then((p) => p && setItems(p.items));
+    void popmenu.items().then((p) => {
+      if (!p) return;
+      seq.current = p.seq;
+      setItems(p.items);
+    });
   }, []);
   useEvent('popmenu-items', (p) => {
+    seq.current = p.seq;
     setItems(p.items);
     setActive(-1);
     setOpen(new Set());
@@ -150,10 +163,10 @@ export default function PopMenuView() {
   // 点别处：窗口失焦就收起
   useEffect(() => {
     const unlisten = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-      if (!focused) void popmenu.close();
+      if (!focused) close();
     });
     return () => void unlisten.then((fn) => fn());
-  }, []);
+  }, [close]);
 
   // 摊平成一行一行（展开的子菜单跟在它下面）
   const rows: Row[] = [];
@@ -182,7 +195,7 @@ export default function PopMenuView() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const cur = rows[active]?.it;
-      if (e.key === 'Escape') void popmenu.close();
+      if (e.key === 'Escape') close();
       else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         const at = pickable.indexOf(active);
@@ -197,7 +210,15 @@ export default function PopMenuView() {
   });
 
   return (
-    <div className="pm-root" style={{ padding: MARGIN }} onContextMenu={(e) => e.preventDefault()}>
+    <div
+      className="pm-root"
+      style={{ padding: MARGIN }}
+      onContextMenu={(e) => e.preventDefault()}
+      onPointerDown={(e) => {
+        // 按在四周留给阴影的那圈里：看着已经是菜单外面了
+        if (!box.current?.contains(e.target as Node)) close();
+      }}
+    >
       <div ref={box} className="pm-menu" role="menu">
         {rows.map(({ it, depth }, i) => {
           if (it.kind === 'separator') return <div key={i} className="pm-sep" role="separator" />;
@@ -217,7 +238,7 @@ export default function PopMenuView() {
                       aria-pressed={b.on}
                       onClick={() => void popmenu.pick(b.id)}
                     >
-                      {b.text ?? <I size={16} strokeWidth={1.6} />}
+                      {b.text ?? <I size={16} strokeWidth={1.75} />}
                     </button>
                   );
                 })}
@@ -236,19 +257,15 @@ export default function PopMenuView() {
               className={clsx('pm-item', i === active && 'is-active', it.danger && 'pm-item--danger', depth > 0 && 'pm-item--sub', it.checked && 'is-checked')}
               disabled={it.disabled}
               onPointerEnter={() => setActive(i)}
+              // 鼠标点的不拿焦点：Windows 上点开子菜单再按方向键，焦点框会留在刚点的那项上，和高亮的那项同时亮着
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => choose(it)}
             >
               {/* 有图标的：图标照画，勾上的末尾打勾；没图标的勾画在图标的位置 */}
-              <span className="pm-item__icon">{I ? <I size={15} strokeWidth={1.6} /> : it.checked ? <Check size={15} strokeWidth={2} /> : null}</span>
+              <span className="pm-item__icon">{I ? <I size={16} strokeWidth={1.75} /> : it.checked ? <Check size={14} strokeWidth={2} /> : null}</span>
               <span className="pm-item__label">{it.label}</span>
-              {it.shortcut && (
-                <span className="pm-item__key">
-                  {it.shortcut.split('+').map((k, n) => (
-                    <kbd key={n}>{k}</kbd>
-                  ))}
-                </span>
-              )}
-              {I && it.checked && <Check className="pm-item__tick" size={14} strokeWidth={2.2} />}
+              {it.shortcut && <span className="pm-item__key">{shortcutLabel(it.shortcut)}</span>}
+              {I && it.checked && <Check className="pm-item__tick" size={14} strokeWidth={2} />}
               {it.submenu && <ChevronDown className={clsx('pm-item__chev', expanded && 'is-open')} size={14} strokeWidth={2} />}
             </button>
           );
@@ -257,53 +274,55 @@ export default function PopMenuView() {
       <style>{`
         html[data-view='popmenu'], html[data-view='popmenu'] body { background: transparent !important; overflow: hidden; }
         .pm-root { position: fixed; inset: 0; }
+        /* 和程序里的菜单（ui.css 的 .cn-menu）一个样子，用同一套 --cn-menu-* 令牌。阴影不用那边的 --cn-shadow-float：
+           它往下伸 68px，这个窗口四周只留了 MARGIN 24 */
         .pm-menu {
-          display: inline-flex; flex-direction: column; min-width: 216px; padding: 6px;
-          border-radius: 12px; background: var(--cn-bg-elevated, var(--cn-bg));
-          box-shadow: 0 0 0 0.5px var(--cn-separator), 0 2px 6px rgba(0,0,0,0.12), 0 10px 22px -6px rgba(0,0,0,0.3);
-          font: 400 13px/1 var(--cn-font-sans); color: var(--cn-label);
-          animation: pm-in 140ms cubic-bezier(0.2, 0.9, 0.3, 1.1);
+          display: inline-flex; flex-direction: column; min-width: 216px; padding: var(--cn-menu-pad);
+          border-radius: var(--cn-menu-radius); background: var(--cn-menu-bg);
+          box-shadow: 0 0 0 0.5px var(--cn-edge), 0 6px 18px rgba(16,17,20,0.18);
+          font: var(--cn-text-body); color: var(--cn-label);
+          /* 晚 1ms 才开始：菜单项一到就要量大小，那一刻动画还没起步，量到的是原大；不然量到的是缩小的样子，
+             窗口跟着小一圈，右边和下边的阴影被切掉 */
+          animation: pm-in 140ms cubic-bezier(0.2, 0.9, 0.3, 1.1) 1ms;
           transform-origin: var(--pm-origin, top left);
           user-select: none;
         }
+        .pm-menu:empty { animation: none; }
+        [data-theme='dark'] .pm-menu { box-shadow: 0 0 0 0.5px var(--cn-edge), 0 6px 18px rgba(0,0,0,0.4); }
         @keyframes pm-in { from { opacity: 0; transform: scale(0.96); } }
         .pm-item {
-          display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 8px 0 9px;
-          border: 0; border-radius: 7px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: default;
-          transition: background 80ms ease;
+          display: flex; align-items: center; gap: var(--cn-menu-item-gap); height: var(--cn-menu-item-height); padding: 0 var(--cn-menu-item-pad);
+          border: 0; border-radius: var(--cn-menu-item-radius); background: transparent; color: inherit; font: inherit; text-align: left; cursor: default;
+          transition: background-color 80ms ease;
         }
-        .pm-item.is-active:not(:disabled) { background: color-mix(in srgb, var(--cn-accent) 16%, transparent); }
-        .pm-item.is-active:not(:disabled) .pm-item__icon { color: var(--cn-accent); opacity: 1; }
-        .pm-item:active:not(:disabled) { background: color-mix(in srgb, var(--cn-accent) 24%, transparent); }
+        .pm-item.is-active:not(:disabled) { background: var(--cn-menu-active-bg); }
+        .pm-item:active:not(:disabled) { background: var(--cn-control-hover); }
         .pm-item:disabled { opacity: 0.4; }
-        .pm-item--danger { color: var(--cn-red, #ff3b30); }
-        .pm-item--danger .pm-item__icon { color: inherit; }
-        .pm-item--danger.is-active:not(:disabled) { background: color-mix(in srgb, var(--cn-red, #ff3b30) 14%, transparent); }
-        .pm-item--danger.is-active:not(:disabled) .pm-item__icon { color: inherit; }
-        .pm-item__icon { display: inline-grid; place-items: center; width: 18px; color: var(--cn-label-secondary); opacity: 0.9; }
+        /* 焦点框画在里面：上下两项紧挨着，画在外面会被下一项的底色盖掉一边 */
+        .pm-item:focus-visible, .pm-icon:focus-visible { outline-offset: -2px; }
+        .pm-item__icon { display: inline-grid; place-items: center; flex: none; width: 16px; color: var(--cn-label-secondary); }
         .pm-item__label { flex: 1; white-space: nowrap; }
-        .pm-item__key { display: inline-flex; gap: 3px; margin-left: 20px; }
-        .pm-item__key kbd {
-          min-width: 18px; height: 18px; padding: 0 5px; display: inline-grid; place-items: center;
-          border-radius: 5px; font: 500 11px/1 var(--cn-font-sans); color: var(--cn-label-secondary);
-          background: var(--cn-fill-tertiary, rgba(127,127,127,0.12));
-        }
-        .pm-sep { height: 0.5px; margin: 5px 10px; background: var(--cn-separator); }
-        .pm-item--sub { padding-left: 37px; height: 30px; }
-        .pm-item.is-checked { color: var(--cn-accent); }
-        .pm-item.is-checked .pm-item__icon { color: var(--cn-accent); }
+        .pm-item__key { margin-left: 20px; font: var(--cn-text-callout); color: var(--cn-label-secondary); white-space: nowrap; }
+        .pm-item--danger, .pm-item--danger .pm-item__icon { color: var(--cn-red); }
+        .pm-item--danger.is-active:not(:disabled), .pm-item--danger.is-active:not(:disabled) .pm-item__icon { color: var(--cn-red-on-control); }
+        /* 分组靠留白，不画线 */
+        .pm-sep { height: var(--cn-menu-sep-height); flex: none; }
+        .pm-item--sub { padding-left: 36px; }
+        /* 勾上的：文字照常，主色只给末尾的对勾（没图标的给开头的对勾） */
         .pm-item__tick { margin-left: 14px; color: var(--cn-accent); flex: none; }
-        .pm-item__chev { margin-left: 14px; flex: none; opacity: 0.55; transition: transform 160ms ease; }
+        .pm-item.is-checked .pm-item__icon:not(:has(~ .pm-item__tick)) { color: var(--cn-accent); }
+        .pm-item__chev { margin-left: 14px; flex: none; color: var(--cn-label-secondary); transition: transform 160ms ease; }
         .pm-item__chev.is-open { transform: rotate(180deg); }
-        .pm-row { display: flex; align-items: center; gap: 2px; height: 32px; padding: 0 4px 0 34px; }
-        .pm-row__label { flex: 1; white-space: nowrap; color: var(--cn-label-secondary); }
+        /* 一行小按钮：名字和上下各项的文字对齐（10 + 16 + 10） */
+        .pm-row { display: flex; align-items: center; gap: 2px; height: var(--cn-menu-item-height); padding: 0 4px 0 36px; }
+        .pm-row__label { flex: 1; margin-right: 10px; white-space: nowrap; color: var(--cn-label-secondary); }
         .pm-icon {
-          display: grid; place-items: center; width: 28px; height: 26px; border: 0; border-radius: 6px;
-          background: transparent; color: var(--cn-label-secondary); cursor: default;
+          display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: var(--cn-menu-item-radius);
+          background: transparent; color: var(--cn-label-secondary); cursor: default; transition: background-color 80ms ease;
         }
-        .pm-icon:hover { background: var(--cn-bg-hover); color: var(--cn-label); }
-        .pm-icon--text { width: auto; min-width: 34px; padding: 0 5px; font: 500 11.5px/1 var(--cn-font-sans); font-variant-numeric: tabular-nums; }
-        .pm-icon.is-on { background: var(--cn-accent); color: var(--cn-label-on-accent, #fff); }
+        .pm-icon:hover { background: var(--cn-control); color: var(--cn-label); }
+        .pm-icon--text { width: auto; min-width: 36px; padding: 0 5px; font: 500 12px/1 var(--cn-font-sans); font-variant-numeric: tabular-nums; }
+        .pm-icon.is-on { background: var(--cn-accent-subtle); color: var(--cn-accent-on-subtle); }
       `}</style>
     </div>
   );

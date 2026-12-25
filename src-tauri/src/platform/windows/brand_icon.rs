@@ -1,0 +1,264 @@
+//! 换窗口、任务栏、托盘、快捷方式的图标。八款都在 exe 的资源里（见 build.rs），按资源号取。
+//!
+//! 任务栏上的图标有两个来源：正在运行的窗口用窗口自己的图标（`WM_SETICON`），固定在任务栏上的用快捷方式的图标，
+//! 所以两样都要改。exe 文件自己的图标改不了，一直是默认那款。
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use tauri::image::Image;
+use tauri::{AppHandle, Manager, WebviewWindow};
+use windows::core::{w, Interface, GUID, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READWRITE,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_RoamingAppData, IShellLinkW, SHChangeNotify,
+    SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT, SHCNE_UPDATEITEM, SHCNF_PATHW, SLGP_RAWPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
+    SYSTEM_METRICS_INDEX, SM_CXICON, SM_CXSMICON, WM_SETICON,
+};
+
+use crate::brand_ids::{FIRST_RESOURCE, VARIANTS};
+
+/// exe 自己的图标（tauri-build 用的号）
+const EXE_ICON: u16 = 32512;
+
+fn resource(variant: Option<usize>) -> u16 {
+    match variant {
+        Some(i) if i < VARIANTS.len() => FIRST_RESOURCE + i as u16,
+        _ => EXE_ICON,
+    }
+}
+
+/// 换成第几款；None = 换回默认那款。主线程上调
+pub fn apply(app: &AppHandle, variant: Option<usize>) {
+    let id = resource(variant);
+    for window in app.webview_windows().values() {
+        set_window_icon(window, id);
+    }
+    update_shortcuts(id);
+}
+
+/// 新建的窗口补上。主线程上调
+pub fn apply_to_window(window: &WebviewWindow, variant: usize) {
+    set_window_icon(window, resource(Some(variant)));
+}
+
+/// 托盘图标，按系统要的大小取（小尺寸那几档图形画得更大，看得清）
+pub fn tray(variant: Option<usize>) -> Option<Image<'static>> {
+    // SAFETY: 只读系统参数
+    let side = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.max(16) as u32;
+    Image::from_icon_resource(resource(variant), side, side)
+        .map_err(|err| tracing::warn!("取托盘图标失败：{err}"))
+        .ok()
+}
+
+/// 小的（标题栏、Alt+Tab 的角标）和大的（任务栏、Alt+Tab）都要设，Tauri 的 `set_icon` 只设小的
+fn set_window_icon(window: &WebviewWindow, id: u16) {
+    let Ok(handle) = super::effects::native_handle(window) else {
+        return;
+    };
+    let hwnd = HWND(handle as *mut core::ffi::c_void);
+    // SAFETY: 窗口是自己的、在它所属的线程（主线程）上发消息，不会互相等；图标句柄整个进程期间都留着
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        for (which, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            if let Some(icon) = load(id, metric, dpi) {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon)));
+            }
+        }
+    }
+}
+
+/// 按系统要的大小从 exe 里取一个图标。窗口用着的图标不能释放，所以取过的都留着，下次直接用
+fn load(id: u16, metric: SYSTEM_METRICS_INDEX, dpi: u32) -> Option<isize> {
+    static ICONS: Mutex<Option<HashMap<(u16, i32), isize>>> = Mutex::new(None);
+    // SAFETY: 只读系统参数
+    let side = unsafe { GetSystemMetricsForDpi(metric, dpi) };
+    let mut icons = ICONS.lock();
+    let icons = icons.get_or_insert_with(HashMap::new);
+    if let Some(icon) = icons.get(&(id, side)) {
+        return Some(*icon);
+    }
+    // SAFETY: 从自己的 exe 里取资源；资源号按 MAKEINTRESOURCE 的写法放在指针里
+    let icon = unsafe {
+        let module = GetModuleHandleW(PCWSTR::null()).ok()?;
+        LoadImageW(
+            Some(module.into()),
+            PCWSTR(id as usize as *const u16),
+            IMAGE_ICON,
+            side,
+            side,
+            LR_DEFAULTCOLOR,
+        )
+    };
+    match icon {
+        Ok(icon) => {
+            icons.insert((id, side), icon.0 as isize);
+            Some(icon.0 as isize)
+        }
+        Err(err) => {
+            tracing::warn!(id, side, "取窗口图标失败：{err}");
+            None
+        }
+    }
+}
+
+// ───────────────────────── 快捷方式 ─────────────────────────
+
+/// 开始菜单、桌面、固定在任务栏上的快捷方式跟着换。只动指向本程序的，出错只记日志
+fn update_shortcuts(id: u16) {
+    // 测试实例（数据放在别处）不碰用户的快捷方式
+    if std::env::var_os("CHENOCR_TEST_DATA_DIR").is_some() {
+        return;
+    }
+    // 连点着换几款时，只做最后一次
+    static LATEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    use std::sync::atomic::Ordering;
+    let turn = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
+    let spawned = std::thread::Builder::new()
+        .name("brand-icon".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            if LATEST.load(Ordering::SeqCst) != turn {
+                return;
+            }
+            // SAFETY: 这条线程自己初始化、自己收尾；COM 对象都在 `scan` 里用完就放
+            unsafe {
+                if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                    return;
+                }
+                scan(id);
+                CoUninitialize();
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::warn!("起不了换快捷方式图标的线程：{err}");
+    }
+}
+
+/// 调用前这条线程要初始化过 COM
+unsafe fn scan(id: u16) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let pinned = known_folder(&FOLDERID_RoamingAppData)
+        .map(|p| p.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
+    // 公共桌面、所有用户的开始菜单要管理员权限，不碰
+    let mut links = Vec::new();
+    for dir in [known_folder(&FOLDERID_Programs), known_folder(&FOLDERID_Desktop), pinned]
+        .into_iter()
+        .flatten()
+    {
+        collect_links(&dir, 0, &mut links);
+    }
+    for link in links {
+        match unsafe { retarget(&link, &exe, id) } {
+            Ok(true) => tracing::info!(id, "快捷方式的图标换好了"),
+            Ok(false) => {}
+            Err(err) => tracing::warn!("换快捷方式的图标失败：{err}"),
+        }
+    }
+}
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    // SAFETY: 返回的字符串由 CoTaskMemFree 释放
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as *const core::ffi::c_void));
+        text.map(PathBuf::from)
+    }
+}
+
+/// 文件夹里的 .lnk，开始菜单往下多看一层（程序自己的文件夹）
+fn collect_links(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth < 1 {
+                collect_links(&path, depth + 1, out);
+            }
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            out.push(path);
+        }
+    }
+}
+
+/// 一个快捷方式：目标正好是本程序才改，图标已经对了就不写。返回改了没有
+unsafe fn retarget(link: &Path, exe: &Path, id: u16) -> windows::core::Result<bool> {
+    let file = wide(link);
+    unsafe {
+        let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let persist: IPersistFile = shell.cast()?;
+        persist.Load(PCWSTR(file.as_ptr()), STGM_READWRITE)?;
+
+        let mut buf = [0u16; 1024];
+        shell.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
+        if !same_file(&from_wide(&buf), exe) {
+            return Ok(false);
+        }
+        let mut icon_path = [0u16; 1024];
+        let mut index = 0i32;
+        shell.GetIconLocation(&mut icon_path, &mut index)?;
+        let now = from_wide(&icon_path);
+        // 默认那款就不写图标，快捷方式自己用 exe 的
+        let is_default = id == EXE_ICON;
+        let done = if is_default {
+            now.as_os_str().is_empty()
+        } else {
+            same_file(&now, exe) && index == -i32::from(id)
+        };
+        // 用户自己给快捷方式挑过别的图标：留着，不替他换
+        let ours = now.as_os_str().is_empty() || same_file(&now, exe);
+        if done || !ours {
+            return Ok(false);
+        }
+        if is_default {
+            shell.SetIconLocation(w!(""), 0)?;
+        } else {
+            let target = wide(exe);
+            // 负数 = 按资源号取，不是第几个
+            shell.SetIconLocation(PCWSTR(target.as_ptr()), -i32::from(id))?;
+        }
+        persist.Save(PCWSTR(file.as_ptr()), true)?;
+        SHChangeNotify(
+            SHCNE_UPDATEITEM,
+            SHCNF_PATHW,
+            Some(file.as_ptr() as *const core::ffi::c_void),
+            None,
+        );
+    }
+    Ok(true)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let plain = |p: &Path| {
+        let s = p.to_string_lossy().to_lowercase();
+        s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+    };
+    !a.as_os_str().is_empty() && plain(a) == plain(b)
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn from_wide(buf: &[u16]) -> PathBuf {
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    PathBuf::from(OsString::from_wide(&buf[..end]))
+}

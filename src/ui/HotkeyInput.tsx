@@ -71,6 +71,10 @@ export function HotkeyInput({
   const { t } = useTranslation();
   const [recording, setRecording] = useState(false);
   const ref = useRef<HTMLButtonElement>(null);
+  // 录到一半外面重画一次，`onChange` 就是个新函数。不能让下面的效果跟着重来：恢复、再暂停是两条并发的命令，
+  // 先后颠倒的话快捷键没停住，按下的组合直接触发了功能
+  const change = useRef(onChange);
+  change.current = onChange;
 
   useEffect(() => {
     if (!recording) return;
@@ -83,13 +87,13 @@ export function HotkeyInput({
         return;
       }
       if (e.key === 'Backspace' && !e.ctrlKey && !e.altKey && !e.shiftKey) {
-        onChange('');
+        change.current('');
         setRecording(false);
         return;
       }
       const accel = accelFromEvent(e);
       if (accel) {
-        onChange(accel);
+        change.current(accel);
         setRecording(false);
       }
     };
@@ -98,7 +102,7 @@ export function HotkeyInput({
       window.removeEventListener('keydown', onKey, true);
       void system.resumeHotkeys();
     };
-  }, [recording, onChange]);
+  }, [recording]);
 
   return (
     <button

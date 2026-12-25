@@ -1,6 +1,6 @@
 //! 选中的这段字值不值得弹划词按钮。网址、路径、文件名、一串数字或编号、代码用不着翻译，按钮冒出来只是打扰。
 //!
-//! 只在系统肯告诉我们选中了什么字时才判断（见 `SelectionEvent::Selected::text`）。拿不准的一律算"值得"：
+//! 只在知道选中了什么字时才判断（系统告诉的，见 `SelectionEvent::Selected::text`；或者看屏幕认出来的，见 `glimpse`）。拿不准的一律算"值得"：
 //! 多弹一次只是多一颗小圆点，少弹一次是想翻译时找不到入口。快捷键、按住修饰键选字不走这里，什么都能翻。
 
 /// 这段字像是给人读的（要弹按钮）。
@@ -23,7 +23,7 @@ pub fn worth_translating(text: &str) -> bool {
 }
 
 /// 网址、邮箱。
-fn is_link(token: &str) -> bool {
+pub(super) fn is_link(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     if lower.starts_with("www.") || lower.starts_with("mailto:") {
         return true;
@@ -65,7 +65,7 @@ fn is_path(text: &str) -> bool {
 
 /// 单独一截、不是普通单词的英文数字串：文件名、域名、版本号、哈希、变量名、带括号的调用……
 /// 普通单词 = 字母开头，只有字母、数字、连字符、撇号（"state-of-the-art"、"don't"、"COVID-19"）。
-fn is_machine_token(token: &str) -> bool {
+pub(super) fn is_machine_token(token: &str) -> bool {
     if !token.is_ascii() {
         return false;
     }

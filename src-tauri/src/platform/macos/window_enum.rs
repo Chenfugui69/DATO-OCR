@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
@@ -133,6 +133,60 @@ pub fn window_at(x: i32, y: i32) -> Option<WindowHandle> {
     Some(WindowHandle(encode_handle(hit.pid, hit.id)))
 }
 
+/// 鼠标现在在不在"帮手"的窗口上。它们属于别的程序，但点它们不等于离开我们的浮层：
+/// - 输入法：候选框、表情面板、按住字母弹出来的重音选择、菜单栏里的输入法菜单 —— 是在往我们的输入框里打字；
+/// - 系统截图（⇧⌘4 / ⇧⌘5）的蒙层 —— 多半就是想截开着的浮层，一按下就收掉就截不到了。
+///
+/// 从上往下看鼠标底下的窗口，看到普通窗口（第 0 层）为止：有的程序在最上面盖着一层看不见、点得穿的窗口。
+pub fn cursor_on_helper() -> bool {
+    let Some(at) = cursor_point() else {
+        return false;
+    };
+    let own = own_pid();
+    for w in on_screen_windows() {
+        let b = w.bounds;
+        let hit = w.pid != own
+            && w.alpha >= 0.05
+            && at.x >= b.origin.x
+            && at.x < b.origin.x + b.size.width
+            && at.y >= b.origin.y
+            && at.y < b.origin.y + b.size.height;
+        if !hit {
+            continue;
+        }
+        if process_path(w.pid).is_some_and(|path| is_helper(&path)) {
+            return true;
+        }
+        if w.layer <= 0 {
+            break;
+        }
+    }
+    false
+}
+
+/// 按拥有窗口的那个进程的路径认：系统自带的和第三方的输入法都装在某个「Input Methods」目录里，
+/// 系统画输入提示、切换输入法的几个小程序名字里带 TextInput，系统截图是 screencaptureui
+fn is_helper(path: &str) -> bool {
+    path.contains("/Input Methods/")
+        || path.contains("TextInput")
+        || path.contains("/screencaptureui.app/")
+}
+
+/// 进程的可执行文件路径。输入法有的是扩展、没有登记成应用，`NSRunningApplication` 查不到，问内核
+fn process_path(pid: i32) -> Option<String> {
+    extern "C" {
+        fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, size: u32) -> i32;
+    }
+    /// 系统规定的最大长度（PROC_PIDPATHINFO_MAXSIZE）
+    const MAX: usize = 4096;
+    let mut buf = vec![0u8; MAX];
+    // SAFETY: 往我们给的缓冲里写，不超过给的长度；返回写了多少字节，出错是 0 或负数。
+    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), MAX as u32) };
+    let len = usize::try_from(len).ok().filter(|n| *n > 0)?;
+    buf.truncate(len);
+    String::from_utf8(buf).ok()
+}
+
 pub fn is_own_window(window: WindowHandle) -> bool {
     handle_pid(window.0) == own_pid()
 }
@@ -192,6 +246,14 @@ pub fn app_info_of(window: WindowHandle) -> Option<AppInfo> {
     })
 }
 
+/// 窗口所属应用的包标识，小写
+pub fn bundle_id_of(window: WindowHandle) -> Option<String> {
+    autoreleasepool(|_| {
+        let id = running_app(handle_pid(window.0))?.bundleIdentifier()?;
+        Some(id.to_string().to_lowercase())
+    })
+}
+
 /// 鼠标位置（全局点坐标）。
 pub fn cursor_point() -> Option<CGPoint> {
     // SAFETY: 空来源的事件带着当前鼠标位置；用完释放。
@@ -208,6 +270,26 @@ pub fn cursor_point() -> Option<CGPoint> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn helpers_are_told_by_path() {
+        for path in [
+            "/System/Library/Input Methods/SCIM.app/Contents/PlugIns/SCIM_Extension.appex/Contents/MacOS/SCIM_Extension",
+            "/Library/Input Methods/WeType.app/Contents/MacOS/WeType",
+            "/System/Library/CoreServices/TextInputMenuAgent.app/Contents/MacOS/TextInputMenuAgent",
+            "/System/Library/CoreServices/screencaptureui.app/Contents/MacOS/screencaptureui",
+        ] {
+            assert!(super::is_helper(path), "{path}");
+        }
+        assert!(!super::is_helper("/Applications/Safari.app/Contents/MacOS/Safari"));
+    }
+
+    #[test]
+    fn own_process_has_a_path() {
+        let path = super::process_path(std::process::id() as i32).unwrap();
+        assert!(std::path::Path::new(&path).exists(), "{path}");
+        assert_eq!(super::process_path(-1), None);
+    }
+
     #[test]
     #[ignore]
     fn smoke_enumerate() {

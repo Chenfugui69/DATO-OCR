@@ -2,8 +2,8 @@
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { Check, Copy, Globe, Laptop, Monitor, RefreshCw, Smartphone, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Copy, Globe, Laptop, Monitor, RefreshCw, Smartphone, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useEvent } from '@/lib/events';
@@ -11,10 +11,12 @@ import { relativeTime } from '@/lib/format';
 import { capture, sync } from '@/lib/ipc';
 import { useSettings, useSettingsStore } from '@/lib/settings';
 import type { Settings, SyncPeer, SyncStatus } from '@/lib/types';
-import { Button, Select, Switch, TextField } from '@/ui/controls';
+import { Button, IconButton, Select, Switch, TextField } from '@/ui/controls';
 import { confirmDialog, notify } from '@/ui/overlays';
 
 import { Group, Row } from './settingsParts';
+import { BarTitle, PageTitle } from './PageTitle';
+import { useHeadEdge } from './useHeadEdge';
 
 /** 常见 WebDAV 服务。115 没有官方 WebDAV，要用 Alist / CloudDrive2 之类挂出来。 */
 const PRESETS = [
@@ -30,8 +32,8 @@ function presetOf(url: string): string {
 }
 
 function PeerIcon({ peer }: { peer: Pick<SyncPeer, 'kind' | 'platform'> }) {
-  if (peer.kind === 'web') return peer.platform === 'ios' || peer.platform === 'android' ? <Smartphone size={16} /> : <Globe size={16} />;
-  return peer.platform === 'macos' ? <Laptop size={16} /> : <Monitor size={16} />;
+  const Icon = peer.kind === 'web' ? (peer.platform === 'ios' || peer.platform === 'android' ? Smartphone : Globe) : peer.platform === 'macos' ? Laptop : Monitor;
+  return <Icon size={18} strokeWidth={1.75} />;
 }
 
 function formatCode(code: string) {
@@ -45,26 +47,39 @@ export function SyncPage() {
   const update = useSettingsStore((s) => s.update);
   const status = useQuery({ queryKey: ['sync-status'], queryFn: sync.status, refetchInterval: 5000 });
   useEvent('sync-changed', () => void qc.invalidateQueries({ queryKey: ['sync-status'] }));
+  // 顶栏盖在内容上面，滚起来之后底下垫一条玻璃（见 useHeadEdge）
+  const pageRef = useRef<HTMLElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useHeadEdge(pageRef, barRef, bodyRef);
 
-  if (!settings || !status.data) return null;
+  if (!settings) return null;
+  // 状态还没查回来时标题先出来，不然点进来先是一整页空白
   const s = status.data;
   const set = (mutate: (d: Settings) => void) => {
     update(mutate).catch(notify.error);
   };
 
   return (
-    <section className="page">
-      <div className="page__head">
-        <h1 className="page__title">{t('sync.title')}</h1>
+    <section ref={pageRef} className="page page--under page--column">
+      {/* 这一页没有筛选和操作，空着的一行留着：标题和别的几页在同一条线上，也能按住拖动窗口 */}
+      <div ref={barRef} className="lib-bar sync-bar edge-glass" data-tauri-drag-region>
+        <BarTitle title={t('sync.title')} />
       </div>
-      <div className="page__body">
+      <div ref={bodyRef} className="page__body sync">
+        <PageTitle title={t('sync.title')} />
         <div className="settings">
-          <p className="set-note sync-intro">{t('sync.intro')}</p>
-          <ThisDevice status={s} settings={settings} set={set} />
-          {s.pending.length > 0 && <PendingRequests status={s} />}
-          <LanGroup status={s} settings={settings} set={set} />
-          <WebdavGroup status={s} settings={settings} set={set} />
-          <OptionsGroup settings={settings} set={set} />
+          <p className="sync-intro">{t('sync.intro')}</p>
+          {/* 有人在等着点"同意"：放最上面，不用往下翻 */}
+          {!!s?.pending.length && <PendingRequests status={s} />}
+          {s && (
+            <>
+              <ThisDevice status={s} settings={settings} set={set} />
+              <LanGroup status={s} settings={settings} set={set} />
+              <WebdavGroup status={s} settings={settings} set={set} />
+              <OptionsGroup settings={settings} set={set} />
+            </>
+          )}
         </div>
       </div>
     </section>
@@ -98,7 +113,7 @@ function PendingRequests({ status }: { status: SyncStatus }) {
   const { t } = useTranslation();
   const decide = (id: string, ok: boolean) => void sync.approve(id, ok).catch(notify.error);
   return (
-    <Group id="sync-pending" title={t('sync.pending.title')}>
+    <Group id="sync-pending" title={t('sync.pending.title')} bare>
       {status.pending.map((r) => (
         <div key={r.id} className="set-row sync-request">
           <div className="sync-request__icon">
@@ -113,7 +128,7 @@ function PendingRequests({ status }: { status: SyncStatus }) {
           {r.sas && (
             <div className="sync-sas" title={t('sync.pending.sasDesc')}>
               <span>{t('sync.pending.sas')}</span>
-              <b className="cn-mono">{r.sas}</b>
+              <b className="sync-digits">{r.sas}</b>
             </div>
           )}
           <div className="set-row__control">
@@ -162,13 +177,12 @@ function HostMode({ status, settings, set }: { status: SyncStatus; settings: Set
           <div className="set-row__title">{t('sync.lan.code')}</div>
           <div className="set-row__desc">{t('sync.lan.codeDesc')}</div>
         </div>
-        <div className="sync-code__value cn-mono cn-numeric">{formatCode(status.code)}</div>
+        <div className="sync-digits">{formatCode(status.code)}</div>
         <div className="set-row__control">
-          <Button size="sm" variant="ghost" icon={Copy} onClick={() => copy(status.code)} title={t('sync.copy')} />
-          <Button
-            size="sm"
-            variant="ghost"
+          <IconButton icon={Copy} onClick={() => copy(status.code)} label={t('sync.copy')} title={t('sync.copy')} />
+          <IconButton
             icon={RefreshCw}
+            label={t('sync.lan.regenerate')}
             title={t('sync.lan.regenerate')}
             onClick={async () => {
               if (await confirmDialog({ title: t('sync.lan.regenerateAsk'), body: t('sync.lan.regenerateBody') })) {
@@ -179,21 +193,23 @@ function HostMode({ status, settings, set }: { status: SyncStatus; settings: Set
         </div>
       </div>
 
-      <Row title={t('sync.lan.web')} desc={t('sync.lan.webDesc')}>
+      <Row title={t('sync.lan.web')} hint={t('sync.lan.webDesc')}>
         <Switch checked={settings.sync.webEnabled} onChange={(v) => set((d) => void (d.sync.webEnabled = v))} />
       </Row>
       {settings.sync.webEnabled && url && (
         <div className="set-row sync-web">
-          {qr.data && <div className="sync-qr" dangerouslySetInnerHTML={{ __html: qr.data }} />}
+          {/* 二维码还没画好时先留着它的位置，出来时右边的字和下面的设备不挪 */}
+          {!qr.isError && <div className="sync-qr" dangerouslySetInnerHTML={{ __html: qr.data ?? '' }} />}
           <div className="sync-web__info">
-            <div className="set-row__title">{t('sync.lan.scan')}</div>
+            <div className="sync-web__title">{t('sync.lan.scan')}</div>
             <div className="set-row__desc">{t('sync.lan.scanDesc')}</div>
             <div className="sync-url">
               <code className="cn-mono">{url.replace(/#.*$/, '')}</code>
-              <Button size="sm" variant="ghost" icon={Copy} onClick={() => copy(url)} title={t('sync.copy')} />
+              <IconButton icon={Copy} size="sm" onClick={() => copy(url)} label={t('sync.copy')} title={t('sync.copy')} />
             </div>
             {status.urls.length > 1 && (
               <Select
+                align="start"
                 value={String(urlIndex)}
                 options={status.urls.map((u, i) => ({ value: String(i), label: u.replace(/^http:\/\/|\/#.*$/g, '') }))}
                 onChange={(v) => setUrlIndex(Number(v))}
@@ -203,13 +219,7 @@ function HostMode({ status, settings, set }: { status: SyncStatus; settings: Set
         </div>
       )}
 
-      {status.members.length > 0 && (
-        <div className="set-row sync-peers">
-          <div className="set-row__label">
-            <div className="set-row__title">{t('sync.lan.members')}</div>
-          </div>
-        </div>
-      )}
+      {status.members.length > 0 && <h3 className="sync-peers">{t('sync.lan.members')}</h3>}
       {status.members.map((p) => (
         <PeerRow key={p.deviceId} peer={p} />
       ))}
@@ -238,7 +248,7 @@ function PeerRow({ peer }: { peer: SyncPeer }) {
         </div>
       </div>
       <div className="set-row__control">
-        <Button size="sm" variant="ghost" onClick={remove}>
+        <Button size="sm" onClick={remove}>
           {t('sync.remove')}
         </Button>
       </div>
@@ -259,7 +269,7 @@ function MemberMode({ status }: { status: SyncStatus }) {
   return (
     <div className="set-row sync-peer">
       <div className={clsx('sync-peer__icon', hs?.online && 'is-online')}>
-        <Monitor size={16} />
+        <Monitor size={18} strokeWidth={1.75} />
       </div>
       <div className="set-row__label">
         <div className="set-row__title">{t('sync.member.joined', { name: host.name })}</div>
@@ -268,7 +278,7 @@ function MemberMode({ status }: { status: SyncStatus }) {
         </div>
       </div>
       <div className="set-row__control">
-        <Button size="sm" variant="ghost" onClick={leave}>
+        <Button size="sm" onClick={leave}>
           {t('sync.member.leave')}
         </Button>
       </div>
@@ -290,25 +300,11 @@ function JoinRow({ status }: { status: SyncStatus }) {
       <div className="set-row__label">
         <div className="set-row__title">{t('sync.join.title')}</div>
         <div className="set-row__desc">{t('sync.join.desc')}</div>
-        {j.phase === 'searching' && <div className="sync-join__state">{t('sync.join.searching')}</div>}
-        {j.phase === 'waiting' && (
-          <div className="sync-join__state">
-            {t('sync.join.waiting')} <b className="cn-mono sync-join__sas">{j.sas}</b>
-          </div>
-        )}
-        {j.phase === 'error' && <div className="set-row__error">{j.error}</div>}
-        {j.phase === 'done' && (
-          <div className="set-row__ok">
-            <Check size={12} /> {t('sync.join.done', { name: j.hostName ?? '' })}
-          </div>
-        )}
-        {manual && (
-          <TextField className="sync-join__addr" value={address} placeholder="192.168.1.8" onChange={(e) => setAddress(e.target.value)} />
-        )}
       </div>
-      <div className="set-row__control sync-join__control">
+      <div className="set-row__control">
+        {manual && <TextField className="sync-join__addr" value={address} placeholder="192.168.1.8" onChange={(e) => setAddress(e.target.value)} />}
         <TextField
-          className="sync-join__code cn-mono"
+          className="sync-join__code"
           value={code}
           placeholder="0000 0000"
           inputMode="numeric"
@@ -326,10 +322,20 @@ function JoinRow({ status }: { status: SyncStatus }) {
             {t('sync.join.join')}
           </Button>
         )}
-        <Button size="sm" variant="ghost" onClick={() => setManual((m) => !m)}>
+        <Button size="sm" onClick={() => setManual((m) => !m)}>
           {manual ? t('sync.join.auto') : t('sync.join.manual')}
         </Button>
       </div>
+      {/* 进行到哪一步：单独占一行。核对数字要和另一台电脑上的比，写大 */}
+      {j.phase === 'searching' && <div className="sync-join__state">{t('sync.join.searching')}</div>}
+      {j.phase === 'waiting' && (
+        <div className="sync-join__state sync-join__state--sas">
+          <span>{t('sync.join.waiting')}</span>
+          <b className="sync-digits">{j.sas}</b>
+        </div>
+      )}
+      {j.phase === 'error' && <div className="sync-join__state set-row__error">{j.error}</div>}
+      {j.phase === 'done' && <div className="sync-join__state set-row__ok">{t('sync.join.done', { name: j.hostName ?? '' })}</div>}
     </div>
   );
 }
@@ -387,12 +393,12 @@ function WebdavGroup({ status, settings, set }: { status: SyncStatus; settings: 
                 )
               }
             >
-              <Button size="sm" variant="ghost" icon={RefreshCw} onClick={() => void sync.webdavNow()}>
+              <Button size="sm" icon={RefreshCw} onClick={() => void sync.webdavNow()}>
                 {t('sync.dav.now')}
               </Button>
             </Row>
           )}
-          <Row title={t('sync.dav.interval')} desc={t('sync.dav.intervalDesc')}>
+          <Row title={t('sync.dav.interval')} hint={t('sync.dav.intervalDesc')}>
             <Select
               value={String(sy.webdavInterval)}
               options={[5, 10, 15, 30, 60, 120].map((n) => ({ value: String(n), label: t('sync.dav.seconds', { n }) }))}
@@ -417,7 +423,7 @@ function WebdavGroup({ status, settings, set }: { status: SyncStatus; settings: 
             <Button size="sm" variant="secondary" onClick={() => setEditing(true)}>
               {t('sync.dav.edit')}
             </Button>
-            <Button size="sm" variant="ghost" onClick={disconnect}>
+            <Button size="sm" onClick={disconnect}>
               {t('sync.dav.disconnect')}
             </Button>
           </Row>
@@ -428,10 +434,8 @@ function WebdavGroup({ status, settings, set }: { status: SyncStatus; settings: 
             <Select
               value={presetOf(url)}
               options={PRESETS.map((p) => ({ value: p.value, label: t(`sync.dav.presets.${p.value}`) }))}
-              onChange={(v) => {
-                const p = PRESETS.find((x) => x.value === v);
-                if (p && p.url) setUrl(p.url);
-              }}
+              // 选「自定义」就把地址清空让人自己填：留着原来的地址，下拉又会跳回原来那家
+              onChange={(v) => setUrl(PRESETS.find((x) => x.value === v)?.url ?? '')}
             />
           </Row>
           {presetOf(url) === '115' && <p className="set-row sync-dav-hint">{t('sync.dav.hint115')}</p>}
@@ -472,10 +476,10 @@ function OptionsGroup({ settings, set }: { settings: Settings; set: Setter }) {
   const sy = settings.sync;
   return (
     <Group id="sync-options" title={t('sync.options.title')} note={t('sync.options.note')}>
-      <Row title={t('sync.options.autoWrite')} desc={t('sync.options.autoWriteDesc')}>
+      <Row title={t('sync.options.autoWrite')} hint={t('sync.options.autoWriteDesc')}>
         <Switch checked={sy.autoWrite} onChange={(v) => set((d) => void (d.sync.autoWrite = v))} />
       </Row>
-      <Row title={t('sync.options.images')} desc={t('sync.options.imagesDesc')}>
+      <Row title={t('sync.options.images')} hint={t('sync.options.imagesDesc')}>
         <Switch checked={sy.sendImages} onChange={(v) => set((d) => void (d.sync.sendImages = v))} />
       </Row>
       {sy.sendImages && (

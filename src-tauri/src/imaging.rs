@@ -201,6 +201,12 @@ pub fn has_alpha(img: &RgbaImage) -> bool {
     img.as_raw().chunks_exact(4).any(|p| p[3] != 255)
 }
 
+/// 复制图片时另外带的那份 PNG：图里有透明的地方（自由选区、拼图的空处）才要，粘贴到认透明的程序里还是那个形状。
+/// 不透明的返回 None，不白编一遍
+pub fn alpha_png(img: &RgbaImage, scale: f64) -> AppResult<Option<Vec<u8>>> {
+    has_alpha(img).then(|| encode_png_scaled(img, scale)).transpose()
+}
+
 /// 给 WebView 显示用的编码：不透明走 BMP（快），带透明走 PNG。
 pub fn encode_for_webview(img: &RgbaImage) -> AppResult<(Vec<u8>, &'static str)> {
     if has_alpha(img) {
@@ -262,10 +268,85 @@ pub fn crop_opaque(img: &RgbaImage, rect: PhysicalRect) -> AppResult<RgbaImage> 
     Ok(out)
 }
 
+/// 拼图里的一块：范围（和画面同一个坐标），自由画的还有轮廓（同样是画面的坐标）
+pub type CollagePiece<'a> = (PhysicalRect, Option<&'a [[f64; 2]]>);
+
+/// 同一张画面上的几块按原来的相对位置拼成一张。空出来的地方填 `fill`，四周再多留 `pad` 像素。
+/// 返回图，和它在画面上的范围（带着留边，可能伸到画面外面去）。
+///
+/// `layer`：标注层和它左上角的位置。一块一块地叠，不是拼好了再叠：空出来的地方一笔也不会有，
+/// 打码块也保证先盖在自己那块上再拼。叠在一起的几块来自同一张画面、同一层标注，像素一样，看不出接缝
+pub fn collage(
+    screen: &RgbaImage,
+    pieces: &[CollagePiece],
+    layer: Option<(&RgbaImage, (i32, i32))>,
+    fill: [u8; 4],
+    pad: u32,
+) -> AppResult<(RgbaImage, PhysicalRect)> {
+    let bounds = PhysicalRect::new(0, 0, screen.width(), screen.height());
+    let on_screen: Vec<CollagePiece> = pieces
+        .iter()
+        .filter_map(|(rect, shape)| Some((rect.intersect(&bounds)?, *shape)))
+        .collect();
+    let left = on_screen.iter().map(|(r, _)| r.x).min();
+    let (Some(left), Some(top), Some(right), Some(bottom)) = (
+        left,
+        on_screen.iter().map(|(r, _)| r.y).min(),
+        on_screen.iter().map(|(r, _)| r.right()).max(),
+        on_screen.iter().map(|(r, _)| r.bottom()).max(),
+    ) else {
+        return Err(AppError::msg("选区在画面之外"));
+    };
+    let at = PhysicalRect::new(
+        left - pad as i32,
+        top - pad as i32,
+        (right - left) as u32 + pad * 2,
+        (bottom - top) as u32 + pad * 2,
+    );
+    let mut out = RgbaImage::from_pixel(at.width, at.height, image::Rgba(fill));
+    for (rect, shape) in on_screen {
+        let mut piece = crop_opaque(screen, rect)?;
+        if let Some((layer, (x, y))) = layer {
+            image::imageops::overlay(&mut piece, layer, i64::from(x - rect.x), i64::from(y - rect.y));
+        }
+        let cut = shape.is_some_and(|s| s.len() >= 3);
+        if let Some(shape) = shape.filter(|_| cut) {
+            let (ox, oy) = (f64::from(rect.x), f64::from(rect.y));
+            let local: Vec<[f64; 2]> = shape.iter().map(|[x, y]| [x - ox, y - oy]).collect();
+            mask_polygon(&mut piece, &local);
+        }
+        // 一行一行整段搬：4K 屏上几块加起来也就几毫秒，用 imageops 逐像素搬要慢十几倍
+        let row = rect.width as usize * 4;
+        let stride = at.width as usize * 4;
+        let dx = (rect.x - at.x) as usize * 4;
+        let dy = (rect.y - at.y) as usize;
+        let target = out.as_mut();
+        for (y, line) in piece.as_raw().chunks_exact(row).enumerate() {
+            let start = (dy + y) * stride + dx;
+            let to = &mut target[start..start + row];
+            if cut {
+                // 轮廓外面的是全透明，不能盖掉底色和别的块；轮廓里面的都不透明，直接换
+                for (d, s) in to.chunks_exact_mut(4).zip(line.chunks_exact(4)) {
+                    if s[3] != 0 {
+                        d.copy_from_slice(s);
+                    }
+                }
+            } else {
+                to.copy_from_slice(line);
+            }
+        }
+    }
+    Ok((out, at))
+}
+
+/// 标注层（带透明度的 PNG）解码
+pub fn decode_layer(png: &[u8]) -> AppResult<RgbaImage> {
+    Ok(image::load_from_memory_with_format(png, image::ImageFormat::Png)?.to_rgba8())
+}
+
 /// 把标注层（带透明度的 PNG）按偏移叠加到底图上。
 pub fn composite_png(base: &mut RgbaImage, png: &[u8], x: i64, y: i64) -> AppResult<()> {
-    let layer = image::load_from_memory_with_format(png, image::ImageFormat::Png)?.to_rgba8();
-    image::imageops::overlay(base, &layer, x, y);
+    image::imageops::overlay(base, &decode_layer(png)?, x, y);
     Ok(())
 }
 
@@ -303,9 +384,10 @@ pub fn write_card_thumbnail(img: &RgbaImage, path: &Path) -> AppResult<()> {
     )
 }
 
-/// 透明处垫白底后存 JPEG。
-fn write_jpeg_flat(mut thumb: RgbaImage, path: &Path, quality: u8) -> AppResult<()> {
-    for p in thumb.pixels_mut() {
+/// 透明的地方垫上白底。JPG 没有透明，直接丢掉 alpha 的话，藏在透明像素里的颜色会露出来
+/// （贴进来的图常常是黑的）
+pub fn flatten_white(img: &mut RgbaImage) {
+    for p in img.pixels_mut() {
         if p[3] != 255 {
             let a = u32::from(p[3]);
             for c in 0..3 {
@@ -314,6 +396,11 @@ fn write_jpeg_flat(mut thumb: RgbaImage, path: &Path, quality: u8) -> AppResult<
             p[3] = 255;
         }
     }
+}
+
+/// 透明处垫白底后存 JPEG。
+fn write_jpeg_flat(mut thumb: RgbaImage, path: &Path, quality: u8) -> AppResult<()> {
+    flatten_white(&mut thumb);
     std::fs::write(path, encode_jpeg(&thumb, quality)?)?;
     Ok(())
 }
@@ -652,6 +739,141 @@ mod tests {
         let c = crop(&img, PhysicalRect::new(90, 40, 50, 50)).unwrap();
         assert_eq!(c.dimensions(), (10, 10));
         assert!(crop(&img, PhysicalRect::new(200, 0, 10, 10)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod collage_tests {
+    use super::*;
+
+    const CLEAR: [u8; 4] = [255, 255, 255, 0];
+
+    /// 每个像素都不一样、alpha 是抓屏那种没用的值
+    fn screen() -> RgbaImage {
+        RgbaImage::from_fn(40, 30, |x, y| image::Rgba([x as u8, y as u8, 7, 0]))
+    }
+    fn px(img: &RgbaImage, x: u32, y: u32) -> [u8; 4] {
+        img.get_pixel(x, y).0
+    }
+
+    #[test]
+    fn pieces_keep_their_places_and_the_gap_stays_clear() {
+        let s = screen();
+        let pieces = [
+            (PhysicalRect::new(5, 4, 10, 8), None),
+            (PhysicalRect::new(20, 10, 6, 10), None),
+        ];
+        let (img, at) = collage(&s, &pieces, None, CLEAR, 0).unwrap();
+        assert_eq!((at.x, at.y, at.width, at.height), (5, 4, 21, 16));
+        assert_eq!(img.dimensions(), (21, 16));
+        // 拼出来的 (0,0) 就是屏上的 (5,4)，画面一律不透明
+        assert_eq!(px(&img, 0, 0), [5, 4, 7, 255]);
+        assert_eq!(px(&img, 20, 15), [25, 19, 7, 255]);
+        // 两块之间
+        assert_eq!(px(&img, 12, 3), CLEAR);
+        assert_eq!(px(&img, 0, 15), CLEAR);
+        // 每一个不在框里的像素都是空的
+        for (x, y, p) in img.enumerate_pixels() {
+            let (sx, sy) = (x as i32 + 5, y as i32 + 4);
+            let inside = ((5..15).contains(&sx) && (4..12).contains(&sy))
+                || ((20..26).contains(&sx) && (10..20).contains(&sy));
+            assert_eq!(p.0[3] == 255, inside, "({sx},{sy})");
+        }
+    }
+
+    #[test]
+    fn overlapping_pieces_have_no_seam() {
+        let s = screen();
+        // 半透明的标注横跨两块：叠着的地方也只叠一遍，不会更浓
+        let layer = RgbaImage::from_pixel(20, 4, image::Rgba([255, 0, 0, 128]));
+        let pieces = [
+            (PhysicalRect::new(2, 2, 14, 14), None),
+            (PhysicalRect::new(10, 6, 14, 14), None),
+        ];
+        let (img, _) = collage(&s, &pieces, Some((&layer, (4, 8))), CLEAR, 0).unwrap();
+        let mut whole = crop_opaque(&s, PhysicalRect::new(0, 0, 40, 30)).unwrap();
+        image::imageops::overlay(&mut whole, &layer, 4, 8);
+        for (x, y, p) in img.enumerate_pixels() {
+            if p.0[3] != 0 {
+                assert_eq!(p, whole.get_pixel(x + 2, y + 2), "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn marks_only_land_on_pieces() {
+        let s = screen();
+        // 标注层比两块都大，把空处也盖住了：空处照样一笔没有（打码块、箭头都不会画到底色上）
+        let layer = RgbaImage::from_pixel(40, 30, image::Rgba([9, 9, 9, 255]));
+        let pieces = [
+            (PhysicalRect::new(0, 0, 5, 5), None),
+            (PhysicalRect::new(10, 0, 5, 5), None),
+        ];
+        let fill = [10, 20, 30, 255];
+        let (img, _) = collage(&s, &pieces, Some((&layer, (0, 0))), fill, 0).unwrap();
+        assert_eq!(px(&img, 2, 2), [9, 9, 9, 255]);
+        assert_eq!(px(&img, 12, 4), [9, 9, 9, 255]);
+        assert_eq!(px(&img, 7, 2), fill);
+    }
+
+    #[test]
+    fn padding_and_fill_go_all_around() {
+        let s = screen();
+        let fill = [241, 241, 243, 255];
+        // 左上角那块贴着屏幕边：留边伸到屏幕外面，图照样完整
+        let pieces = [
+            (PhysicalRect::new(0, 0, 4, 4), None),
+            (PhysicalRect::new(8, 8, 4, 4), None),
+        ];
+        let (img, at) = collage(&s, &pieces, None, fill, 16).unwrap();
+        assert_eq!((at.x, at.y, at.width, at.height), (-16, -16, 44, 44));
+        assert_eq!(px(&img, 0, 0), fill);
+        assert_eq!(px(&img, 15, 16), fill);
+        assert_eq!(px(&img, 16, 16), [0, 0, 7, 255]);
+        assert_eq!(px(&img, 27, 27), [11, 11, 7, 255]);
+        assert_eq!(px(&img, 28, 28), fill);
+    }
+
+    #[test]
+    fn drawn_outline_lets_the_other_piece_through() {
+        let s = screen();
+        // 直角三角形压在一个矩形上：三角形以外的地方要露出底下那块，不能盖成透明
+        let tri = [[4.0, 4.0], [14.0, 4.0], [4.0, 14.0]];
+        let pieces = [
+            (PhysicalRect::new(8, 8, 12, 12), None),
+            (PhysicalRect::new(4, 4, 10, 10), Some(&tri[..])),
+        ];
+        let (img, _) = collage(&s, &pieces, None, CLEAR, 0).unwrap();
+        assert_eq!(px(&img, 1, 1), [5, 5, 7, 255]);
+        assert_eq!(px(&img, 8, 8), [12, 12, 7, 255]);
+        assert_eq!(px(&img, 9, 1), CLEAR);
+    }
+
+    #[test]
+    fn pieces_are_clipped_to_the_screen() {
+        let s = screen();
+        let pieces = [
+            (PhysicalRect::new(-5, -5, 10, 10), None),
+            (PhysicalRect::new(35, 25, 50, 50), None),
+            (PhysicalRect::new(100, 100, 5, 5), None),
+        ];
+        let (img, at) = collage(&s, &pieces, None, CLEAR, 0).unwrap();
+        assert_eq!((at.x, at.y, at.width, at.height), (0, 0, 40, 30));
+        assert_eq!(px(&img, 39, 29), [39, 29, 7, 255]);
+        assert!(collage(&s, &pieces[2..], None, CLEAR, 0).is_err());
+        assert!(collage(&s, &[], None, CLEAR, 0).is_err());
+    }
+
+    #[test]
+    fn clear_pixels_flatten_to_white() {
+        // 透明像素里藏着黑色：存 JPG 时是白的
+        let mut img = RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 0]));
+        img.put_pixel(3, 3, image::Rgba([200, 10, 10, 255]));
+        assert!(alpha_png(&img, 1.0).unwrap().is_some());
+        flatten_white(&mut img);
+        assert_eq!(px(&img, 0, 0), [255; 4]);
+        assert_eq!(px(&img, 3, 3), [200, 10, 10, 255]);
+        assert!(alpha_png(&img, 1.0).unwrap().is_none());
     }
 }
 

@@ -11,6 +11,8 @@ import { Minus, Plus } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { isPinchWheel, PINCH_PER_PX, wheelPx, zoomFactor } from '@/lib/wheel';
+
 import './zoom.css';
 
 interface Size {
@@ -35,6 +37,8 @@ interface GestureEvent extends UIEvent {
 const STEP = 1.25;
 /** 一帧里最多缩放的幅度（e 的指数）：约 ±1.35 倍 */
 const MAX_FRAME = 0.3;
+/** 从"适应窗口"上滚开要攒到的幅度，刚好比 zoomAt 里吸附的 3% 多一点 */
+const LEAVE_FIT = 0.031;
 
 /** size：图片的原始像素尺寸，知道的话传进来（不用等图片加载完才知道怎么摆）；加载完以图片自己报的为准 */
 export function ZoomImage({ src, size, keys = false }: { src: string | undefined; size?: Size; keys?: boolean }) {
@@ -128,14 +132,21 @@ export function ZoomImage({ src, size, keys = false }: { src: string | undefined
     const el = box.current;
     if (!el) return;
     let pending = 0;
+    /** 停在"适应窗口"上时先攒着：平滑过的滚轮、触控板一帧只有百分之一二，每帧都不够挣脱 zoomAt 里的吸附，图就一直不动 */
+    let held = 0;
     let anchor = { cx: 0, cy: 0 };
     let raf = 0;
     let gesturing = false;
     const flush = () => {
       raf = 0;
-      const p = Math.min(MAX_FRAME, Math.max(-MAX_FRAME, pending));
+      const p = held + Math.min(MAX_FRAME, Math.max(-MAX_FRAME, pending));
       pending = 0;
+      held = 0;
       const { view: v, fit: f } = live.current;
+      if (v.scale === null && Math.abs(p) < LEAVE_FIT) {
+        held = p;
+        return;
+      }
       zoomAt((v.scale ?? f) * Math.exp(p), anchor.cx, anchor.cy);
     };
     const onWheel = (e: WheelEvent) => {
@@ -145,9 +156,10 @@ export function ZoomImage({ src, size, keys = false }: { src: string | undefined
       setAnimate(false);
       const vertical = Math.abs(e.deltaY) >= Math.abs(e.deltaX);
       if (e.ctrlKey || vertical) {
-        // 鼠标一格约 100，触控板一下几到几十；捏合（Ctrl+滚轮）的增量小、要灵敏些
-        const unit = e.deltaMode === 1 ? 40 : 1;
-        pending += -e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.002);
+        // 按滚了多少像素算（见 lib/wheel.ts）；Windows 的触控板捏合是带 Ctrl 的滚轮，增量小、要灵敏些。
+        // macOS 捏合走下面的手势事件，带 Ctrl 的是真的按着 Ctrl 拨滚轮，照一格一格算
+        const dy = wheelPx(e).y;
+        pending += isPinchWheel(e) ? -dy * PINCH_PER_PX : Math.log(zoomFactor(dy));
         anchor = center(e.clientX, e.clientY);
         if (!raf) raf = requestAnimationFrame(flush);
       } else {

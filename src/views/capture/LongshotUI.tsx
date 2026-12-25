@@ -33,6 +33,8 @@ import { useOverlay } from './store';
 /** 预览条四周的留白、图下面那行尺寸信息连同留白有多高（和 capture.css 的 .ls-preview 一致） */
 const PREVIEW_PAD = 6;
 const PREVIEW_CHROME = PREVIEW_PAD + 28;
+/** 提示条为了让开预览最窄压到多少：光按钮就占四百，再窄提示要折成四五行 */
+const BAR_MIN = 720;
 
 export function LongshotUI({ rect, s, viewport }: { rect: Rect; s: number; viewport: { width: number; height: number } }) {
   const { t } = useTranslation();
@@ -150,6 +152,10 @@ export function LongshotUI({ rect, s, viewport }: { rect: Rect; s: number; viewp
     : previewRight
       ? Math.max(8, Math.min(barX0, previewX - 8 - barSize.width))
       : Math.min(viewport.width - barSize.width - 8, Math.max(barX0, previewX + boxW + 8));
+  // 最宽到预览条边上：滚不动、没权限那几句很长，放不下就折成两行，不往预览上压。
+  // 选区贴着屏幕边、剩的地方太窄时让不开，就不折了，压在预览上面
+  const beside = previewRight ? previewX - 16 : viewport.width - previewX - boxW - 16;
+  const barRoom = shown && beside >= BAR_MIN ? beside : viewport.width - 16;
 
   const hasPreview = !!shown;
   useLayoutEffect(() => {
@@ -218,7 +224,7 @@ export function LongshotUI({ rect, s, viewport }: { rect: Rect; s: number; viewp
         <rect x="1" y="1" width={css.width + 4} height={css.height + 4} />
       </svg>
 
-      <div ref={barRef} className={clsx('ls-bar cn-glass', `ls-bar--${tone}`)} style={{ transform: `translate(${barX}px, ${barY}px)` }}>
+      <div ref={barRef} className={clsx('ls-bar cn-glass', `ls-bar--${tone}`)} style={{ transform: `translate(${barX}px, ${barY}px)`, maxWidth: barRoom }}>
         <Icon size={16} strokeWidth={1.5} />
         <span className="ls-bar__msg">{message}</span>
         <span className="ls-bar__actions">

@@ -223,17 +223,30 @@ pub fn endpoint(cfg: &MailCodeSettings) -> AppResult<Endpoint> {
     })
 }
 
+/// 微软的个人邮箱（Outlook、Hotmail、Live、MSN，各国的后缀都算）
+fn microsoft(address: &str) -> bool {
+    let Some((_, domain)) = address.trim().rsplit_once('@') else { return false };
+    let domain = domain.to_ascii_lowercase();
+    let Some((name, suffix)) = domain.split_once('.') else { return false };
+    // 后缀只认 com、fr、co.uk、com.au 这种，免得把别人家的 live.某公司.com 也算进来
+    let country = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_lowercase());
+    let known = match suffix.split_once('.') {
+        None => suffix == "com" || country(suffix),
+        Some((kind, rest)) => matches!(kind, "com" | "co") && country(rest),
+    };
+    known && matches!(name, "outlook" | "hotmail" | "live" | "msn")
+}
+
+/// 微软的邮箱连不上时换成这一句：它不收密码（授权码也一样），再怎么检查地址和授权码都没用
+const MICROSOFT: &str = "微软已不支持密码登录，Outlook、Hotmail 这类邮箱这里暂时连不了";
+
 fn password(app: &AppHandle) -> Option<String> {
-    state(app)
-        .db
-        .with(|c| secrets::get(c, SECRET))
-        .ok()
-        .flatten()
+    secrets::get(&state(app).db, SECRET).ok().flatten()
 }
 
 /// 存 / 清掉邮箱密码，然后按新的重连。
 pub fn set_password(app: &AppHandle, value: Option<&str>) -> AppResult<()> {
-    state(app).db.with(|c| secrets::set(c, SECRET, value))?;
+    secrets::set(&state(app).db, SECRET, value)?;
     reconfigure(app);
     Ok(())
 }
@@ -261,10 +274,11 @@ pub fn reconfigure(app: &AppHandle) {
             _ => Err(Status::Incomplete),
         }
     };
+    // 取密码可能在钥匙串的授权框上停了很久，这期间用户又改过设置的话，后来的那次说了算（`set_status`、`run` 都认编号）
     match start {
-        Err(status) => *STATUS.lock() = status,
+        Err(status) => set_status(generation, status),
         Ok((endpoint, password)) => {
-            *STATUS.lock() = Status::Connecting;
+            set_status(generation, Status::Connecting);
             let app = app.clone();
             let _ = std::thread::Builder::new()
                 .name("otp-mail".into())
@@ -294,6 +308,10 @@ pub fn test(
 ) -> AppResult<()> {
     if cfg.address.trim().is_empty() {
         return Err(AppError::msg("还没填邮箱地址"));
+    }
+    // 服务器地址也还没填：别让人去找了，找到也连不上
+    if microsoft(&cfg.address) && endpoint(cfg).is_err() {
+        return Err(AppError::msg(MICROSOFT));
     }
     let password = password_input
         .map(str::trim)
@@ -414,6 +432,18 @@ fn watch(
 }
 
 fn connect(endpoint: &Endpoint, user: &str, password: &str) -> AppResult<(Session, TcpStream)> {
+    // 本机的网关除外：有人用它替微软的邮箱登录，那时候连不上是网关的事
+    let hopeless = microsoft(user) && !endpoint.loopback();
+    sign_in(endpoint, user, password).map_err(|err| {
+        if !hopeless {
+            return err;
+        }
+        tracing::debug!("微软的邮箱没连上：{err}");
+        AppError::msg(MICROSOFT)
+    })
+}
+
+fn sign_in(endpoint: &Endpoint, user: &str, password: &str) -> AppResult<(Session, TcpStream)> {
     let unreachable = || {
         AppError::msg(if endpoint.loopback() {
             format!(
@@ -676,6 +706,29 @@ mod tests {
         })
         .unwrap();
         assert_eq!(moved.port, 2143);
+    }
+
+    #[test]
+    fn microsoft_addresses() {
+        for yes in ["a@outlook.com", "A.B@Hotmail.com", "a@live.com", "a@msn.com", "a@hotmail.co.uk", "a@live.cn", "a@outlook.com.br", " a@outlook.fr "] {
+            assert!(microsoft(yes), "{yes}");
+        }
+        for no in ["a@gmail.com", "a@qq.com", "outlook.com", "a@outlook", "a@live.example.com", "outlook.com@gmail.com", "a@myoutlook.com", "a@outlook.com.evil.com", ""] {
+            assert!(!microsoft(no), "{no}");
+        }
+    }
+
+    /// 微软的邮箱连不上时直接说连不了，不叫人去检查授权码；别的邮箱照旧
+    #[test]
+    fn microsoft_failures_say_so() {
+        // 这个地址马上就连不上，不用联网
+        let nowhere = Endpoint { host: "0.0.0.0".into(), port: 1, starttls: false };
+        let why = |user: &str, at: &Endpoint| connect(at, user, "x").err().unwrap().to_string();
+        assert_eq!(why("a@outlook.com", &nowhere), MICROSOFT);
+        assert_eq!(why("a@example.com", &nowhere), "连不上邮箱服务器 0.0.0.0:1");
+        // 本机的网关：连不上是网关没开（端口 1 上没有东西）
+        let gateway = Endpoint { host: "127.0.0.1".into(), port: 1, starttls: true };
+        assert!(why("a@outlook.com", &gateway).starts_with("连不上本机的"));
     }
 
     /// 真连一次各家的服务器（要联网，默认忽略）：`cargo test -- --ignored smoke_connect --nocapture`。

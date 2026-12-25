@@ -1,4 +1,8 @@
-/* AI 对话组件。字号由 --ai-font 决定（设置 → AI 对话 → 外观）。 */
+/* AI 对话（docs/改版-留白设计规范.md）。独立窗口、划词面板、识字窗口共用一套，差别只在下面这组变量：
+ * window 是独立窗口的大版式，panel 是窄的那两处。
+ *
+ * 全屏只有两种底：页面的底，和输入框那一块。带进来的东西在输入框里，回答直接写在页面上，都不另外装盒子。
+ * 对齐：回答的字、占位字、加号的图形在同一条竖线上（--ai-text-x）。字号由 --ai-font 决定（设置 → AI → 对话外观）。 */
 
 .ai {
   height: 100%;
@@ -6,530 +10,927 @@
   display: flex;
   flex-direction: column;
   font-size: var(--ai-font, 14px);
+
+  /* 离窗口边多少；内容最宽多少 */
+  --ai-pad: 24px;
+  --ai-col: 720px;
+  /* 输入框：圆角、内边距、按钮边长、加号图标多大。圆角 = 发送键的半径 + 内边距，两个圆同心 */
+  --ai-box-r: 24px;
+  --ai-box-m: 16px;
+  --ai-box-pad: 8px;
+  --ai-box-top: 14px;
+  --ai-btn: 32px;
+  --ai-plus: 18px;
+  /* 字从输入框边上缩进多少：加号的图形（按钮里居中，图标自己四周还有五分之一的空）正好落在这条线上 */
+  --ai-text-x: 18px;
+  --ai-text-max: 176px;
+  /* 图片小块 */
+  --ai-tile: 56px;
+  --ai-tile-r: 12px;
+  --ai-tile-gap: 8px;
+  --ai-sent-tile: 88px;
+  /* 几种底色。滚动区上下两头盖的那条渐变是 --ai-page */
+  --ai-page: var(--cn-bg-base);
+  --ai-box-bg: var(--cn-control);
+  --ai-tile-bg: var(--cn-bg-base);
+  --ai-code: var(--cn-bg-grouped);
+  --ai-chip: var(--cn-control);
+  --ai-chip-text: var(--cn-label);
+  --ai-line-color: color-mix(in srgb, var(--cn-label) 12%, transparent);
+  /* 压在图片上的小字、小叉 */
+  --ai-on-image: rgba(16, 17, 20, 0.62);
 }
-.ai--empty {
-  justify-content: center;
+.ai[data-variant='panel'] {
+  --ai-pad: 8px;
+  --ai-col: 100%;
+  /* 划词面板的圆角能在设置里调：输入框离面板边 8，圆角就比面板小 8，两条弧线平行。别处没有这个变量，用 24 */
+  --ai-box-r: max(16px, calc(var(--pop-radius, 24px) - 8px));
+  --ai-box-m: 8px;
+  --ai-box-pad: 6px;
+  --ai-box-top: 10px;
+  --ai-btn: 28px;
+  --ai-plus: 16px;
+  --ai-text-x: 15px;
+  --ai-text-max: 112px;
+  --ai-tile: 44px;
+  --ai-tile-r: 10px;
+  --ai-tile-gap: 6px;
+  --ai-sent-tile: 64px;
 }
+@media (max-width: 559px) {
+  .ai[data-variant='window'] {
+    --ai-pad: 16px;
+  }
+}
+/* 窗口矮的时候输入框少长一点，给标题和快捷提问留地方 */
+@media (max-height: 560px) {
+  .ai[data-variant='window'] {
+    --ai-text-max: 22vh;
+  }
+}
+/* 识字窗口里那一列自己就是灰底：输入框、小胶囊反过来用白的，灰上叠灰看不清 */
+.ocr-ai .ai {
+  --ai-page: var(--cn-bg-grouped);
+  --ai-box-bg: var(--cn-control-on-grouped);
+  --ai-tile-bg: var(--cn-bg-grouped);
+  --ai-code: var(--cn-control-on-grouped);
+  --ai-chip: var(--cn-control-on-grouped);
+}
+/* 深色下输入框比页面亮，小块再亮一档，看着是浮在上面的 */
+[data-theme='dark'] .ai {
+  --ai-tile-bg: var(--cn-control-hover);
+}
+/* 还没配模型：说明放在正中，顶栏的按钮留在上面 */
+.ai--none .cn-empty {
+  margin: auto;
+}
+
+/* ── 窄版式的顶栏：左边写聊的是哪段文字（抽屉里没聊时是快捷提问），右边几个小按钮 ── */
 .ai__bar {
   display: flex;
   align-items: center;
-  gap: var(--cn-space-2);
-  padding: var(--cn-space-2) var(--cn-space-3);
+  min-height: 36px;
+  padding: 4px 8px;
   flex: none;
 }
-.ai__context {
+.ai__bar-gap {
+  flex: 1;
+}
+:where(.ai[data-variant='panel']:not([data-fit])) .ai__bar {
+  padding-top: 8px;
+}
+/* 标签里的字和下面回答的字在同一条线上 */
+.ai__bar > .ai-quote {
+  max-width: min(200px, 60%);
+  height: 24px;
+  margin-left: calc(var(--ai-text-x) - 9px);
+  padding: 0 9px;
+  --ai-tile-bg: var(--ai-chip);
+}
+
+/* ── 抽屉：高度跟着内容走 ── 没聊的时候就是一行快捷提问加输入框，贴着底边；聊起来才撑满 */
+.ai[data-fit] {
+  flex: none;
+}
+.ai[data-fit]:not([data-stage='chat']) {
+  height: auto;
+  margin-top: auto;
+}
+.ai[data-fit] .ai__bar {
+  align-items: flex-start;
+  padding: 10px 8px 8px;
+}
+.ai[data-fit][data-stage='chat'] .ai__bar {
+  align-items: center;
+  padding: 12px 8px 0;
+}
+.ai[data-variant='panel'][data-fit] .ai-quick {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+.ai[data-variant='panel'][data-fit] .ai-quick button {
+  padding: 0 11px;
+}
+.ai[data-fit].ai--none .cn-empty {
+  margin: 0;
+  padding: 4px 24px 24px;
+}
+
+/* ── 开场 ── 标题 + 输入框 + 快捷提问放在偏上三分之一处，窄的一列也一样：全堆在底边的话上面空一大截（用户说过）。
+   发出第一句，输入框滑到底部 */
+.ai__space {
+  flex: 1 1 0;
+}
+.ai__space--top {
+  flex-grow: 38;
+}
+.ai__space--bottom {
+  flex-grow: 62;
+}
+.ai__title {
+  align-self: center;
+  flex: none;
+  width: min(var(--ai-col), calc(100% - 2 * var(--ai-pad)));
+  margin: 0 0 20px;
+  padding: 0 var(--ai-text-x);
+  font: 600 28px/36px var(--cn-font-sans);
+  letter-spacing: -0.01em;
+  color: var(--cn-label);
+  text-wrap: balance;
+  animation: ai-rise 240ms var(--cn-ease-out) both;
+}
+.ai[data-variant='panel'] .ai__title {
+  margin-bottom: 10px;
+  font: 600 16px/24px var(--cn-font-sans);
+  letter-spacing: 0;
+}
+@media (max-height: 479px) {
+  .ai[data-variant='window'] .ai__title {
+    margin-bottom: 12px;
+    font: 600 20px/28px var(--cn-font-sans);
+  }
+  /* 缩到最矮、又带满了图：少留一行，底下的快捷提问才不被切掉 */
+  .ai[data-variant='window'] .ai-box__text {
+    min-height: var(--ai-line, 22px);
+  }
+}
+@keyframes ai-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+/* ── 快捷提问：一行小胶囊，不带图标 ── */
+.ai-quick {
+  align-self: center;
+  flex: none;
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  padding: 0 var(--cn-space-3) var(--cn-space-2);
-  flex: none;
+  gap: 8px;
+  width: min(var(--ai-col), calc(100% - 2 * var(--ai-pad)));
+  margin-top: 12px;
+  transition: opacity 160ms var(--cn-ease-out);
 }
-.ai-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+/* 没得问的时候只是看不见，地方照占：打第一个字时下面不跳 */
+.ai-quick[data-off] {
+  opacity: 0;
+  pointer-events: none;
+}
+.ai-quick button {
   max-width: 100%;
-  padding: 3px 6px 3px 8px;
-  border-radius: var(--cn-radius-full);
-  background: var(--cn-fill-tertiary);
-  color: var(--cn-label-secondary);
-  font: var(--cn-text-footnote);
-}
-.ai-chip__text {
+  height: 32px;
+  padding: 0 14px;
   overflow: hidden;
+  border-radius: var(--cn-radius-full);
+  background: var(--ai-chip);
+  color: var(--ai-chip-text);
+  font: 500 13px/18px var(--cn-font-sans);
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition:
+    background-color 120ms,
+    color 120ms,
+    transform 60ms var(--cn-ease-out);
 }
-.ai-chip button {
-  display: grid;
-  place-items: center;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: none;
-  border-radius: 50%;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
+.ai-quick button:hover {
+  background: var(--cn-accent-subtle);
+  color: var(--cn-accent-on-subtle);
 }
-.ai-chip button:hover {
-  background: var(--cn-fill-secondary);
+.ai-quick button:active {
+  transform: scale(0.97);
 }
-.ai-chip--image {
-  padding: 2px 4px 2px 2px;
-  border-radius: var(--cn-radius-sm);
-}
-.ai-chip--image img {
-  height: 34px;
-  max-width: 80px;
-  object-fit: cover;
-  border-radius: 4px;
-}
-
-/* 鼠标移到小预览上：上方浮出大图 */
-.ai-chip--image {
-  position: relative;
-}
-/* 一个给定了最大范围的框（宽高由脚本按窗口大小算），图片在里面等比放到最大，靠着缩略图那一侧 */
-.ai-zoom {
-  position: fixed;
-  z-index: 2000;
-  display: flex;
-  align-items: flex-end;
-  justify-content: flex-start;
-  pointer-events: none;
-  animation: ai-zoom-in 160ms var(--cn-ease-out);
-}
-.ai-zoom[style*='top'] {
-  align-items: flex-start;
-}
-.ai-zoom img {
-  display: block;
-  max-width: 100%;
-  max-height: 100%;
-  /* 小图也放大到看得清（至少占框的一半高） */
-  min-height: min(50%, 320px);
-  object-fit: contain;
-  padding: 4px;
-  border-radius: 14px;
-  background: var(--cn-bg-elevated);
-  box-shadow:
-    0 14px 40px rgba(0, 0, 0, 0.3),
-    0 0 0 0.5px rgba(0, 0, 0, 0.16);
-}
-@keyframes ai-zoom-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.92);
-  }
-}
-/* 还没发出去的附图排在输入框上面一行 */
-.ai__attach {
-  display: flex;
-  flex-wrap: wrap;
+.ai[data-variant='panel'] .ai-quick {
   gap: 6px;
-  width: 100%;
+  margin: 10px 0 12px;
 }
-.ai__attach .ai-chip--image img {
-  height: 44px;
-  max-width: 96px;
-}
-.ai__input:not(.ai__composer) {
-  flex-wrap: wrap;
-}
-.ai__plus {
-  flex: none;
-  border-radius: 50% !important;
-  color: var(--cn-label-secondary);
-}
-.ai__composer-foot .ai__plus {
-  width: 28px;
+.ai[data-variant='panel'] .ai-quick button {
   height: 28px;
-  background: var(--cn-fill-quaternary);
-}
-/* 图片拖到输入框上方：描一圈强调色 */
-.ai__input.is-dropping {
-  box-shadow: 0 0 0 2px var(--cn-accent) !important;
-  background: color-mix(in srgb, var(--cn-accent) 7%, var(--cn-bg-elevated));
-}
-/* 提问里带的图 */
-.ai-msg__images {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.ai-msg__images .ai-chip--image img {
-  height: 56px;
-  max-width: 120px;
-}
-/* 还在想：脑子图标跟着呼吸 */
-.ai-think.is-active .ai-think__head > svg:first-child {
-  animation: ai-think-pulse 1.4s ease-in-out infinite;
-}
-@keyframes ai-think-pulse {
-  50% {
-    opacity: 0.35;
-    transform: scale(0.86);
-  }
+  padding: 0 12px;
 }
 
-.ai__list {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: var(--cn-space-2) var(--cn-space-3) var(--cn-space-3);
-  display: flex;
-  flex-direction: column;
-  gap: var(--cn-space-3);
-}
-.ai__hello {
-  margin: auto;
-  max-width: 320px;
-  text-align: center;
-  color: var(--cn-label-tertiary);
-  font: var(--cn-text-callout);
-}
-
-.ai-msg {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-.ai-msg__body {
-  line-height: 1.6;
-  word-break: break-word;
-}
-.ai-msg--user {
-  align-items: flex-end;
-}
-.ai-msg--user .ai-msg__body {
-  white-space: pre-wrap;
-}
-/* 气泡样式 */
-.ai[data-layout='bubble'] .ai-msg--user .ai-msg__body {
-  max-width: 85%;
-  padding: 7px 12px;
-  border-radius: 16px 16px 4px 16px;
-  background: var(--cn-accent);
-  color: #fff;
-}
-.ai[data-layout='bubble'] .ai-msg--assistant .ai-msg__body {
-  max-width: 100%;
-  padding: 8px 12px;
-  border-radius: 16px 16px 16px 4px;
-  background: var(--cn-fill-quaternary);
-}
-/* 文档样式：不加气泡，提问只做一条淡淡的标题 */
-.ai[data-layout='plain'] .ai-msg--user {
-  align-items: stretch;
-}
-.ai[data-layout='plain'] .ai-msg--user .ai-msg__body {
-  padding-left: 10px;
-  border-left: 2px solid var(--cn-accent);
-  color: var(--cn-label-secondary);
-}
-.ai-msg__error {
-  padding: 6px 10px;
-  border-radius: var(--cn-radius-md);
-  background: color-mix(in srgb, var(--cn-red) 12%, transparent);
-  color: var(--cn-red);
-  font: var(--cn-text-footnote);
-}
-.ai-msg__foot {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-height: 22px;
-}
-.ai-msg__model {
-  margin-right: auto;
-  color: var(--cn-label-tertiary);
-  font: var(--cn-text-caption);
-}
-
-/* 回答正文的 Markdown */
-.ai-md > :first-child {
-  margin-top: 0;
-}
-.ai-md > :last-child {
-  margin-bottom: 0;
-}
-.ai-md p,
-.ai-md ul,
-.ai-md ol,
-.ai-md pre,
-.ai-md blockquote,
-.ai-md table {
-  margin: 0.5em 0;
-}
-.ai-md ul,
-.ai-md ol {
-  padding-left: 1.4em;
-}
-.ai-md h1,
-.ai-md h2,
-.ai-md h3,
-.ai-md h4 {
-  margin: 0.8em 0 0.4em;
-  font-size: 1.05em;
-  font-weight: 600;
-}
-.ai-md code {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--cn-fill-tertiary);
-  font: 0.92em var(--cn-font-mono);
-}
-.ai-md pre {
-  padding: 10px 12px;
-  border-radius: var(--cn-radius-md);
-  background: var(--cn-fill-tertiary);
-  overflow: auto;
-}
-.ai-md pre code {
-  padding: 0;
-  background: none;
-}
-.ai-md blockquote {
-  padding-left: 10px;
-  border-left: 3px solid var(--cn-separator);
-  color: var(--cn-label-secondary);
-}
-.ai-md table {
-  border-collapse: collapse;
-  font-size: 0.95em;
-}
-.ai-md th,
-.ai-md td {
-  padding: 4px 8px;
-  border: 0.5px solid var(--cn-separator);
-}
-.ai-md a {
-  color: var(--cn-accent);
-}
-
-/* 等第一个字时的三个跳动的点 */
-.ai-typing {
-  display: inline-flex;
-  gap: 4px;
-  align-self: flex-start;
-}
-.ai-typing span {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--cn-label-tertiary);
-  animation: ai-dot 1s infinite ease-in-out;
-}
-.ai-typing span:nth-child(2) {
-  animation-delay: 0.15s;
-}
-.ai-typing span:nth-child(3) {
-  animation-delay: 0.3s;
-}
-@keyframes ai-dot {
-  0%,
-  80%,
-  100% {
-    opacity: 0.3;
-    transform: translateY(0);
-  }
-  40% {
-    opacity: 1;
-    transform: translateY(-3px);
-  }
-}
-
-/* 正在回复的正文（StreamText）：按词淡入、末尾的光标、平滑长高 */
-.ai-stream[data-streaming] {
-  overflow: hidden;
-  transition: height 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-.ai-chunk--in {
-  animation: ai-chunk-in 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
-}
-@keyframes ai-chunk-in {
-  from {
-    opacity: 0;
-    filter: blur(4px);
-  }
-  to {
-    opacity: 1;
-    filter: blur(0);
-  }
-}
-.ai-caret {
-  display: inline-block;
-  width: 2px;
-  height: 1.05em;
-  margin-left: 2px;
-  border-radius: 1px;
-  background: var(--cn-accent);
-  vertical-align: -0.16em;
-  animation: ai-caret 1s steps(1, end) infinite;
-}
-@keyframes ai-caret {
-  0%,
-  55% {
-    opacity: 1;
-  }
-  56%,
-  100% {
-    opacity: 0;
-  }
-}
-/* "正在思考"的三个点：呼吸着跳 */
-.ai-typing span {
-  animation: ai-dot 1.25s infinite cubic-bezier(0.4, 0, 0.2, 1);
-}
-@media (prefers-reduced-motion: reduce) {
-  .ai-chunk--in {
-    animation: none;
-  }
-  .ai-stream[data-streaming] {
-    transition: none;
-  }
-}
-
-.ai__quick {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 0 var(--cn-space-3) var(--cn-space-2);
+/* ── 输入框：一块底色，不描边、不投影 ── */
+.ai-box {
+  position: relative;
+  /* 对话滚到它跟前时在它底下 */
+  z-index: 1;
+  align-self: center;
   flex: none;
+  width: min(var(--ai-col), calc(100% - 2 * var(--ai-pad)));
+  padding: var(--ai-box-top) var(--ai-box-pad) var(--ai-box-pad);
+  border-radius: var(--ai-box-r);
+  background: var(--ai-box-bg);
+  transition:
+    box-shadow 150ms var(--cn-ease-out),
+    background-color 150ms var(--cn-ease-out);
 }
-
-.ai-quick__chip {
-  padding: 4px 11px;
-  border: none;
-  border-radius: var(--cn-radius-full);
-  background: var(--cn-fill-tertiary);
-  color: var(--cn-label);
-  font: var(--cn-text-footnote);
-  cursor: pointer;
-  transition: background 120ms;
+.ai[data-fit] .ai-box,
+.ai[data-stage='chat'] .ai-box {
+  margin-bottom: var(--ai-box-m);
 }
-.ai-quick__chip:hover {
-  background: color-mix(in srgb, var(--cn-accent) 18%, transparent);
-  color: var(--cn-accent);
+/* 聚焦只是一圈淡蓝的晕。输入框一打开就有焦点，画成实线的话看着就是个常驻的蓝框 */
+.ai-box:not([data-drop]):has(.ai-box__text:focus) {
+  box-shadow: 0 0 0 3px var(--cn-accent-subtle);
 }
-
-.ai__input {
-  display: flex;
-  align-items: flex-end;
-  gap: var(--cn-space-2);
-  margin: 0 var(--cn-space-3) var(--cn-space-3);
-  padding: 6px 6px 6px 12px;
-  border-radius: 18px;
-  background: var(--cn-fill-quaternary);
-  box-shadow: inset 0 0 0 0.5px var(--cn-separator);
-  flex: none;
+/* 正拖着图在上面：不盖整屏的蒙层，框自己变 */
+.ai-box[data-drop] {
+  background: color-mix(in srgb, var(--cn-accent) 9%, var(--cn-bg-base));
+  box-shadow: 0 0 0 2px var(--cn-accent);
 }
-.ai__input:focus-within {
-  box-shadow: inset 0 0 0 1px var(--cn-accent);
-}
-.ai__input textarea {
-  flex: 1;
-  min-height: 24px;
-  max-height: 140px;
-  padding: 3px 0;
+.ai-box__text {
+  display: block;
+  width: 100%;
+  min-height: calc(var(--rows) * var(--ai-line, 22px));
+  max-height: var(--ai-text-max);
+  padding: 0 8px 0 calc(var(--ai-text-x) - var(--ai-box-pad));
   border: none;
   outline: none;
   resize: none;
   background: transparent;
   color: var(--cn-label);
-  font: inherit;
-  line-height: 1.5;
+  font-size: inherit;
+  line-height: var(--ai-line, 22px);
+  /* 高度是脚本先压到 0 再量的。系统开着"减少动画"时，全局那条会给所有元素加一段极短的过渡，
+     刚改完就量到的还是旧高度，清空之后缩不回一行 */
+  transition-property: none;
 }
-.ai__send {
+.ai-box__text::placeholder {
+  color: var(--cn-label-secondary);
+}
+.ai-box__text:placeholder-shown {
+  overflow: hidden;
+  white-space: nowrap;
+}
+.ai-box__foot {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: var(--ai-btn);
+  margin-top: 8px;
+}
+.ai[data-variant='panel'] .ai-box__foot {
+  margin-top: 6px;
+}
+.ai-box__gap {
+  flex: 1;
+}
+.ai-box__plus {
   flex: none;
-  border-radius: 50% !important;
-  background: var(--cn-accent) !important;
-  color: #fff !important;
+  display: grid;
+  place-items: center;
+  width: var(--ai-btn);
+  height: var(--ai-btn);
+  border-radius: 50%;
+  color: var(--cn-label-secondary);
+  transition:
+    background-color 120ms,
+    color 120ms;
 }
-.ai__send:disabled {
-  opacity: 0.35;
+.ai-box__plus:hover:not(:disabled) {
+  background: var(--cn-bg-active);
+  color: var(--cn-label);
 }
-.ai--compact .ai__bar {
-  padding: var(--cn-space-2) var(--cn-space-3) 4px;
+.ai-box__plus:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.ai-box__plus svg {
+  display: block;
+  width: var(--ai-plus);
+  height: var(--ai-plus);
 }
 
-/* ── 思考深度 ── */
-.ai-think-chip {
+/* 发送：没东西可发是安静的灰，能发了变蓝、轻轻弹一下；回答中是停止 */
+.ai-send {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--ai-btn);
+  height: var(--ai-btn);
+  border-radius: 50%;
+  background: var(--cn-switch-off);
+  /* 箭头跟着页面底色：深色里用白箭头的话，看着和能点的一样 */
+  color: var(--cn-bg-base);
+  transition:
+    background-color 160ms var(--cn-ease-out),
+    color 160ms var(--cn-ease-out),
+    transform 60ms var(--cn-ease-out);
+}
+.ai-send svg {
+  display: block;
+}
+.ai-send[data-state='idle'] {
+  cursor: default;
+}
+.ai-send[data-state='ready'],
+.ai-send[data-state='wait'] {
+  background: var(--cn-accent-solid);
+  color: var(--cn-label-on-accent);
+}
+.ai-send[data-state='ready'] {
+  animation: ai-pop 220ms var(--cn-ease-spring);
+}
+.ai-send[data-state='ready']:hover {
+  background: var(--cn-accent-solid-hover);
+}
+.ai-send[data-state='busy'] {
+  background: var(--cn-label);
+  color: var(--cn-bg-base);
+}
+.ai-send:active:not([data-state='idle']) {
+  transform: scale(0.94);
+}
+.ai-send__stop {
+  width: 10px;
+  height: 10px;
+  border-radius: 2.5px;
+  background: currentColor;
+}
+@keyframes ai-pop {
+  from {
+    transform: scale(0.88);
+  }
+}
+
+/* ── 带的东西：图片、文字小块 ── */
+.ai-box__tiles {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ai-tile-gap);
+  margin-bottom: 10px;
+  /* 小块的外沿比字再往外一点点：圆角方块的视觉边在里面，和字对齐看着才齐 */
+  padding: 0 8px 0 calc(var(--ai-text-x) - var(--ai-box-pad) - 2px);
+}
+.ai-box__tile {
+  display: flex;
+  max-width: 100%;
+  animation: ai-tile-in 220ms var(--cn-ease-spring) both;
+  animation-delay: calc(var(--order, 0) * 40ms);
+}
+@keyframes ai-tile-in {
+  from {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+}
+.ai-tile {
+  position: relative;
+  display: block;
+  flex: none;
+  width: var(--ai-tile);
+  height: var(--ai-tile);
+  max-width: 100%;
+  border-radius: var(--ai-tile-r);
+}
+.ai-tile__body {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: inherit;
+  background: var(--cn-control-hover);
+  color: var(--cn-label-secondary);
+  cursor: zoom-in;
+}
+.ai-tile__body:has(> img) {
+  background: none;
+  /* 不描边：浅色的图压在灰底上，靠这一点影子分得出边 */
+  box-shadow: var(--cn-shadow-thumb);
+}
+.ai-tile__body[aria-busy],
+.ai-tile.is-gone .ai-tile__body {
+  cursor: default;
+}
+.ai-tile img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+}
+.ai-tile.is-armed {
+  box-shadow: 0 0 0 2px var(--cn-accent);
+}
+.ai-tile__tag {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  max-width: calc(100% - 8px);
+  overflow: hidden;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: var(--ai-on-image);
+  color: #fff;
+  font: 500 12px/16px var(--cn-font-sans);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 叉画在图里面的右上角，点得到的范围放大到 28 */
+.ai-tile__x {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--ai-on-image);
+  color: #fff;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+.ai-tile__x::after {
+  content: '';
+  position: absolute;
+  inset: -5px;
+}
+.ai-tile:hover .ai-tile__x,
+.ai-tile:focus-within .ai-tile__x {
+  opacity: 1;
+}
+@media (hover: none) {
+  .ai-tile__x {
+    opacity: 1;
+  }
+}
+.ai-tile__x:hover {
+  background: rgba(16, 17, 20, 0.86);
+}
+
+/* 选中的文字：一个和字一样高的小标签，写在第一行字的前面。左边的图标移上去变成叉 */
+.ai-box__line {
+  position: relative;
+  /* 写得很长、滚起来时标签跟着第一行往上走，走出去就看不见了；圈出来的那圈（2）要露得出来 */
+  clip-path: inset(-3px);
+}
+.ai-box__quote {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  left: calc(var(--ai-text-x) - var(--ai-box-pad) - 1px);
+  max-width: min(168px, 46%);
+}
+.ai-quote {
+  flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 9px 0 7px;
-  border: none;
-  border-radius: var(--cn-radius-full);
-  background: var(--cn-fill-tertiary);
-  color: var(--cn-label-secondary);
-  font: var(--cn-text-footnote);
-  white-space: nowrap;
-  cursor: pointer;
-  flex: none;
-  transition: background-color 120ms, color 120ms;
-}
-.ai-think-chip:hover,
-.ai-think-chip[data-state='open'] {
-  background: var(--cn-fill-secondary);
-  color: var(--cn-label);
-}
-/* 指定了深度就用强调色，一眼看出"开着" */
-.ai-think-chip:not([data-level='auto']) {
-  background: color-mix(in srgb, var(--cn-accent) 14%, transparent);
-  color: var(--cn-accent);
-}
-.ai-think-pop {
-  width: 244px;
-  padding: 12px 16px 12px;
-  transform-origin: var(--radix-popover-content-transform-origin);
-}
-.ai-think-pop__head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin-bottom: 8px;
-  font: var(--cn-text-footnote);
-  color: var(--cn-label-secondary);
-}
-.ai-think-pop__head b {
-  font-weight: 600;
-  color: var(--cn-label);
-}
-.ai-think-pop__ticks {
-  display: flex;
-  justify-content: space-between;
-  margin: 4px -6px 0;
-}
-.ai-think-pop__ticks button {
-  min-width: 34px;
-  padding: 2px 0;
-  border: none;
-  background: none;
-  color: var(--cn-label-tertiary);
-  font: var(--cn-text-caption);
-  cursor: pointer;
-}
-.ai-think-pop__ticks button:hover {
-  color: var(--cn-label-secondary);
-}
-.ai-think-pop__ticks button.is-on {
-  color: var(--cn-accent);
-  font-weight: 600;
-}
-.ai-think-pop__desc {
-  margin: 8px 0 0;
-  color: var(--cn-label-tertiary);
-  font: var(--cn-text-caption);
-  line-height: 1.45;
-}
-
-/* 回答上方的思考过程 */
-.ai-think {
-  align-self: flex-start;
   max-width: 100%;
-  border-radius: var(--cn-radius-md);
-  color: var(--cn-label-secondary);
-  font: var(--cn-text-footnote);
+  height: var(--ai-line, 22px);
+  padding: 0 7px 0 0;
+  border-radius: 7px;
+  background: var(--ai-tile-bg);
+  color: var(--cn-label);
+  font: 500 12.5px/18px var(--cn-font-sans);
+  vertical-align: top;
 }
-.ai-think__head {
-  display: inline-flex;
+.ai-quote.is-armed {
+  box-shadow: 0 0 0 2px var(--cn-accent);
+}
+.ai-quote__x {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 23px;
+  height: 100%;
+  color: var(--cn-label-secondary);
+}
+.ai-quote__x svg {
+  grid-area: 1 / 1;
+  transition: opacity 120ms;
+}
+.ai-quote__x svg:last-child,
+.ai-quote:hover .ai-quote__x svg:first-child {
+  opacity: 0;
+}
+.ai-quote:hover .ai-quote__x svg:last-child {
+  opacity: 1;
+}
+.ai-quote__x:hover {
+  color: var(--cn-label);
+}
+.ai-quote__text {
+  display: flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px 3px 6px;
-  border: none;
-  border-radius: var(--cn-radius-full);
-  background: transparent;
+  min-width: 0;
+  height: 100%;
+  border-radius: inherit;
   color: inherit;
   font: inherit;
   cursor: pointer;
 }
+.ai-quote__text span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-quote__text svg {
+  flex: none;
+  color: var(--cn-label-secondary);
+}
+/* 发出去的那条提问上面（独立窗口）也是同一个小标签 */
+.ai-msg--user .ai-quote {
+  max-width: min(240px, 100%);
+  height: 24px;
+  padding: 0 9px;
+  --ai-tile-bg: var(--ai-chip);
+}
+
+/* ── 模型胶囊和它的弹层 ── */
+.ai-model {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 260px;
+  height: var(--ai-btn);
+  padding: 0 10px;
+  border-radius: var(--cn-radius-full);
+  color: var(--cn-label);
+  font: 500 13px/18px var(--cn-font-sans);
+  white-space: nowrap;
+  transition: background-color 120ms;
+}
+.ai[data-variant='panel'] .ai-model {
+  max-width: 200px;
+}
+.ai-model:hover,
+.ai-model[data-state='open'] {
+  background: var(--cn-bg-active);
+}
+/* 地方不够时只省略模型名，深度、箭头不省 */
+.ai-model__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-model__level {
+  flex: none;
+  color: var(--cn-label-secondary);
+}
+.ai-model__chev {
+  flex: none;
+  color: var(--cn-label-secondary);
+}
+.ai-models {
+  display: flex;
+  flex-direction: column;
+  width: 300px;
+  max-width: var(--radix-popover-content-available-width);
+  max-height: min(420px, var(--radix-popover-content-available-height));
+  padding: 6px;
+  outline: none;
+  transform-origin: var(--radix-popover-content-transform-origin);
+}
+.ai-models .cn-field {
+  flex: none;
+  margin-bottom: 6px;
+}
+.ai-models__list {
+  flex: 1 1 auto;
+  min-height: 68px;
+  overflow-y: auto;
+  outline: none;
+}
+.ai-models__group {
+  padding: 8px 10px 4px;
+  font: 400 12px/16px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+}
+.ai-models__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font: 400 14px/20px var(--cn-font-sans);
+  color: var(--cn-label);
+  cursor: pointer;
+}
+.ai-models__item > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-models__item svg {
+  flex: none;
+  color: var(--cn-accent);
+}
+.ai-models__item.is-picked {
+  font-weight: 500;
+}
+.ai-models__item[data-on] {
+  background: var(--cn-control);
+}
+.ai-models__none {
+  padding: 16px 10px;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+  text-align: center;
+}
+.ai-models__more {
+  flex: none;
+  padding-top: 10px;
+}
+.ai-models__label {
+  padding: 0 10px 6px;
+  font: 400 12px/16px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+}
+.ai-models .cn-segmented {
+  display: flex;
+  margin: 0 4px;
+}
+.ai-models .cn-segmented button {
+  flex: 1 1 auto;
+  padding: 0 4px;
+  font-size: 12px;
+}
+.ai-models__desc {
+  margin: 6px 10px 8px;
+  font: 400 12px/16px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+}
+.ai-models__manage {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font: 400 14px/20px var(--cn-font-sans);
+  color: var(--cn-label);
+}
+.ai-models__manage svg {
+  color: var(--cn-label-secondary);
+}
+.ai-models__manage:hover {
+  background: var(--cn-control);
+}
+
+/* ── 对话 ── */
+.ai-list {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* 滚到标题栏、输入框跟前时淡出，不切出半行字；停在头尾时不要。
+   底是纯色的，盖一条同色的渐变就行，不用遮罩（划词面板的底是半透明的，那边另用遮罩） */
+.ai-list::before,
+.ai-list::after {
+  content: '';
+  position: absolute;
+  z-index: 1;
+  left: 0;
+  right: 10px;
+  height: 16px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms;
+}
+.ai-list::before {
+  top: 0;
+  background: linear-gradient(to bottom, var(--ai-page), transparent);
+}
+.ai-list::after {
+  bottom: 0;
+  background: linear-gradient(to top, var(--ai-page), transparent);
+}
+.ai-list[data-more-above]::before,
+.ai-list[data-more-below]::after {
+  opacity: 1;
+}
+.ai-list__scroll {
+  flex: 1;
+  min-height: 0;
+  /* 滚动条的位置一直留着：出滚动条的那一下整列字不会往左挪。
+     用 scroll 不用 scrollbar-gutter：后者在 WebKit 里对自定义样式的滚动条不起作用 */
+  overflow-x: hidden;
+  overflow-y: scroll;
+  /* 左边让出同样宽，这一列才和下面的输入框对得齐 */
+  padding-left: 10px;
+}
+.ai-list__inner {
+  width: min(var(--ai-col), calc(100% - 2 * (var(--ai-pad) - 10px)));
+  margin: 0 auto;
+  padding: 20px var(--ai-text-x) 24px;
+}
+.ai[data-variant='panel'] .ai-list__inner {
+  width: 100%;
+  padding: 8px calc(var(--ai-pad) + var(--ai-text-x) - 10px) 16px;
+}
+
+.ai-msg {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.ai-msg--user {
+  align-items: flex-end;
+  animation: ai-ask-in 240ms var(--cn-ease-out) 60ms backwards;
+}
+@keyframes ai-ask-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+.ai-msg--assistant {
+  margin-top: 14px;
+}
+/* 上一段回答底下操作按钮那一行（28）平时是藏着的，看着就是留白，这里只再补一点 */
+.ai-msg--assistant + .ai-msg--user {
+  margin-top: 8px;
+}
+.ai-msg__body {
+  max-width: 100%;
+  line-height: 1.7;
+  word-break: break-word;
+}
+.ai-msg--assistant .ai-msg__body {
+  width: 100%;
+}
+.ai-msg--user .ai-msg__body {
+  white-space: pre-wrap;
+  line-height: 1.55;
+}
+.ai[data-layout='bubble'] .ai-msg--user .ai-msg__body {
+  /* 主色的淡底配深色字：实底蓝留给发送按钮，聊长了不会满屏都是蓝块 */
+  max-width: 82%;
+  padding: 9px 14px;
+  border-radius: 18px;
+  background: var(--cn-accent-subtle);
+}
+.ai[data-variant='panel'][data-layout='bubble'] .ai-msg--user .ai-msg__body {
+  max-width: 88%;
+}
+/* 文档样式：不加气泡，提问就是一条小标题，和上一段回答靠留白分开 */
+.ai[data-layout='plain'] .ai-msg--user {
+  align-items: flex-start;
+}
+.ai[data-layout='plain'] .ai-msg--user .ai-msg__body {
+  font-size: 1.12em;
+  font-weight: 600;
+}
+/* 提问里带的东西在气泡上面。几张图排成方块，一行最多三个 */
+.ai-msg__images {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: inherit;
+  gap: 6px;
+  max-width: calc(3 * var(--ai-sent-tile) + 12px);
+}
+.ai-msg--user .ai-msg__images {
+  justify-content: flex-end;
+}
+.ai[data-layout='plain'] .ai-msg__images {
+  justify-content: flex-start;
+}
+.ai-msg__images .ai-tile {
+  width: var(--ai-sent-tile);
+  height: var(--ai-sent-tile);
+}
+.ai-tile--sent {
+  border-radius: 14px;
+}
+
+/* 等第一个字：一颗呼吸的圆点。出字以后同一颗跟在最后一个字后面 */
+.ai-wait {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: calc(var(--ai-font, 14px) * 1.7);
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.ai-wait span {
+  animation: cn-fade-in 240ms var(--cn-ease-out);
+}
+.ai-dot,
+.ai-caret::before {
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--cn-accent);
+}
+.ai-dot,
+.ai-caret {
+  animation: ai-breathe 1200ms ease-in-out infinite;
+}
+/* 自己不占宽度：刚好写满一行时，圆点不会把最后一个字挤到下一行 */
+.ai-caret {
+  position: relative;
+  display: inline-block;
+  width: 0;
+  height: 8px;
+  vertical-align: 0.02em;
+  transform-origin: 8px 50%;
+}
+.ai-caret::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 0;
+}
+.ai-caret.is-out {
+  animation: ai-dot-out 160ms var(--cn-ease-out) forwards;
+}
+@keyframes ai-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.75);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes ai-dot-out {
+  to {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+}
+/* 系统开着"减少动画"：全局那条把时长压到几乎是 0，一直循环的动画会变成乱闪，这几处干脆停住 */
+@media (prefers-reduced-motion: reduce) {
+  .ai-dot,
+  .ai-caret:not(.is-out),
+  .ai-think.is-active .ai-think__head span {
+    animation: none;
+  }
+}
+[data-reduced-motion='true'] :is(.ai-dot, .ai-caret:not(.is-out), .ai-think.is-active .ai-think__head span) {
+  animation: none;
+}
+/* 正在写的字按词淡入。只动透明度 */
+.ai-chunk--in {
+  animation: ai-chunk-in 240ms var(--cn-ease-out) both;
+}
+@keyframes ai-chunk-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* 思考过程：一行小字，想看再点开 */
+.ai-think {
+  max-width: 100%;
+  color: var(--cn-label-secondary);
+  font: var(--cn-text-callout);
+}
+.ai-think__head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  margin: -3px 0 -3px -8px;
+  padding: 0 8px;
+  border-radius: var(--cn-radius-full);
+  color: inherit;
+  font: inherit;
+  transition:
+    background-color 120ms,
+    color 120ms;
+}
 .ai-think__head:hover {
-  background: var(--cn-fill-quaternary);
+  background: var(--cn-bg-hover);
+  color: var(--cn-label);
 }
 .ai-think__chev {
   transition: transform 160ms var(--cn-ease-out);
@@ -556,298 +957,480 @@
 .ai-think__body {
   max-height: 180px;
   overflow: auto;
-  margin: 2px 0 2px 12px;
-  padding: 2px 0 2px 10px;
-  border-left: 2px solid var(--cn-separator);
-  color: var(--cn-label-tertiary);
-  line-height: 1.55;
+  margin: 6px 0 4px;
+  line-height: 1.65;
   white-space: pre-wrap;
   word-break: break-word;
 }
 .ai-msg__notice {
-  color: var(--cn-label-tertiary);
-  font: var(--cn-text-caption);
+  color: var(--cn-label-secondary);
+  font: var(--cn-text-footnote);
 }
 
-/* 面板窄的时候（划词面板里）：模型下拉框跟着收缩、名字省略，不压到旁边的"思考深度"和右边的按钮上 */
-.ai__bar .cn-select-trigger {
-  flex: 0 1 auto;
-  /* 控件自己带一个内联的最小宽度，要压过它才收缩得动 */
-  min-width: 0 !important;
-  max-width: 240px;
-  overflow: hidden;
-}
-.ai__bar .cn-select-trigger > span:first-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ai__bar > :not(.cn-select-trigger) {
-  flex-shrink: 0;
-}
-
-/* ── 独立 AI 窗口（ai--roomy）：开场水珠 + 内容卡片 + 快捷提问卡片；输入框是一整块卡片，模型选择在它底部 ── */
-.ai__top {
+/* 没答成：不用红底大块，一个红图标、一句话、接下来能做什么 */
+.ai-fail {
   display: flex;
-  align-items: center;
-  gap: var(--cn-space-2);
-  padding: var(--cn-space-2) var(--cn-space-3) 0;
+  gap: 8px;
+  max-width: 100%;
+}
+.ai-fail__icon {
   flex: none;
+  margin-top: 2px;
+  color: var(--cn-red);
 }
-.ai-hero {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  max-width: 560px;
-  margin: 0 auto;
-  padding: 6vh var(--cn-space-4) var(--cn-space-4);
-  text-align: center;
-  animation: cn-fade-in 240ms var(--cn-ease-out);
+.ai-fail__main {
+  min-width: 0;
 }
-.ai-hero .orb {
-  margin-bottom: 6px;
-}
-.ai-hero__title {
-  margin: 0;
-  font: 700 22px/1.25 var(--cn-font-sans);
-  letter-spacing: -0.3px;
+.ai-fail__title {
+  font: 600 14px/20px var(--cn-font-sans);
   color: var(--cn-label);
+  word-break: break-word;
 }
-.ai-hero__sub {
-  margin: 0;
+.ai-fail__who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
+  margin-top: 2px;
   font: var(--cn-text-callout);
   color: var(--cn-label-secondary);
 }
-/* 带进来的内容：一张卡片，能看到前几行 / 图片缩略图 */
-.ai-hero__ctx {
-  width: 100%;
-  margin-top: 10px;
-  padding: 10px 12px 12px;
-  border-radius: 14px;
-  background: var(--cn-bg-elevated);
-  box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.05),
-    0 4px 16px rgba(0, 0, 0, 0.06),
-    inset 0 0 0 0.5px var(--cn-separator);
-  text-align: left;
-}
-.ai-hero__ctx-head {
-  display: flex;
+.ai-fail__more {
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font: 600 12px/1 var(--cn-font-sans);
-  color: var(--cn-label-secondary);
+  gap: 2px;
+  color: inherit;
+  font: inherit;
 }
-.ai-hero__ctx-x {
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  color: var(--cn-label-tertiary);
+/* 字只有一行高，点得到的范围放大到 28 */
+.ai-fail__more::after {
+  content: '';
+  position: absolute;
+  inset: -5px -6px;
 }
-.ai-hero__ctx-x:hover {
-  background: var(--cn-bg-hover);
+.ai-fail__more:hover {
   color: var(--cn-label);
 }
-.ai-hero__ctx-text {
+.ai-fail__more svg {
+  transition: transform 160ms var(--cn-ease-out);
+}
+.ai-fail__more.is-open svg {
+  transform: rotate(90deg);
+}
+.ai-fail__detail {
+  max-height: 120px;
+  overflow: auto;
   margin-top: 8px;
-  font: 13px/1.55 var(--cn-font-sans);
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--ai-code);
+  font: 400 12px/18px var(--cn-font-mono);
   color: var(--cn-label);
   white-space: pre-wrap;
   word-break: break-word;
-  display: -webkit-box;
-  -webkit-line-clamp: 4;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
-.ai-hero__ctx-images {
-  display: flex;
-  gap: 8px;
-  margin-top: 8px;
-  overflow-x: auto;
-}
-.ai-hero__ctx-images img {
-  height: 96px;
-  border-radius: 8px;
-  object-fit: cover;
-  box-shadow: inset 0 0 0 0.5px var(--cn-separator);
-}
-/* 快捷提问：两列小卡片 */
-/* 快捷提问有几个是用户在设置里定的，个数不一定凑得满一行。两列排，每个一样宽；
-   最后一行不满时居中（5 个时最后一个在正中间），不拉宽、也不靠左留一个空格子 */
-.ai-hero__prompts {
+.ai-fail__acts {
   display: flex;
   flex-wrap: wrap;
-  justify-content: center;
   gap: 8px;
-  width: 100%;
-  margin-top: 4px;
+  margin-top: 12px;
 }
-.ai-hero__prompt {
-  flex: 0 1 calc(50% - 4px);
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 38px;
-  padding: 0 12px;
-  border-radius: 10px;
-  background: var(--cn-fill-quaternary);
-  color: var(--cn-label);
-  font: 500 13px/1 var(--cn-font-sans);
-  text-align: left;
-  transition:
-    background-color var(--cn-duration-fast),
-    transform var(--cn-duration-fast);
+.ai-fail__acts .cn-btn {
+  background: var(--ai-chip);
 }
-.ai-hero__prompt svg {
-  flex: none;
-  color: var(--cn-accent);
-}
-.ai-hero__prompt:hover {
-  background: var(--cn-fill-tertiary);
-}
-.ai-hero__prompt:active {
-  transform: scale(0.98);
-}
-/* 输入框卡片：顶上（对话开始后）是内容小标签，中间输入，底部模型 / 思考深度 + 发送 */
-.ai--roomy .ai__composer {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 4px;
-  align-self: center;
-  width: min(760px, calc(100% - 24px));
-  margin: 0 0 var(--cn-space-3);
-  padding: 10px 10px 8px 12px;
-  border-radius: 18px;
-  background: var(--cn-bg-elevated);
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.06),
-    0 6px 22px rgba(0, 0, 0, 0.08),
-    inset 0 0 0 0.5px var(--cn-separator);
-}
-.ai--roomy .ai__composer:focus-within {
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.06),
-    0 6px 22px rgba(0, 0, 0, 0.08),
-    inset 0 0 0 1px color-mix(in srgb, var(--cn-accent) 55%, transparent);
-}
-.ai--roomy .ai__composer .ai__context {
-  padding: 0 0 4px;
-}
-.ai--roomy .ai__composer textarea {
-  min-height: 40px;
-  padding: 2px 0;
-}
-.ai__composer-foot {
-  display: flex;
-  align-items: center;
-  gap: var(--cn-space-2);
-}
-.ai__composer-foot .cn-select-trigger {
-  height: 28px;
-  border-radius: var(--cn-radius-full);
-  background: var(--cn-fill-quaternary);
-  box-shadow: none;
-}
-.ai--roomy .ai__send {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-}
-/* 窗口拉宽了，对话也别铺满：一栏居中，读起来不累 */
-.ai--roomy .ai__list > .ai-msg {
-  width: min(760px, 100%);
-  margin-left: auto;
-  margin-right: auto;
+.ai-fail__acts .cn-btn:hover {
+  background: var(--cn-control-hover);
 }
 
-/* ── 独立 AI 窗口的历史侧栏：宽窗口里并排放在左边，窄窗口里浮在对话上面 ── */
+/* 复制、重新生成、是哪个模型答的。最后一条一直在，更早的移上去才出来；地方一直占着，列表不跳 */
+.ai-msg__foot {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  margin: -4px 0 0 -7px;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+.ai-msg.is-last .ai-msg__foot,
+.ai-msg:hover .ai-msg__foot,
+.ai-msg:focus-within .ai-msg__foot {
+  opacity: 1;
+}
+.ai-msg__model {
+  margin-left: 7px;
+  overflow: hidden;
+  color: var(--cn-label-secondary);
+  font: var(--cn-text-footnote);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 回答正文的 Markdown */
+.ai-md > :first-child {
+  margin-top: 0;
+}
+.ai-md > :last-child {
+  margin-bottom: 0;
+}
+.ai-md p,
+.ai-md ul,
+.ai-md ol,
+.ai-md blockquote,
+.ai-md table {
+  margin: 0.7em 0;
+}
+.ai-md pre {
+  margin: 0.9em 0;
+}
+.ai-md ul,
+.ai-md ol {
+  padding-left: 1.5em;
+}
+.ai-md li {
+  margin: 0.3em 0;
+}
+.ai-md li::marker {
+  color: var(--cn-label-secondary);
+}
+.ai-md li > p,
+.ai-md li > ul,
+.ai-md li > ol {
+  margin: 0.3em 0;
+}
+.ai-md h1,
+.ai-md h2,
+.ai-md h3,
+.ai-md h4 {
+  margin: 1.3em 0 0.5em;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.ai-md h1 {
+  font-size: 1.3em;
+}
+.ai-md h2 {
+  font-size: 1.18em;
+}
+.ai-md h3,
+.ai-md h4 {
+  font-size: 1.05em;
+}
+.ai-md hr {
+  height: 1px;
+  margin: 1.4em 0;
+  border: none;
+  background: var(--ai-line-color);
+}
+.ai-md img {
+  max-width: 100%;
+  border-radius: 10px;
+}
+.ai-md code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--cn-label) 7%, transparent);
+  font: 0.9em var(--cn-font-mono);
+}
+.ai-md pre {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--ai-code);
+  line-height: 1.6;
+  overflow: auto;
+}
+.ai-md pre code {
+  padding: 0;
+  background: none;
+}
+.ai-md blockquote {
+  margin-left: 0;
+  margin-right: 0;
+  padding-left: 12px;
+  border-left: 3px solid var(--ai-line-color);
+  color: var(--cn-label-secondary);
+}
+/* 表格只留横线；列太多时自己横着滚，不把整列撑宽 */
+.ai-md table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 0.95em;
+}
+.ai-md th,
+.ai-md td {
+  padding: 6px 20px 6px 0;
+  border-bottom: 1px solid var(--ai-line-color);
+  text-align: left;
+}
+.ai-md tr:last-child > td {
+  border-bottom: none;
+}
+.ai-md th {
+  font-weight: 600;
+}
+.ai-md a {
+  color: var(--cn-accent);
+}
+
+/* ── 看大图 / 全文 ── */
+.ai-light {
+  position: fixed;
+  inset: 0;
+  z-index: 1400;
+  outline: none;
+  background: rgba(16, 17, 20, 0.8);
+  color: #fff;
+  animation: cn-fade-in 120ms var(--cn-ease-out);
+  transition: opacity 120ms var(--cn-ease-out);
+}
+/* 划词面板：盖在面板里面，外框的圆角会把它裁好 */
+.ai-light.is-inside {
+  position: absolute;
+  z-index: 20;
+}
+.ai-light.is-leaving {
+  opacity: 0;
+}
+.ai-light__stage {
+  height: 100%;
+  overflow: auto;
+  /* 滚到头别带着后面一起滚 */
+  overscroll-behavior: contain;
+  display: grid;
+  /* 放得下就居中，放不下从头排起：直接居中的话溢出的上半截滚不到 */
+  place-items: safe center;
+  padding: 24px;
+}
+/* 长图只顺着长的那边滚 */
+.ai-light__stage[data-along='y'] {
+  overflow: hidden auto;
+}
+.ai-light__stage[data-along='x'] {
+  overflow: auto hidden;
+}
+.ai-light__img {
+  display: block;
+  max-width: none;
+  border-radius: 12px;
+}
+.ai-light__img[data-zoom='in'] {
+  cursor: zoom-in;
+}
+.ai-light__img[data-zoom='out'] {
+  cursor: zoom-out;
+  border-radius: 0;
+}
+.ai-light__text {
+  width: min(600px, 100%);
+  padding: 24px;
+  border-radius: var(--cn-radius-dialog);
+  background: var(--cn-bg-elevated);
+  color: var(--cn-label);
+}
+.ai-light__title {
+  margin-bottom: 10px;
+  padding-right: 32px;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.ai-light__words {
+  font: 400 14px/1.7 var(--cn-font-sans);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ai-light__gone {
+  font: var(--cn-text-body);
+}
+.ai-light__btn {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(16, 17, 20, 0.72);
+  color: #fff;
+  transition: background-color 120ms;
+}
+.ai-light__btn:hover {
+  background: rgba(16, 17, 20, 0.86);
+}
+.ai-light__btn--close {
+  top: 12px;
+  right: 12px;
+}
+.ai-light__btn--prev {
+  top: calc(50% - 18px);
+  left: 12px;
+}
+.ai-light__btn--next {
+  top: calc(50% - 18px);
+  right: 12px;
+}
+.ai-light__caption {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  max-width: calc(100% - 32px);
+  padding: 5px 12px;
+  border-radius: var(--cn-radius-full);
+  background: rgba(16, 17, 20, 0.72);
+  font: 500 12px/16px var(--cn-font-sans);
+  white-space: nowrap;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+/* ── 独立 AI 窗口 ──
+   和主窗口同一套：侧栏是灰底、从顶到底，对话区是白底，中间没有线。两边都是实底，不透毛玻璃 */
+html[data-view='ai'] body {
+  background: var(--cn-bg-base);
+}
 .ai-win {
   position: relative;
+  height: 100%;
+  display: flex;
+}
+.ai-win__main {
+  position: relative;
   flex: 1;
+  min-width: 0;
   min-height: 0;
   display: flex;
+  flex-direction: column;
 }
 .ai-win__chat {
   flex: 1;
   min-width: 0;
   min-height: 0;
 }
+/* 标题是这段对话的名字，不是窗口的名字：小一号、灰的，不抢下面的字 */
+.ai-win .cn-titlebar__title {
+  font: 500 13px/18px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+}
+/* 侧栏开着：红黄绿灯在侧栏上，对话这边的标题不用再让位 */
+.ai-win.has-hist .cn-titlebar {
+  padding-left: 20px;
+}
+
+/* ── 历史侧栏：宽窗口里并排放在左边，窄窗口里浮在对话上面 ── */
 .ai-hist {
   width: 248px;
   flex: none;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-right: 0.5px solid var(--cn-separator);
-  background: var(--cn-mica-sidebar);
+  background: var(--cn-bg-sidebar);
   animation: cn-fade-in 160ms var(--cn-ease-out);
 }
 .ai-win.is-narrow .ai-hist {
   position: absolute;
-  z-index: 20;
+  z-index: 21;
   top: 0;
   bottom: 0;
   left: 0;
   width: min(280px, 84%);
-  background: var(--cn-bg-elevated);
-  box-shadow: var(--cn-shadow-md);
+  box-shadow: var(--cn-shadow-float);
+  animation: ai-hist-in 240ms var(--cn-ease-sheet);
+}
+.ai-win.is-narrow .ai-hist.is-leaving {
+  animation: ai-hist-out 180ms var(--cn-ease-in) forwards;
+}
+@keyframes ai-hist-in {
+  from {
+    transform: translateX(-100%);
+  }
+}
+@keyframes ai-hist-out {
+  to {
+    transform: translateX(-100%);
+  }
+}
+/* Windows 缩到最窄时，侧栏别盖住右上角的窗口按钮（三个一共 138 宽） */
+[data-platform='win'] .ai-win.is-narrow .ai-hist {
+  width: min(280px, calc(100% - 138px));
 }
 .ai-hist__scrim {
   position: absolute;
   inset: 0;
   z-index: 19;
-  background: rgba(0, 0, 0, 0.12);
+  background: var(--cn-scrim);
   animation: cn-fade-in 160ms var(--cn-ease-out);
+  transition: opacity 180ms var(--cn-ease-in);
 }
+.ai-hist__scrim.is-leaving {
+  opacity: 0;
+}
+/* 压暗的一层盖满整个窗口，标题栏留在它上面：窗口照样拖得动，Windows 的关闭按钮照样点得到 */
+.ai-win.is-narrow .cn-titlebar {
+  z-index: 20;
+}
+/* 收起的按钮和标题栏上打开它的那个在同一个位置（TitleBar 的 leading：macOS 从 84 开始，Windows 从 8 开始） */
 .ai-hist__head {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: var(--cn-space-2) var(--cn-space-2) 0 var(--cn-space-3);
-  color: var(--cn-label-secondary);
+  gap: 8px;
+  height: 44px;
+  padding: 0 var(--cn-space-2);
   flex: none;
 }
+[data-platform='mac'] .ai-hist__head {
+  padding-left: calc(var(--cn-lights-inset) - 6px);
+}
 .ai-hist__title {
-  font: 600 13px/1 var(--cn-font-sans);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 600 14px/20px var(--cn-font-sans);
   color: var(--cn-label);
 }
 .ai-hist__search {
-  padding: var(--cn-space-2) var(--cn-space-2) 6px;
+  padding: 4px var(--cn-space-3) var(--cn-space-2);
   flex: none;
 }
 .ai-hist__search .cn-field {
   width: 100%;
 }
+.ai-hist__search input {
+  text-overflow: ellipsis;
+}
+/* 灰底上的输入框换成白底，不然灰上叠灰看不清 */
+.ai-hist__search .cn-field:not(:focus-within) {
+  background: var(--cn-control-on-grouped);
+}
 .ai-hist__off {
-  margin: 0 var(--cn-space-2) 6px;
-  padding: 6px 8px;
-  border-radius: var(--cn-radius-md);
-  background: var(--cn-fill-quaternary);
-  font: var(--cn-text-caption);
+  margin: 0 22px var(--cn-space-2);
+  font: var(--cn-text-footnote);
   color: var(--cn-label-secondary);
 }
 .ai-hist__list {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
-  padding: 0 6px 6px;
+  overflow-x: hidden;
+  /* 滚动条占的 10px 一直留着，从右边的留白里扣：出不出滚动条，选中的那条左右都一样宽 */
+  overflow-y: scroll;
+  padding: 0 2px var(--cn-space-3) var(--cn-space-3);
 }
 .ai-hist__group {
-  padding: 10px 8px 4px;
-  font: 600 11px/1 var(--cn-font-sans);
-  color: var(--cn-label-tertiary);
+  padding: 14px 10px 4px;
+  font: 400 12px/16px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
 }
+/* 一条一行：来源图标（别处聊的才有）、标题、时间 */
 .ai-hist__item {
   position: relative;
   display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 7px 8px;
-  border-radius: var(--cn-radius-md);
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--cn-radius-control);
   cursor: default;
   outline: none;
   transition: background var(--cn-duration-fast) var(--cn-ease-out);
@@ -856,65 +1439,65 @@
 .ai-hist__item:focus-visible {
   background: var(--cn-bg-hover);
 }
+.ai-hist__item:focus-visible {
+  outline: var(--cn-focus-width) solid var(--cn-accent);
+  outline-offset: -2px;
+}
 .ai-hist__item.is-active {
-  background: var(--cn-bg-selected);
+  background: var(--cn-bg-nav-active);
+}
+.ai-hist__item.is-active .ai-hist__item-title {
+  font-weight: 600;
+}
+.ai-hist__item-from {
+  flex: none;
+  margin-right: -2px;
+  color: var(--cn-label-secondary);
 }
 .ai-hist__item-title {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font: 13px/1.3 var(--cn-font-sans);
+  font: 400 14px/20px var(--cn-font-sans);
   color: var(--cn-label);
 }
-.ai-hist__item-meta {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  overflow: hidden;
-  white-space: nowrap;
-  font: var(--cn-text-caption);
-  color: var(--cn-label-tertiary);
+.ai-hist__item-time {
+  flex: none;
+  font: 400 12px/16px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+  font-variant-numeric: tabular-nums;
 }
-/* 改名 / 删除：鼠标移上去才出来，盖在右边 */
+/* 改名、删除：移上去时换掉时间 */
 .ai-hist__item-acts {
-  position: absolute;
-  top: 50%;
-  right: 4px;
   display: none;
-  gap: 2px;
-  transform: translateY(-50%);
+  flex: none;
+  margin-right: -6px;
 }
 .ai-hist__item:hover .ai-hist__item-acts,
 .ai-hist__item:focus-within .ai-hist__item-acts {
   display: flex;
 }
-/* 按钮出来时标题和时间让出右边，不叠在字上 */
-.ai-hist__item:hover > span:not(.ai-hist__item-acts),
-.ai-hist__item:focus-within > span:not(.ai-hist__item-acts) {
-  padding-right: 58px;
+.ai-hist__item:hover .ai-hist__item-time,
+.ai-hist__item:focus-within .ai-hist__item-time {
+  display: none;
 }
 .ai-hist__empty {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 28px 12px;
+  padding: 40px 10px;
   text-align: center;
-  font: var(--cn-text-footnote);
-  color: var(--cn-label-tertiary);
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
 }
 .ai-hist__empty b {
-  font-weight: 600;
-  color: var(--cn-label-secondary);
+  font: 600 14px/20px var(--cn-font-sans);
+  color: var(--cn-label);
 }
 .ai-hist__more {
   display: flex;
   justify-content: center;
   padding: 6px 0;
-}
-.ai-hist__foot {
-  display: flex;
-  justify-content: flex-start;
-  padding: 6px var(--cn-space-2);
-  border-top: 0.5px solid var(--cn-separator);
-  flex: none;
 }

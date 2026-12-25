@@ -110,6 +110,46 @@ impl Busy {
             .find(|&(on, when_crashed, _)| on && (when_crashed || !crashed))
             .map(|(_, _, what)| what)
     }
+
+    /// 用户点了「重启更新」：手上的活让不让重启。`pins`：屏幕上有贴图（只记在内存里，重启就没了）。
+    ///
+    /// 和上面那份的差别：这次是用户自己挑的时间，界面也没坏，所以正在干的活一律不打断；
+    /// 开着的窗口把会丢什么说清楚，用户点头才继续。新加了「正在进行」的状态，记得这里也要加。
+    /// 同步不在这里：一轮很短，调用方等一等就行
+    pub fn update_block(&self, pins: bool) -> Option<UpdateBlock> {
+        let hard = [
+            (self.recording, "正在录屏"),
+            (self.longshot, "正在长截图"),
+            (self.encoding, "正在保存录制"),
+            (self.screenshot, "正在截图"),
+            (self.record_prep, "正在准备录屏"),
+            (self.batch, "正在批量识字"),
+            (self.upload, "正在上传"),
+            (self.download, "正在下载或安装"),
+        ];
+        if let Some((_, what)) = hard.into_iter().find(|(on, _)| *on) {
+            return Some(UpdateBlock::Busy(what));
+        }
+        let lost: Vec<_> = [
+            (self.editor_open, "编辑图片窗口还开着，没保存的标注会丢"),
+            (self.recedit_pending, "剪辑录制窗口还开着，会先把录制按原样保存"),
+            (self.ai_answering, "AI 正在回答，会中断"),
+            (pins, "屏幕上的贴图会消失"),
+        ]
+        .into_iter()
+        .filter_map(|(on, what)| on.then_some(what))
+        .collect();
+        (!lost.is_empty()).then_some(UpdateBlock::Unsaved(lost))
+    }
+}
+
+/// 换新版本之前被什么挡住了
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateBlock {
+    /// 正在干活：等做完，用户点头也不行
+    Busy(&'static str),
+    /// 重启会丢东西：把会丢什么都列出来，用户点了「仍然重启」才继续
+    Unsaved(Vec<&'static str>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +257,44 @@ fn busy_now(app: &AppHandle) -> Busy {
         sync: is_working(Work::Sync),
         upload: is_working(Work::Upload),
     }
+}
+
+/// 现在能不能重启换新版本（见 [`Busy::update_block`]）
+pub(crate) fn update_blocker(app: &AppHandle) -> Option<UpdateBlock> {
+    busy_now(app).update_block(!state(app).pins.labels().is_empty())
+}
+
+/// 换数据位置要重启：有什么活挡着。用户在确认框里已经知道会重启，AI 回答、贴图这种他自己看得见的不挡；
+/// 同步一轮很短、断了下次会补，也不挡。其余和窗口建不出来时的自救同一份名单
+pub(crate) fn move_blocker(app: &AppHandle) -> Option<&'static str> {
+    let busy = Busy {
+        ai_answering: false,
+        sync: false,
+        ..busy_now(app)
+    };
+    busy.blocker(Cause::WindowsFail)
+}
+
+/// 正在录、正在长截图、正在保存录制：这时候别在后台开始下载，抢磁盘和网络
+pub(crate) fn is_recording(app: &AppHandle) -> bool {
+    let busy = busy_now(app);
+    busy.recording || busy.longshot || busy.encoding
+}
+
+/// 有没有一轮同步在传
+pub(crate) fn is_syncing() -> bool {
+    is_working(Work::Sync)
+}
+
+/// 有没有录制在存盘（编码收尾、剪辑导出）
+pub(crate) fn is_encoding() -> bool {
+    is_working(Work::Encode)
+}
+
+/// 用户点了「仍然重启」：后台有一份的先存下来（剪辑窗口里的录制、编辑窗口的底图）。
+/// 录制的存盘在后台线程上，调用方要等到 [`is_encoding`] 变回 false
+pub(crate) fn save_before_restart(app: &AppHandle) {
+    rescue(app);
 }
 
 // ───────────────────────── 对外 ─────────────────────────
@@ -731,6 +809,48 @@ mod tests {
             assert_eq!(busy.blocker(Cause::BrowserCrashed), Some(what));
             assert_eq!(busy.blocker(Cause::WindowsFail), Some(what));
         }
+    }
+
+    #[test]
+    fn update_waits_for_running_work_and_asks_about_open_windows() {
+        let idle = Busy::default();
+        assert_eq!(idle.update_block(false), None);
+        // 同步不挡（调用方自己等一会儿）
+        assert_eq!(Busy { sync: true, ..idle }.update_block(false), None);
+        // 正在干的活：一律不让
+        for (busy, what) in [
+            (Busy { recording: true, ..idle }, "正在录屏"),
+            (Busy { longshot: true, ..idle }, "正在长截图"),
+            (Busy { encoding: true, ..idle }, "正在保存录制"),
+            (Busy { screenshot: true, ..idle }, "正在截图"),
+            (Busy { record_prep: true, ..idle }, "正在准备录屏"),
+            (Busy { batch: true, ..idle }, "正在批量识字"),
+            (Busy { upload: true, ..idle }, "正在上传"),
+            (Busy { download: true, ..idle }, "正在下载或安装"),
+        ] {
+            assert_eq!(busy.update_block(true), Some(UpdateBlock::Busy(what)));
+        }
+        // 会丢东西的：全列出来
+        let open = Busy {
+            editor_open: true,
+            ai_answering: true,
+            ..idle
+        };
+        assert_eq!(
+            open.update_block(true),
+            Some(UpdateBlock::Unsaved(vec![
+                "编辑图片窗口还开着，没保存的标注会丢",
+                "AI 正在回答，会中断",
+                "屏幕上的贴图会消失",
+            ]))
+        );
+        // 又在录、窗口又开着：先说录屏
+        let both = Busy {
+            recording: true,
+            editor_open: true,
+            ..idle
+        };
+        assert_eq!(both.update_block(false), Some(UpdateBlock::Busy("正在录屏")));
     }
 
     #[test]

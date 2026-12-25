@@ -26,7 +26,7 @@ import { notify, Tooltip } from '@/ui/overlays';
 import { parseTable, splitFormula } from '@/views/ocr/StructuredResult';
 import { tableGrid, toExcelText, toHtmlTable, toMarkdown, type Cell } from '@/views/ocr/structured';
 
-import type { Rect } from './geometry';
+import { besideSizeHint, type Rect } from './geometry';
 import { latexToMathml } from './formulaRender';
 import type { PlacedFormula } from './store';
 import { layoutTable, mergeTable } from './tableLayout';
@@ -72,7 +72,7 @@ function StructuredBar({ selection, s, viewport, lift = 0, children }: { selecti
   const ref = useRef<HTMLDivElement>(null);
   const size = useElementSize(ref, { width: 320, height: 34 });
   const sel = css(selection, s);
-  const x = Math.max(0, Math.min(sel.x + sel.width - size.width, viewport.width - size.width));
+  const x = besideSizeHint(sel, size.width, viewport.width);
   const above = sel.y - size.height - 6 - lift;
   const y = above >= 4 ? above : sel.y + 6;
   return (

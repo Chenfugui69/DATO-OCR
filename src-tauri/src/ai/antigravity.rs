@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tauri::AppHandle;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use super::{Params, Piece, Prepared, NOTICE_NO_THINKING};
+use super::{Params, Piece, Prepared, MAX_DETAIL, NOTICE_NO_THINKING};
 use crate::error::{AppError, AppResult};
 use crate::platform;
 use crate::state::state;
@@ -63,11 +63,20 @@ fn find() -> Option<PathBuf> {
 }
 
 fn not_installed() -> AppError {
-    AppError::msg("没有找到 Antigravity CLI（agy）：请先安装并登录，安装方法在 设置 → AI 对话 里")
+    AppError::setup("没有找到 Antigravity CLI（agy）：请先安装并登录，安装方法在 设置 → AI 里")
+}
+
+/// 命令行工具自己出的问题：和服务出错一类（界面上给「重试」「换个模型」），没有状态码
+fn trouble(message: &str) -> AppError {
+    AppError::Api {
+        status: 0,
+        message: message.into(),
+        detail: String::new(),
+    }
 }
 
 fn not_logged_in() -> AppError {
-    AppError::msg("Antigravity 还没有登录：请在终端里运行 agy login，登录后再试")
+    AppError::setup("Antigravity 还没有登录：请在终端里运行 agy login，登录后再试")
 }
 
 /// 装好了没有、什么版本、登录了没有（设置页显示）
@@ -195,7 +204,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conn<R, W> {
             let mut line = Vec::new();
             let n = (&mut self.reader).take(MAX_LINE).read_until(b'\n', &mut line).await?;
             if n == 0 {
-                return Err(AppError::msg("Antigravity 意外退出了，请重试"));
+                return Err(trouble("Antigravity 意外退出了，请重试"));
             }
             if n as u64 == MAX_LINE && !line.ends_with(b"\n") {
                 return Err(AppError::msg("服务返回的数据格式不对（一行太长）"));
@@ -220,7 +229,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conn<R, W> {
         loop {
             let message = tokio::time::timeout(idle, self.read())
                 .await
-                .map_err(|_| AppError::msg("Antigravity 很久没有回应，已停止等待"))??;
+                .map_err(|_| trouble("Antigravity 很久没有回应，已停止等待"))??;
             match message["method"].as_str() {
                 Some(name) if message.get("id").is_some() => {
                     let reply = answer(name, &message);
@@ -265,15 +274,71 @@ fn rpc_error(error: &Value) -> AppError {
     if error["code"] == json!(-32000) {
         return not_logged_in();
     }
-    let message = error["message"].as_str().unwrap_or("?");
-    let detail = error["data"]["message"]
+    let message = error["message"].as_str().unwrap_or_default();
+    let mut detail = message.to_string();
+    let data = &error["data"];
+    if let Some(more) = data["message"]
         .as_str()
-        .or_else(|| error["data"]["details"].as_str())
-        .or_else(|| error["data"].as_str())
+        .or_else(|| data["details"].as_str())
+        .or_else(|| data.as_str())
         .filter(|d| *d != message)
-        .map(|d| format!("（{}）", d.chars().take(200).collect::<String>()))
-        .unwrap_or_default();
-    AppError::msg(format!("Antigravity 返回错误：{message}{detail}"))
+    {
+        if !detail.is_empty() {
+            detail.push_str(": ");
+        }
+        detail.push_str(more);
+    }
+    let status = backend_status(data, &detail);
+    let message = match status {
+        401 => return not_logged_in(),
+        403 => "Antigravity 账号没有权限",
+        404 => "Antigravity 里没有这个模型了，请在设置里重新检测模型",
+        429 => "Antigravity 的额度用完了，或请求太频繁",
+        _ => "Antigravity 返回错误",
+    };
+    AppError::Api {
+        status,
+        message: message.into(),
+        // 原文只给用户在界面上看，不进日志（见 `for_log`）
+        detail: detail.chars().take(MAX_DETAIL).collect(),
+    }
+}
+
+/// `agy` 报的错里带没带它后面那个服务的状态：JSON-RPC 自己的错误码（-32603 这些）看不出是额度用完了
+/// 还是没权限，但它会把 Google 那边的状态码或者状态名抄在 data 或原文里。认不出是 0
+fn backend_status(data: &Value, text: &str) -> u16 {
+    let number = [&data["status"], &data["code"], &data["statusCode"], &data["error"]["code"]]
+        .into_iter()
+        .filter_map(Value::as_u64)
+        .find(|c| (400..600).contains(c))
+        .and_then(|c| u16::try_from(c).ok());
+    if let Some(status) = number {
+        return status;
+    }
+    let name = data["status"].as_str().unwrap_or_default();
+    [
+        (401, "UNAUTHENTICATED"),
+        (403, "PERMISSION_DENIED"),
+        (404, "NOT_FOUND"),
+        (429, "RESOURCE_EXHAUSTED"),
+        (503, "UNAVAILABLE"),
+        (504, "DEADLINE_EXCEEDED"),
+    ]
+    .into_iter()
+    .find(|(_, k)| name == *k || text.contains(k))
+    .map(|(s, _)| s)
+    .or_else(|| {
+        // 只写了数字的（"HTTP 429"）：单独成词才算，免得把"超过 4290 个字"当成 429
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .find_map(|w| match w {
+                "401" => Some(401),
+                "403" => Some(403),
+                "429" => Some(429),
+                "503" => Some(503),
+                _ => None,
+            })
+    })
+    .unwrap_or(0)
 }
 
 /// 会话里能调的一项（模型、思考深度）：配置项的 id 和可选的值
@@ -359,7 +424,7 @@ async fn open<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .await?;
     let id = info["sessionId"]
         .as_str()
-        .ok_or_else(|| AppError::msg("Antigravity 没有开出会话，请更新 agy 后再试"))?
+        .ok_or_else(|| trouble("Antigravity 没有开出会话，请更新 agy 后再试"))?
         .to_string();
     Ok(Session { id, info, images })
 }
@@ -381,7 +446,7 @@ fn prompt(system: &str, messages: &[Prepared]) -> Vec<Value> {
     }
     for m in messages {
         for image in &m.images {
-            blocks.push(json!({ "type": "image", "mimeType": "image/png", "data": image }));
+            blocks.push(json!({ "type": "image", "mimeType": image.mime, "data": &*image.b64 }));
         }
         blocks.push(text(match (many, m.role.as_str()) {
             (false, _) => m.text.clone(),
@@ -401,7 +466,7 @@ async fn talk<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> AppResult<()> {
     let session = open(conn, cwd).await?;
     if !session.images && messages.iter().any(|m| !m.images.is_empty()) {
-        return Err(AppError::msg(
+        return Err(trouble(
             "这个版本的 Antigravity CLI 不能看图，请先更新 agy，或换一个能看图的模型",
         ));
     }
@@ -413,7 +478,7 @@ async fn talk<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             _ => false,
         };
         if !ok {
-            return Err(AppError::msg(format!(
+            return Err(AppError::setup(format!(
                 "Antigravity 里没有 {} 这个模型了，请在设置里重新检测模型",
                 params.model
             )));
@@ -453,8 +518,8 @@ async fn talk<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         )
         .await?;
     match result["stopReason"].as_str() {
-        Some("refusal") => Err(AppError::msg("Antigravity 拒绝回答这个问题")),
-        _ if !answered => Err(AppError::msg("Antigravity 没有给出回答，请重试或换个模型")),
+        Some("refusal") => Err(trouble("Antigravity 拒绝回答这个问题")),
+        _ if !answered => Err(trouble("Antigravity 没有给出回答，请重试或换个模型")),
         _ => Ok(()),
     }
 }
@@ -487,10 +552,10 @@ fn spawn(app: &AppHandle) -> AppResult<(Process, Pipes)> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| AppError::msg(format!("启动 Antigravity CLI 失败：{e}")))?;
+        .map_err(|e| AppError::setup(format!("启动 Antigravity CLI 失败：{e}")))?;
     let pipes = child.stdout.take().zip(child.stdin.take());
     let process = Process::new(child);
-    let (stdout, stdin) = pipes.ok_or_else(|| AppError::msg("启动 Antigravity CLI 失败"))?;
+    let (stdout, stdin) = pipes.ok_or_else(|| trouble("启动 Antigravity CLI 失败"))?;
     Ok((process, Conn::new(stdout, stdin)))
 }
 
@@ -516,6 +581,7 @@ pub async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::Encoded;
 
     fn params(model: &str, effort: Option<&'static str>) -> Params {
         Params {
@@ -531,7 +597,13 @@ mod tests {
         Prepared {
             role: role.into(),
             text: text.into(),
-            images: images.iter().map(|s| s.to_string()).collect(),
+            images: images
+                .iter()
+                .map(|s| Encoded {
+                    mime: "image/png",
+                    b64: (*s).into(),
+                })
+                .collect(),
         }
     }
 
@@ -668,6 +740,24 @@ mod tests {
         r.unwrap();
         assert_eq!(text, "你好");
         assert!(!seen.iter().any(|m| m["method"] == "session/set_config_option"));
+    }
+
+    /// 报错要认得出是哪一类：界面按它决定下面给「检查 AI 设置」还是「换个模型」
+    #[test]
+    fn errors_from_the_command_line_are_sorted() {
+        let code = |error: Value| rpc_error(&error).code();
+        assert_eq!(code(json!({ "code": -32000, "message": "Authentication required" })), "setup");
+        assert_eq!(code(json!({ "code": -32603, "message": "x", "data": { "status": "UNAUTHENTICATED" } })), "setup");
+        assert_eq!(code(json!({ "code": -32603, "message": "Internal error", "data": { "details": "429 RESOURCE_EXHAUSTED: quota" } })), "rate");
+        assert_eq!(code(json!({ "code": -32603, "message": "HTTP 429 Too Many Requests" })), "rate");
+        assert_eq!(code(json!({ "code": -32603, "message": "x", "data": { "code": 404 } })), "not_found");
+        assert_eq!(code(json!({ "code": -32603, "message": "x", "data": { "error": { "code": 503 } } })), "service");
+        // 认不出的：按服务出错算，不编一个状态码出来，原文留给「详情」、不进日志
+        let e = rpc_error(&json!({ "code": -32603, "message": "Internal error", "data": "input has 4290 tokens" }));
+        assert_eq!(e.code(), "service");
+        assert_eq!(e.to_string(), "Antigravity 返回错误：Internal error: input has 4290 tokens");
+        assert_eq!(e.for_log(), "Antigravity 返回错误");
+        assert_eq!(not_installed().code(), "setup");
     }
 
     #[test]

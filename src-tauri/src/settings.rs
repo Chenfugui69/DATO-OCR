@@ -31,6 +31,7 @@ pub struct Settings {
     pub ai: AiSettings,
     pub mcp: McpSettings,
     pub record: RecordSettings,
+    pub codes: CodeSettings,
     /// 老设置文件里没有这一节时不用 `Default`（那是给全新安装的，带存储上限），见 `StorageSettings::upgraded`
     #[serde(default = "StorageSettings::upgraded")]
     pub storage: StorageSettings,
@@ -170,7 +171,7 @@ impl Default for RecordEffects {
             keyboard_fg: "#ffffff".into(),
             highlight_radius: 40,
             highlight_color: "#ffff0080".into(),
-            progress_color: "#1677ff".into(),
+            progress_color: "#0b5cff".into(),
         }
     }
 }
@@ -319,9 +320,65 @@ impl Default for Settings {
             ai: Default::default(),
             mcp: Default::default(),
             record: Default::default(),
+            codes: Default::default(),
             storage: Default::default(),
             extra: Map::new(),
         }
+    }
+}
+
+/// 验证码：光标在验证码输入框里时，旁边弹出的小条（收到的短信 / 邮件验证码、两步验证）。
+/// 「自动复制短信验证码」「打码显示」「到时自动删」那几项还在 `clipboard` 里（老位置，只是设置页挪了地方）。
+/// 两步验证的密钥、名称在数据库里，不在这里
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CodeSettings {
+    /// 总开关：在输入框旁边提示验证码。关了照旧进剪贴板，只是不弹小条
+    pub hint_enabled: bool,
+    /// 提示收到的验证码（短信、邮件、别的设备同步来的）
+    pub hint_received: bool,
+    /// 提示两步验证的验证码
+    pub hint_totp: bool,
+    /// 小条上先用星号盖住，点眼睛才显示
+    pub hint_mask: bool,
+    /// 鼠标停在输入框上（没点进去）也提示
+    pub hint_hover: bool,
+    /// 不提示的网站 / 程序，都是小写；新加的在最后
+    pub blocked_sites: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for CodeSettings {
+    fn default() -> Self {
+        Self {
+            hint_enabled: true,
+            hint_received: true,
+            hint_totp: true,
+            hint_mask: true,
+            hint_hover: true,
+            blocked_sites: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+}
+
+/// 「不提示的网站」最多记多少个
+const MAX_BLOCKED_SITES: usize = 200;
+
+impl CodeSettings {
+    fn sanitize(&mut self) {
+        let mut sites: Vec<String> = Vec::new();
+        for site in self.blocked_sites.drain(..) {
+            let site = site.trim().to_lowercase();
+            if !site.is_empty() && !sites.contains(&site) {
+                sites.push(site);
+            }
+        }
+        // 超了丢最早加的：丢最新的话，用户刚点的「这个网站不再提示」等于没点
+        let excess = sites.len().saturating_sub(MAX_BLOCKED_SITES);
+        sites.drain(..excess);
+        self.blocked_sites = sites;
     }
 }
 
@@ -356,6 +413,11 @@ pub struct GeneralSettings {
     pub offline_mode: bool,
     /// 看过（或跳过了）首次启动引导。全新安装是 false；升级上来的老用户在 `Settings::load` 里直接置 true
     pub onboarded: bool,
+    /// 普通鼠标滚轮的平滑滚动（只有 macOS 用：系统的网页视图对滚轮没有任何平滑，Windows 上浏览器自带）。
+    /// 触控板、已经装了平滑滚动软件的鼠标不受影响
+    pub smooth_scroll: bool,
+    /// 平滑滚动的速度（百分比，50–200）
+    pub scroll_speed: u32,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -368,6 +430,8 @@ impl Default for GeneralSettings {
             close_to_tray: true,
             offline_mode: false,
             onboarded: false,
+            smooth_scroll: true,
+            scroll_speed: 100,
             extra: Map::new(),
         }
     }
@@ -380,15 +444,23 @@ pub struct AppearanceSettings {
     pub theme: String,
     /// auto | on | off
     pub glass_effect: String,
+    /// 软件图标的配色，见 `APP_ICONS`
+    pub app_icon: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+
+/// 软件图标的几款配色。default = 跟着安装包里的默认图标走（以后换了默认款也跟着换），其余是指定某一款
+pub const APP_ICONS: [&str; 9] = [
+    "default", "blue", "black", "white", "yellow", "orange", "pink", "purple", "wine",
+];
 
 impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
             theme: "system".into(),
             glass_effect: "auto".into(),
+            app_icon: "default".into(),
             extra: Map::new(),
         }
     }
@@ -412,6 +484,8 @@ pub struct HotkeySettings {
     pub input_translate: String,
     /// 顺序粘贴：粘贴队列里的下一条（面板里多选后点"顺序粘贴"排的队，默认不设）
     pub paste_next: String,
+    /// 开始 / 停止录制。只在录制框在屏幕上时占用，平时不注册（见 `hotkeys::register_all`）
+    pub record: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -431,6 +505,7 @@ impl Default for HotkeySettings {
             pin_clipboard: String::new(),
             input_translate: keys.input_translate.into(),
             paste_next: String::new(),
+            record: keys.record.into(),
             extra: Map::new(),
         }
     }
@@ -502,10 +577,60 @@ pub struct CaptureSettings {
     pub jpg_quality: u8,
     /// 自动打码识别哪几类：phone | email | idCard | bankCard | ipv4 | secret（默认全开）
     pub redact_kinds: Vec<String>,
+    /// 多选框拼图：框和框之间空出来的地方怎么填
+    pub collage: CollageSettings,
     /// 截图上传（自定义 HTTP 图床）；令牌不在这里，在密钥表里（见 upload.rs）
     pub upload: crate::upload::UploadSettings,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// 多选框拼图（同一次截图里连着框好几块，完成时拼成一张）。只有一个框时这几项都不起作用
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CollageSettings {
+    /// 框和框之间空出来的地方：transparent = 透明 | color = 用下面的底色
+    pub fill: String,
+    /// 底色 #RRGGBB
+    pub color: String,
+    /// 四周多留一圈（逻辑像素，0–64），颜色和空处一样
+    pub padding: u32,
+}
+
+impl Default for CollageSettings {
+    fn default() -> Self {
+        Self {
+            fill: "transparent".into(),
+            color: "#FFFFFF".into(),
+            padding: 0,
+        }
+    }
+}
+
+impl CollageSettings {
+    /// 截图时拼图条上的当前值跟着完成请求一起传过来，用之前也要过一遍，所以是 pub
+    pub fn sanitize(&mut self) {
+        if !matches!(self.fill.as_str(), "transparent" | "color") {
+            self.fill = "transparent".into();
+        }
+        let hex = self.color.strip_prefix('#').unwrap_or("");
+        if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            self.color = "#FFFFFF".into();
+        }
+        self.padding = self.padding.min(64);
+    }
+
+    /// 空处填的颜色。透明 = 白色、alpha 0：不认透明的程序（和 JPG）看到的是白底，不是黑的
+    pub fn rgba(&self) -> [u8; 4] {
+        const CLEAR: [u8; 4] = [255, 255, 255, 0];
+        if self.fill != "color" {
+            return CLEAR;
+        }
+        match u32::from_str_radix(self.color.trim_start_matches('#'), 16) {
+            Ok(rgb) => [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255],
+            Err(_) => [255; 4],
+        }
+    }
 }
 
 /// 自动打码认识的几类敏感内容（和前端 redact.ts 的 REDACT_KINDS 一致）
@@ -553,6 +678,7 @@ impl Default for CaptureSettings {
             image_format: "png".into(),
             jpg_quality: 92,
             redact_kinds: owned(&REDACT_KINDS),
+            collage: CollageSettings::default(),
             upload: crate::upload::UploadSettings::default(),
             extra: Map::new(),
         }
@@ -574,28 +700,30 @@ pub const TOOLBAR_TOOLS: [&str; 12] = [
     "template",
     "eraser",
 ];
+/// 自动打码（redact）以前也在这一组，现在在「马赛克」的二级菜单里（见 `migrate_redact_into_mosaic`）。
+/// collage：多选框拼图，老用户的工具条上由 `fix_order` 插到「录制」前面
 pub const TOOLBAR_ACTIONS: [&str; 9] = [
     "ocr",
     "translate",
     "qr",
     "table",
     "formula",
-    // 自动打码：识字找出手机号、邮箱这些，原地盖上马赛克
-    "redact",
     "ai",
     "longshot",
+    "collage",
     "record",
 ];
 /// upload：上传到图床并复制链接（没设置上传接口时工具条上不显示）
 pub const TOOLBAR_ORDER: [&str; 6] = ["undo", "save", "upload", "pin", "cancel", "done"];
-/// 新装时中间那一组的顺序（二维码、表格、公式在「识别」组里）
+/// 新装时中间那一组的顺序（二维码、表格、公式在「识别」组里）。和前端 types.ts 的 MID_ACTIONS 一致，要改一起改：
+/// 不一致的话设置页的「恢复默认顺序」会一直显示成改过
 const DEFAULT_ACTIONS: [&str; 7] = [
     "ocr",
     "translate",
     "group:recognize",
-    "redact",
     "ai",
     "longshot",
+    "collage",
     "record",
 ];
 /// 顺序里按钮组的写法：`group:组名`
@@ -740,6 +868,26 @@ fn migrate_record_action(c: &mut CaptureSettings) {
     c.toolbar_hidden.retain(|h| !old(h));
     if both_hidden && !c.toolbar_hidden.iter().any(|h| h == "record") {
         c.toolbar_hidden.push("record".into());
+    }
+}
+
+/// 一次性：「自动打码」不再是单独的按钮，并进「马赛克」的二级菜单。以前藏了马赛克、但自动打码还露着的，
+/// 把马赛克放出来，不然这个功能就找不到了。顺序里、按钮组里、藏起来的名单里剩下的 redact 由 `fix_toolbar` 清掉。
+/// 工具条上从来没有过自动打码的（线上的 0.3.5 就没有），藏着的马赛克照旧藏着
+fn migrate_redact_into_mosaic(c: &mut CaptureSettings) {
+    if c.extra
+        .insert("redactInMosaicV1".into(), Value::Bool(true))
+        .is_some()
+    {
+        return;
+    }
+    let had_redact = c
+        .toolbar_actions
+        .iter()
+        .chain(c.toolbar_groups.iter().flat_map(|g| &g.items))
+        .any(|id| id == "redact");
+    if had_redact && !c.toolbar_hidden.iter().any(|h| h == "redact") {
+        c.toolbar_hidden.retain(|h| h != "mosaic");
     }
 }
 
@@ -939,9 +1087,13 @@ pub struct QuickPrompt {
 #[serde(rename_all = "camelCase", default)]
 pub struct AiPanelStyle {
     pub font_size: u32,
-    /// 独立窗口 / 划词面板展开后的大小（逻辑像素）
+    /// 划词面板侧边模式的大小（逻辑像素）；独立窗口还没被用户拖过大小时也用它
     pub width: u32,
     pub height: u32,
+    /// 独立窗口被用户拖成多大（逻辑像素），下次按它开。0 = 还没记过。
+    /// 单独存：划词面板侧边模式会改写上面的 width / height，共用的话窗口大小会被它带跑
+    pub window_width: u32,
+    pub window_height: u32,
     /// bubble = 聊天气泡 | plain = 文档式（不加气泡，适合长回答）
     pub layout: String,
     #[serde(flatten)]
@@ -954,6 +1106,8 @@ impl Default for AiPanelStyle {
             font_size: 14,
             width: 520,
             height: 620,
+            window_width: 0,
+            window_height: 0,
             layout: "bubble".into(),
             extra: Map::new(),
         }
@@ -1159,8 +1313,9 @@ impl Default for SpeechSettings {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PopupStyle {
+    /// 宽、高都是面板本身的，不含窗口四周留给阴影的边（见 `translate::frame`）
     pub width: u32,
-    /// 0 = 自动（按同时显示的翻译源个数）
+    /// 最高多高，译文短时会矮一些；0 = 自动（按译文大概几行、有几个翻译源）
     pub height: u32,
     pub font_size: u32,
     pub opacity: f64,
@@ -1169,7 +1324,7 @@ pub struct PopupStyle {
     pub show_source: bool,
     /// 问 AI 时对话区怎么出来：drawer = 从面板底部往上弹出的抽屉 | side = 在右侧展开
     pub ai_layout: String,
-    /// 抽屉的高度（逻辑像素）
+    /// 抽屉里的对话最高多高（逻辑像素）：平时跟着内容走，长到这么高以后在里面滚
     pub drawer_height: u32,
     /// 毛玻璃：窗口背后的内容模糊透出来（系统材质，圆角由系统决定）
     pub blur: bool,
@@ -1277,7 +1432,7 @@ pub struct SelectionTranslateSettings {
     pub solid: SolidDot,
     /// 小圆点样式的颜色和白边（样式选"小圆点"时用）
     pub plain_dot: PlainDot,
-    /// 选中的是系统语言的文字（中文系统里选中文）时不弹按钮
+    /// 选中的是系统语言的文字（中文系统里选中文，简繁都算）时不弹按钮
     pub skip_system_language: bool,
     /// 选中这些语言的文字时不弹按钮（语言代码：zh、en、ja……）
     pub skip_languages: Vec<String>,
@@ -1512,6 +1667,8 @@ pub struct SyncSettings {
 pub struct UpdateSettings {
     /// 自动检查更新（启动后一次，之后每 6 小时）
     pub auto_check: bool,
+    /// 发现新版本后在后台静默下载好（默认关：后台流量由用户自己决定）。只下载，绝不自动重启
+    pub auto_download: bool,
     /// cn = 国内（Gitee）| global = 国外（GitHub）；连不上会自动试另一个
     pub channel: String,
     /// 用户点了"不显示更新提示"的版本：这个版本不再提示，有更新的再提示
@@ -1524,6 +1681,7 @@ impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
             auto_check: true,
+            auto_download: false,
             channel: "cn".into(),
             skipped_version: String::new(),
             extra: Map::new(),
@@ -1598,41 +1756,121 @@ fn load_warn(msg: String) {
     LOAD_WARNINGS.lock().push(msg);
 }
 
+/// 读出设置文件的原文，文件不存在是 `Ok(None)`。
+/// Windows 上杀毒软件、网盘可能正占着它，读不了就等一会儿再试
+fn read_text(path: &Path) -> std::io::Result<Option<String>> {
+    let mut tries = 0;
+    let bytes = loop {
+        match std::fs::read(path) {
+            Ok(bytes) => break bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    // 坏了个别字节也接着读，只影响那一个值；记事本另存过的，开头会多一个看不见的 BOM
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(Some(text.trim_start_matches('\u{feff}').to_string()))
+}
+
+/// 马上要被重写的坏文件先留一份，返回写进日志的说明。带时间戳：连着坏两次时不覆盖第一次的
+/// （那份往往才是用户的原配置，第二次坏的可能只是被重写成默认值后又改坏的）
+fn keep_broken(path: &Path) -> String {
+    let backup = path.with_extension(format!(
+        "json.broken.{}",
+        chrono::Local::now().format("%Y%m%d%H%M%S")
+    ));
+    // 没有读的权限就复制不了，整个挪过去
+    let kept = std::fs::copy(path, &backup)
+        .map(|_| ())
+        .or_else(|_| std::fs::rename(path, &backup));
+    match kept {
+        Ok(()) => format!("，原文件备份为 {}", backup.display()),
+        Err(e) => format!("，备份原文件失败：{e}"),
+    }
+}
+
+/// 文件是好的 JSON，只是个别值认不得（手改错了、别的版本写的类型不一样）：去掉那几个值、用默认的，别的照旧。
+/// 整份作废的话，一个写错的数字就会把快捷键、AI 服务、翻译源全清掉。连着返回去掉了哪几处
+fn salvage(text: &str) -> Option<(Settings, Vec<String>)> {
+    let mut value: Value = serde_json::from_str(text).ok().filter(Value::is_object)?;
+    let mut dropped = Vec::new();
+    let reads = |v: Value| serde_json::from_value::<Settings>(v).is_ok();
+    drop_unreadable(&mut value, "", &reads, &mut dropped);
+    serde_json::from_value(value).ok().map(|settings| (settings, dropped))
+}
+
+/// `reads`：`value` 这个位置上换成别的值，整份还认不认得
+fn drop_unreadable(
+    value: &mut Value,
+    at: &str,
+    reads: &dyn Fn(Value) -> bool,
+    dropped: &mut Vec<String>,
+) {
+    let mut keep = |name: &str, child: &mut Value, wrap: &dyn Fn(Value) -> Value| {
+        if reads(wrap(child.clone())) {
+            return true;
+        }
+        let at = if at.is_empty() { name.to_string() } else { format!("{at}.{name}") };
+        drop_unreadable(child, &at, &|v| reads(wrap(v)), dropped);
+        let fixed = reads(wrap(child.clone()));
+        if !fixed {
+            dropped.push(at);
+        }
+        fixed
+    };
+    match value {
+        Value::Object(map) => map.retain(|key, child| {
+            keep(key, child, &|v| Value::Object(Map::from_iter([(key.clone(), v)])))
+        }),
+        Value::Array(list) => {
+            let mut index = 0;
+            list.retain_mut(|child| {
+                index += 1;
+                keep(&index.to_string(), child, &|v| Value::Array(vec![v]))
+            });
+        }
+        _ => {}
+    }
+}
+
 impl Settings {
     /// 读配置。任何失败都退回默认值并尽量重写文件，绝不让应用起不来。
     pub fn load(path: &Path) -> Self {
-        let text = std::fs::read_to_string(path).ok();
+        let existed = path.exists();
+        let text = read_text(path).unwrap_or_else(|err| {
+            load_warn(format!("settings.json 读不了，使用默认值：{err}{}", keep_broken(path)));
+            None
+        });
         // 首次启动引导只给全新安装看：这次启动前设置文件就在、里面却还没有 onboarded 这一项
         // （引导做出来之前的版本写的，或者文件坏了读不出来），说明是升级上来的老用户，不再打扰。
         // 文件不存在才是全新安装，用默认的 false
-        let existing_user = text.as_deref().is_some_and(|t| {
-            serde_json::from_str::<Value>(t)
-                .ok()
+        let existing_user = existed
+            && text
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<Value>(t).ok())
                 .and_then(|v| v.pointer("/general/onboarded").cloned())
-                .is_none()
-        });
+                .is_none();
         let parsed = text.and_then(|text| {
-            match serde_json::from_str::<Settings>(&text) {
-                Ok(settings) => Some(settings),
-                Err(err) => {
-                    // 保留一份坏文件供排查。带时间戳：连着坏两次时不覆盖第一次的（那份往往才是用户的原配置，
-                    // 第二次坏的可能只是被重写成默认值后又改坏的）
-                    let backup = path.with_extension(format!(
-                        "json.broken.{}",
-                        chrono::Local::now().format("%Y%m%d%H%M%S")
-                    ));
-                    let kept = match std::fs::copy(path, &backup) {
-                        Ok(_) => format!("，原文件备份为 {}", backup.display()),
-                        Err(e) => format!("，备份原文件失败：{e}"),
-                    };
-                    load_warn(format!("settings.json 解析失败，使用默认值：{err}{kept}"));
-                    None
-                }
+            let err = match serde_json::from_str::<Settings>(&text) {
+                Ok(settings) => return Some(settings),
+                Err(err) => err,
+            };
+            let kept = keep_broken(path);
+            if let Some((settings, dropped)) = salvage(&text) {
+                let dropped = dropped.join("、");
+                load_warn(format!("settings.json 里这几处认不得，改用默认值：{dropped}{kept}"));
+                return Some(settings);
             }
+            load_warn(format!("settings.json 解析失败，使用默认值：{err}{kept}"));
+            None
         });
         // 文件在、却读不出 / 解析不了（老用户的配置坏了）：退回默认值时别顺手打开存储上限，
         // 不然一次配置损坏就可能让定时清理删掉一大批老数据
-        let broken_file = parsed.is_none() && path.exists();
+        let broken_file = parsed.is_none() && existed;
         let mut settings = parsed.unwrap_or_default().sanitized();
         if broken_file {
             settings.storage.max_total_gb = 0;
@@ -1661,6 +1899,11 @@ impl Settings {
     /// 把越界值拉回合法范围（用户手改配置时可能写出任何东西）。
     pub fn sanitized(mut self) -> Self {
         self.record.sanitize();
+        self.codes.sanitize();
+        self.general.scroll_speed = self.general.scroll_speed.clamp(50, 200);
+        if !APP_ICONS.contains(&self.appearance.app_icon.as_str()) {
+            self.appearance.app_icon = "default".into();
+        }
         // 手改出极大的天数时，自动清理里 `现在 - 天数` 会越界；十年足够当"很久以前"
         self.storage.auto_clean_days = self.storage.auto_clean_days.min(3650);
         self.translate.history_days = self.translate.history_days.min(3650);
@@ -1688,6 +1931,7 @@ impl Settings {
         {
             hk.input_translate = crate::platform::default_hotkeys().input_translate.into();
         }
+        yield_record_key(hk);
         let c = &mut self.capture;
         // 品牌改名：还是旧默认值的跟着换成新名字，用户自己改过的不动
         if matches!(
@@ -1731,6 +1975,7 @@ impl Settings {
         c.ocr_frame.sanitize();
         migrate_recognize_group(c);
         migrate_record_action(c);
+        migrate_redact_into_mosaic(c);
         fix_toolbar(c);
         if !matches!(c.toolbar_style.as_str(), "glass" | "frosted" | "flat") {
             c.toolbar_style = "flat".into();
@@ -1745,6 +1990,7 @@ impl Settings {
             }
         }
         c.redact_kinds = kinds;
+        c.collage.sanitize();
         c.upload.sanitize();
         if !matches!(c.color_format.as_str(), "hex" | "rgb" | "hsl") {
             c.color_format = "hex".into();
@@ -1838,6 +2084,13 @@ impl Settings {
         panel.font_size = panel.font_size.clamp(11, 22);
         panel.width = panel.width.clamp(360, 1400);
         panel.height = panel.height.clamp(360, 1400);
+        // 0 是"还没记过"，不能夹成最小值，不然一升级窗口就缩成最小
+        if panel.window_width != 0 {
+            panel.window_width = panel.window_width.clamp(380, 2400);
+        }
+        if panel.window_height != 0 {
+            panel.window_height = panel.window_height.clamp(420, 2000);
+        }
         if !matches!(panel.layout.as_str(), "bubble" | "plain") {
             panel.layout = "bubble".into();
         }
@@ -1884,6 +2137,33 @@ impl Settings {
             self.update.channel = "cn".into();
         }
         self
+    }
+}
+
+/// 一次性：「开始 / 停止录制」是后来加的键，默认的那个老用户可能早就给了别的功能。撞上了就先空着：
+/// 本来也注册不上，留着的话设置里标一个用户没设过的红字，每次录制还弹一句「用不了」。之后怎么设都听用户的
+fn yield_record_key(hk: &mut HotkeySettings) {
+    if hk.extra.insert("recordKeyV1".into(), Value::Bool(true)).is_some()
+        || hk.record != crate::platform::default_hotkeys().record
+    {
+        return;
+    }
+    let taken = [
+        &hk.capture,
+        &hk.longshot,
+        &hk.ocr,
+        &hk.clipboard,
+        &hk.translate,
+        &hk.instant,
+        &hk.ai,
+        &hk.pin_clipboard,
+        &hk.input_translate,
+        &hk.paste_next,
+    ]
+    .into_iter()
+    .any(|key| crate::hotkeys::same(key, &hk.record));
+    if taken {
+        hk.record.clear();
     }
 }
 
@@ -2021,10 +2301,9 @@ mod tests {
                 "ocr",
                 "group:recognize",
                 "translate",
-                // 新版本加的自动打码补在问 AI 前面
-                "redact",
                 "ai",
                 "longshot",
+                "collage",
                 "record"
             ]
         );
@@ -2038,6 +2317,88 @@ mod tests {
             .toolbar_actions
             .iter()
             .any(|i| i.starts_with(GROUP_PREFIX)));
+    }
+
+    #[test]
+    fn auto_redact_button_moves_into_mosaic() {
+        let old = |hidden: &[&str]| CaptureSettings {
+            toolbar_actions: owned(&["ocr", "redact", "group:recognize", "group:mine", "ai"]),
+            toolbar_hidden: owned(hidden),
+            extra: Map::new(),
+            ..Default::default()
+        };
+        // 藏着马赛克、自动打码还露着：马赛克放出来，不然自动打码就没地方点了
+        let mut c = old(&["mosaic", "pin"]);
+        migrate_redact_into_mosaic(&mut c);
+        fix_toolbar(&mut c);
+        assert_eq!(c.toolbar_hidden, ["pin"]);
+        assert!(!c.toolbar_actions.iter().any(|i| i == "redact"));
+        // 只做一次：之后用户又把马赛克藏起来，就听用户的
+        c.toolbar_hidden.push("mosaic".into());
+        migrate_redact_into_mosaic(&mut c);
+        assert_eq!(c.toolbar_hidden, ["pin", "mosaic"]);
+
+        // 两个都藏了：本来就不用，照旧藏着
+        let mut c = old(&["mosaic", "redact"]);
+        migrate_redact_into_mosaic(&mut c);
+        fix_toolbar(&mut c);
+        assert_eq!(c.toolbar_hidden, ["mosaic"]);
+
+        // 在自建的按钮组里：从组里拿掉；组里只有它的，组也没了
+        let mut c = old(&[]);
+        c.toolbar_groups.push(ToolbarGroup {
+            id: "mine".into(),
+            name: "我的".into(),
+            items: owned(&["redact"]),
+        });
+        c.toolbar_groups[0].items.push("redact".into());
+        migrate_redact_into_mosaic(&mut c);
+        fix_toolbar(&mut c);
+        assert_eq!(c.toolbar_groups.len(), 1);
+        assert_eq!(c.toolbar_groups[0].items, ["qr", "table", "formula"]);
+        assert_eq!(
+            c.toolbar_actions,
+            ["ocr", "translate", "group:recognize", "ai", "longshot", "collage", "record"]
+        );
+    }
+
+    /// 老用户的工具条：拼图插到「录制」前面，自己排过的顺序、藏起来的按钮都不动；录制收进了按钮组也有地方放
+    #[test]
+    fn collage_button_joins_old_toolbars() {
+        let mut c = CaptureSettings {
+            toolbar_actions: owned(&["record", "ai", "group:recognize", "ocr", "longshot", "translate"]),
+            toolbar_hidden: owned(&["longshot"]),
+            ..Default::default()
+        };
+        fix_toolbar(&mut c);
+        assert_eq!(
+            c.toolbar_actions,
+            ["collage", "record", "ai", "group:recognize", "ocr", "longshot", "translate"]
+        );
+        assert_eq!(c.toolbar_hidden, ["longshot"]);
+        // 之后藏起来、收进组里都行，不会又冒出来一个
+        c.toolbar_hidden.push("collage".into());
+        c.toolbar_actions.retain(|i| i != "record" && i != "collage");
+        c.toolbar_groups.push(ToolbarGroup {
+            id: "mine".into(),
+            name: "我的".into(),
+            items: owned(&["record", "collage"]),
+        });
+        fix_toolbar(&mut c);
+        assert_eq!(c.toolbar_hidden, ["longshot", "collage"]);
+        assert!(!c.toolbar_actions.iter().any(|i| i == "collage"));
+        assert_eq!(c.toolbar_groups[1].items, ["record", "collage"]);
+    }
+
+    #[test]
+    fn collage_fill_color() {
+        let mut c = CollageSettings::default();
+        // 透明的地方底下是白的：不认透明的程序看到的是白底
+        assert_eq!(c.rgba(), [255, 255, 255, 0]);
+        c.color = "#f1F1f3".into();
+        assert_eq!(c.rgba()[3], 0);
+        c.fill = "color".into();
+        assert_eq!(c.rgba(), [0xF1, 0xF1, 0xF3, 255]);
     }
 
     #[test]
@@ -2130,6 +2491,284 @@ mod tests {
         let back = serde_json::to_value(&settings).unwrap();
         assert_eq!(back["newSection"]["a"], 1);
         assert_eq!(back["capture"]["futureFlag"], true);
+    }
+
+    /// 在一个临时文件夹里放一份 settings.json，照启动时那样读一遍。返回读出来的、写回去的、留下几份备份
+    fn load_from(bytes: &[u8]) -> (Settings, Value, usize) {
+        let dir = std::env::temp_dir().join(format!("dato-settings-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(&file, bytes).unwrap();
+        let settings = Settings::load(&file);
+        let saved = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let backups = std::fs::read_dir(&dir).unwrap().count() - 1;
+        let _ = std::fs::remove_dir_all(&dir);
+        (settings, saved, backups)
+    }
+
+    /// 旧文件里有、新的里不一样的那几项（对象往里找，别的整个比）
+    fn changed(old: &Value, new: Option<&Value>, at: &str, out: &mut Vec<String>) {
+        match (old, new) {
+            (Value::Object(old), Some(Value::Object(new))) => {
+                for (key, value) in old {
+                    let at = if at.is_empty() { key.clone() } else { format!("{at}.{key}") };
+                    changed(value, new.get(key), &at, out);
+                }
+            }
+            (old, new) if Some(old) == new => {}
+            _ => out.push(at.into()),
+        }
+    }
+
+    /// 老用户手上的样子：线上的 0.3.5 和第一轮测试版各一份「能改的都改过」的设置，是那两版的代码自己写出来的。
+    /// 升上来逐项对，除了列出来的这几处是故意换的，别的都得原样还在
+    #[test]
+    fn fully_customized_old_settings_survive_the_upgrade() {
+        let old_files = [
+            (
+                include_str!("testdata/settings-0.3.5.json"),
+                // 多了拼图、上传两个按钮；「尊重隐藏标记」换成了 privacyMode
+                ["capture.toolbarActions", "capture.toolbarOrder", "clipboard.respectPrivacyFlag"],
+            ),
+            (
+                include_str!("testdata/settings-round1.json"),
+                // 自动打码并进马赛克，多了拼图
+                ["capture.toolbarActions", "capture.toolbarHidden", ""],
+            ),
+        ];
+        for (text, expected) in old_files {
+            let old: Value = serde_json::from_str(text).unwrap();
+            let (s, saved, backups) = load_from(text.as_bytes());
+            assert_eq!(backups, 0);
+            let mut out = Vec::new();
+            changed(&old, Some(&saved), "", &mut out);
+            out.sort();
+            assert_eq!(out, expected.into_iter().filter(|e| !e.is_empty()).collect::<Vec<_>>());
+            // 用户自己排的顺序不动，新按钮插进去
+            assert_eq!(
+                s.capture.toolbar_actions,
+                ["collage", "record", "group:mine", "group:recognize", "translate"]
+            );
+            assert!(s.general.onboarded, "老用户不再看引导");
+            assert_eq!(s.storage.max_total_gb, 0, "老用户的历史不自动删");
+            assert!(!s.update.auto_download);
+            // 再开一次什么都不变
+            let again = load_from(serde_json::to_string(&saved).unwrap().as_bytes()).1;
+            assert_eq!(again, saved);
+        }
+        let (s, ..) = load_from(old_files[0].0.as_bytes());
+        // 藏起来的马赛克还藏着；要跳过密码管理器内容的还跳过
+        assert!(s.capture.toolbar_hidden.iter().any(|h| h == "mosaic"));
+        assert_eq!(s.clipboard.privacy_mode, "skip");
+    }
+
+    /// 个别值认不得：只有那几处回到默认，别的都还在，原文件留了一份
+    #[test]
+    fn one_unreadable_value_does_not_reset_the_rest() {
+        let mut v: Value = serde_json::from_str(include_str!("testdata/settings-round1.json")).unwrap();
+        v["appearance"]["theme"] = Value::Null;
+        v["capture"]["gifFps"] = 12.5.into();
+        v["capture"]["frame"]["radius"] = (-3).into();
+        v["ai"]["providers"][1]["enabled"] = "yes".into();
+        v["record"]["cameraAt"] = serde_json::json!([0.5, "x"]);
+        v["sync"] = Value::Null;
+        let (s, _, backups) = load_from(v.to_string().as_bytes());
+        assert_eq!(backups, 1);
+        let def = Settings::default();
+        assert_eq!(s.appearance.theme, def.appearance.theme);
+        assert_eq!(s.appearance.glass_effect, "off");
+        assert_eq!(s.capture.gif_fps, def.capture.gif_fps);
+        assert_eq!((s.capture.frame.radius, s.capture.frame.style.as_str()), (0, "dashed"));
+        assert_eq!(s.ai.providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p1", "p2", "p3"]);
+        assert_eq!(s.record.camera_at, None);
+        assert_eq!(s.record.max_seconds, 900);
+        assert_eq!(s.sync, def.sync);
+        assert_eq!(s.hotkeys.capture, "Super+Shift+X");
+        assert_eq!(s.translate.custom.len(), 1);
+        assert!(s.general.onboarded);
+        assert!(take_load_warnings().iter().any(|w| w.contains("capture.gifFps") && w.contains("ai.providers.2.enabled")));
+
+        // 上限写错了按不限算，不能变成新装的 10 GB 去删老数据
+        let (s, ..) = load_from(br#"{"storage":{"maxTotalGb":"5"},"general":{"onboarded":true}}"#);
+        assert_eq!(s.storage.max_total_gb, 0);
+    }
+
+    /// 坏得再厉害，原文件也得留一份；老用户不会又看到引导
+    #[test]
+    fn broken_files_are_kept_before_they_are_replaced() {
+        let text = include_str!("testdata/settings-round1.json");
+        // 记事本另存过（开头多了 BOM）、坏了一个字节：照样读得出来
+        let (s, _, backups) = load_from(format!("\u{feff}{text}").as_bytes());
+        assert_eq!((s.appearance.theme.as_str(), backups), ("dark", 0));
+        let mut bytes = text.as_bytes().to_vec();
+        let at = text.find("自己写的").unwrap();
+        bytes[at] = 0xff;
+        let (s, _, backups) = load_from(&bytes);
+        assert_eq!((s.appearance.theme.as_str(), backups), ("dark", 0));
+
+        // 被截断、清成零、存成了 UTF-16、根本不是设置
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for bad in [&text.as_bytes()[..text.len() / 3 - 1], &[0; 300][..], &utf16, b"", b"[1,2]"] {
+            let (s, _, backups) = load_from(bad);
+            assert_eq!(backups, 1);
+            assert_eq!(s.appearance, AppearanceSettings::default());
+            assert!(s.general.onboarded);
+            assert_eq!(s.storage.max_total_gb, 0);
+        }
+    }
+
+    /// 没有读的权限：原文件挪到一边，不能被默认值盖掉
+    #[cfg(unix)]
+    #[test]
+    fn a_file_we_cannot_read_is_moved_aside() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dato-settings-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(&file, r#"{"appearance":{"theme":"dark"}}"#).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let s = Settings::load(&file);
+        assert!(s.general.onboarded);
+        let kept = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains(".json.broken."))
+            .unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(std::fs::read_to_string(&kept).unwrap().contains("dark"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 默认的录制键撞上老用户自己设的键：让给老的，只在第一次看
+    #[test]
+    fn default_record_key_yields_to_keys_the_user_already_set() {
+        let default = crate::platform::default_hotkeys().record;
+        let old = |key: &str| {
+            let text = serde_json::json!({ "hotkeys": { "pinClipboard": key } }).to_string();
+            serde_json::from_str::<Settings>(&text).unwrap().sanitized()
+        };
+        assert_eq!(old("F6").hotkeys.record, default);
+        // 换个写法也认得出来
+        for key in [default.to_string(), default.to_lowercase()] {
+            let mut s = old(&key);
+            assert_eq!(s.hotkeys.record, "", "{key}");
+            assert_eq!(s.hotkeys.pin_clipboard, key);
+            // 之后用户自己设成一样的：不再替他清，设置里会标红
+            s.hotkeys.record = key.clone();
+            assert_eq!(s.sanitized().hotkeys.record, key);
+        }
+    }
+
+    /// 第二轮加的这批字段：老文件（各节都在、唯独没有新字段；或者整个没有 codes 一节）读出来是默认值，
+    /// 原有的值一个不动
+    #[test]
+    fn second_round_fields_default_in_old_files() {
+        let old = r#"{
+            "general":{"language":"zh-CN","closeToTray":false},
+            "appearance":{"theme":"dark","glassEffect":"off"},
+            "hotkeys":{"capture":"F6","pasteNext":"Alt+N"},
+            "capture":{"jpgQuality":80},
+            "ai":{"panel":{"fontSize":16,"width":700,"height":800}},
+            "update":{"autoCheck":true,"channel":"global"}
+        }"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        let s = s.sanitized();
+        assert!(!s.update.auto_download);
+        assert_eq!(s.appearance.app_icon, "default");
+        assert_eq!(s.hotkeys.record, crate::platform::default_hotkeys().record);
+        assert_eq!(s.capture.collage, CollageSettings::default());
+        assert_eq!(s.capture.collage.fill, "transparent");
+        assert!(s.general.smooth_scroll);
+        assert_eq!(s.general.scroll_speed, 100);
+        // 0 = 还没记过，校正时不能被夹成最小值
+        assert_eq!((s.ai.panel.window_width, s.ai.panel.window_height), (0, 0));
+        assert_eq!(s.codes, CodeSettings::default());
+        assert!(s.codes.hint_enabled && s.codes.hint_received && s.codes.hint_totp && s.codes.hint_mask && s.codes.hint_hover);
+        // 原来的值照旧
+        assert_eq!(s.hotkeys.capture, "F6");
+        assert_eq!(s.hotkeys.paste_next, "Alt+N");
+        assert_eq!(s.appearance.theme, "dark");
+        assert_eq!((s.ai.panel.width, s.ai.panel.height), (700, 800));
+        assert!(!s.general.close_to_tray);
+    }
+
+    /// 用户清掉的录制快捷键（空串）不能又被补上默认值
+    #[test]
+    fn cleared_record_hotkey_stays_empty() {
+        let s: Settings = serde_json::from_str(r#"{"hotkeys":{"record":""}}"#).unwrap();
+        assert_eq!(s.sanitized().hotkeys.record, "");
+    }
+
+    #[test]
+    fn second_round_fields_are_corrected() {
+        let bad = r##"{
+            "general":{"scrollSpeed":9000},
+            "appearance":{"appIcon":"没有这款"},
+            "capture":{"collage":{"fill":"rainbow","color":"#12345","padding":999}},
+            "ai":{"panel":{"windowWidth":50,"windowHeight":99999}},
+            "codes":{"hintMask":false,"blockedSites":[" Example.COM ","example.com","","Bank.cn"],"futureFlag":1}
+        }"##;
+        let s: Settings = serde_json::from_str(bad).unwrap();
+        let s = s.sanitized();
+        assert_eq!(s.general.scroll_speed, 200);
+        assert_eq!(s.appearance.app_icon, "default");
+        assert_eq!(s.capture.collage, CollageSettings { padding: 64, ..Default::default() });
+        assert_eq!((s.ai.panel.window_width, s.ai.panel.window_height), (380, 2000));
+        assert_eq!(s.codes.blocked_sites, ["example.com", "bank.cn"]);
+        // 这一节里只写了一部分：没写的用默认，写了的照旧，不认识的留着
+        assert!(!s.codes.hint_mask && s.codes.hint_enabled);
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["codes"]["futureFlag"], 1);
+
+        let mut slow = Settings::default();
+        slow.general.scroll_speed = 0;
+        assert_eq!(slow.sanitized().general.scroll_speed, 50);
+
+        // 合法的值一个都不改
+        let good = r##"{"appearance":{"appIcon":"wine"},"capture":{"collage":{"fill":"color","color":"#f1F1f3","padding":16}},
+            "ai":{"panel":{"windowWidth":900,"windowHeight":700}}}"##;
+        let s: Settings = serde_json::from_str(good).unwrap();
+        let s = s.sanitized();
+        assert_eq!(s.appearance.app_icon, "wine");
+        assert_eq!(
+            s.capture.collage,
+            CollageSettings { fill: "color".into(), color: "#f1F1f3".into(), padding: 16 }
+        );
+        assert_eq!((s.ai.panel.window_width, s.ai.panel.window_height), (900, 700));
+    }
+
+    /// 「不提示的网站」超过上限时留最新的：刚点的那个不能被丢掉
+    #[test]
+    fn blocked_sites_keep_the_newest() {
+        let mut s = Settings::default();
+        s.codes.blocked_sites = (0..MAX_BLOCKED_SITES + 5).map(|i| format!("site{i}.com")).collect();
+        let s = s.sanitized();
+        assert_eq!(s.codes.blocked_sites.len(), MAX_BLOCKED_SITES);
+        assert_eq!(s.codes.blocked_sites[0], "site5.com");
+        assert_eq!(
+            s.codes.blocked_sites.last().unwrap(),
+            &format!("site{}.com", MAX_BLOCKED_SITES + 4)
+        );
+    }
+
+    /// 默认快捷键都能被认出来，彼此不重复（重复的话后注册的那个用不了）
+    #[test]
+    fn default_hotkeys_are_valid_and_distinct() {
+        let hk = HotkeySettings::default();
+        let keys = [
+            &hk.capture,
+            &hk.longshot,
+            &hk.ocr,
+            &hk.clipboard,
+            &hk.translate,
+            &hk.instant,
+            &hk.input_translate,
+            &hk.record,
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            assert!(crate::hotkeys::validate(key).is_ok(), "{key}");
+            assert!(!keys[..i].contains(key), "{key} 重复");
+        }
     }
 
     #[test]

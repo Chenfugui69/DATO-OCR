@@ -7,10 +7,7 @@
 export function normalizeAiBaseUrl(raw: string, kind: 'openai' | 'anthropic'): string {
   let url = raw.trim();
   if (!url) return '';
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
-    const local = /^(localhost|127\.|0\.0\.0\.0|\[::1\]|192\.168\.|10\.)/i.test(url);
-    url = `${local ? 'http' : 'https'}://${url}`;
-  }
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) url = `${isLocalAiUrl(url) ? 'http' : 'https'}://${url}`;
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -26,4 +23,22 @@ export function normalizeAiBaseUrl(raw: string, kind: 'openai' | 'anthropic'): s
     if (!/(^|\/)v\d+[a-z]*(\/|$)/i.test(path)) path += '/v1';
   }
   return `${parsed.protocol}//${parsed.host}${path}${parsed.search}`;
+}
+
+/** 地址里的主机名（小写，不带端口）；没写协议头的也认，认不出来是空的 */
+export function aiHost(url: string): string {
+  const full = /^[a-z][a-z0-9+.-]*:\/\//i.test(url.trim()) ? url.trim() : `http://${url.trim()}`;
+  try {
+    return new URL(full).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch {
+    return '';
+  }
+}
+
+/** 是不是跑在本机或局域网里的服务（Ollama、LM Studio 这类）：协议头补 http，不填密钥也算配好了 */
+export function isLocalAiUrl(url: string): boolean {
+  const host = aiHost(url);
+  // 只看真的 IP：127.example.com 这样的域名在外面
+  if (/^\d+(\.\d+){3}$/.test(host)) return /^(127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0$|172\.(1[6-9]|2\d|3[01])\.)/.test(host);
+  return host === 'localhost' || ['.localhost', '.local', '.lan'].some((tail) => host.endsWith(tail)) || host === '::1' || /^f[cd][0-9a-f]{2}:/.test(host);
 }

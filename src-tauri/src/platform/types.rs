@@ -77,6 +77,18 @@ impl PhysicalRect {
     }
 }
 
+/// 浮在别的程序上的小窗口哪几块点得到（屏幕物理像素，见 `platform::set_click_areas`）
+#[derive(Clone, Debug)]
+pub struct ClickAreas {
+    /// 整个窗口。只有 macOS 要（按窗口算能点的区域），Windows 直接拿屏幕坐标比
+    #[cfg_attr(windows, allow(dead_code))]
+    pub window: PhysicalRect,
+    /// 看得见的那一块（窗口四周还有一圈留给阴影的透明边）
+    pub panel: PhysicalRect,
+    /// 里面的一个个按钮，后面的压在前面的上面。点在 `panel` 里、哪块都不是的，什么也不发生，但也不穿过去
+    pub parts: Vec<PhysicalRect>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorInfo {
@@ -129,6 +141,8 @@ pub struct ClipboardSnapshot {
     pub files: Vec<PathBuf>,
     /// 应用标记了"不要记录到剪贴板历史"（密码管理器常用）
     pub privacy_flagged: bool,
+    /// 我们自己写的、带着两步验证码或密钥的内容（`clipboard_write_secret`）：一律不记
+    pub own_secret: bool,
     /// 从别的苹果设备经通用剪贴板过来的（macOS）。`source` 这时是本机碰巧在前台的应用，不能当来源
     pub from_other_device: bool,
     pub source: Option<AppInfo>,
@@ -140,6 +154,12 @@ impl ClipboardSnapshot {
     pub fn is_empty(&self) -> bool {
         self.text.is_none() && self.image.is_none() && self.files.is_empty()
     }
+}
+
+/// 剪贴板里的图片：复制的是文件就给路径（是不是图片由用的人看），不然是解好的图
+pub enum Picture {
+    Files(Vec<PathBuf>),
+    Image(RgbaImage),
 }
 
 pub enum ClipboardPayload {
@@ -180,6 +200,28 @@ pub enum HookEvent {
     Key(HookKey),
 }
 
+/// 用户按下了鼠标、或者切到了别的程序（见 `platform::watch_presses`）
+#[derive(Clone, Debug)]
+pub struct Press {
+    /// 什么时候发生的
+    pub at: std::time::Instant,
+    /// 按在我们自己的哪个窗口上（同 `native_handle`），连同它的上级窗口。空的 = 按在别的程序上，或者切走了
+    pub on: Vec<u64>,
+}
+
+/// 鼠标滚轮在这个窗口里是干什么用的（见 `platform::track_wheel`）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelUse {
+    /// 滚动页面
+    Page,
+    /// 除了滚动还拿来缩放、调粗细、横着走卡片：网页按"一格多少像素"算，关了平滑也要换算
+    Zoom,
+    /// 几乎不滚动，主要是一格一档：截图遮罩里切元素层级、调粗细。换算好当场给，不缓动
+    Step,
+    /// 贴图：缩放由原生层接管
+    Pin,
+}
+
 /// 录屏时的键盘和滚轮（见 `platform::start_record_input`）：按键显示、滚动箭头用
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecordInput {
@@ -189,22 +231,63 @@ pub enum RecordInput {
     Scroll(f64),
 }
 
+/// 按住它选字就直接翻译的那个键
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectKey {
+    Alt,
+    Ctrl,
+}
+
+/// 划词监听要知道的设置（见 `platform::set_selection_options`）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionOptions {
+    /// 按着它选字就马上上报，不问选中了什么；按着别的键和没按一样
+    pub direct: Option<DirectKey>,
+    /// 开着"这些语言不弹"：上层要知道选中了什么字。关着时 Windows 不去问，和没这个功能时一样快
+    pub need_language: bool,
+    /// 要选中的字在屏幕上的位置（"跟着文段"）。只有 Windows 看它，macOS 的位置是跟着文字一起问到的
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub want_bounds: bool,
+}
+
+impl SelectionOptions {
+    pub const NONE: Self = Self { direct: None, need_language: false, want_bounds: false };
+
+    /// 选字时按着的正好是"直接翻译"的那个键
+    pub fn direct_held(&self, alt: bool, ctrl: bool) -> bool {
+        match self.direct {
+            Some(DirectKey::Alt) => alt,
+            Some(DirectKey::Ctrl) => ctrl,
+            None => false,
+        }
+    }
+}
+
+/// 一次选字的手势：拖选或双击 / 三击
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedText {
+    /// 按下点和松开点的包围盒
+    pub anchor: PhysicalRect,
+    /// 松开点
+    pub end: (i32, i32),
+    /// 选的时候按着这个键
+    pub alt: bool,
+    pub ctrl: bool,
+    /// 双击 2、三击 3
+    pub clicks: u32,
+    /// 这是第几次按下鼠标。和 `platform::selection_presses()` 对不上，就是之后又按过了，这次选字不算数了
+    pub press: u64,
+    /// 选中的字（系统肯告诉我们时才有，用来判断该不该弹按钮；None = 不知道）
+    pub text: Option<String>,
+    /// 选中的字在屏幕上占的范围（系统肯告诉我们时才有，"跟着文段"摆按钮用）
+    pub text_rect: Option<TextBounds>,
+}
+
 /// 划词监听上报的事件（见 `platform::start_selection_watch`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectionEvent {
-    /// 刚选了文字：拖选或双击 / 三击。`anchor` 是按下点和松开点的包围盒，
-    /// `end` 是松开点；`alt` / `ctrl` 表示选的时候按着这个键；
-    /// `text` 是选中的字（系统肯告诉我们时才有，用来判断该不该弹按钮；None = 不知道）；
-    /// `text_rect` 是选中的字在屏幕上的范围（同样问得到才有）
-    Selected {
-        anchor: PhysicalRect,
-        end: (i32, i32),
-        alt: bool,
-        ctrl: bool,
-        text: Option<String>,
-        /// 选中的字在屏幕上占的范围（系统肯告诉我们时才有，"跟着文段"摆按钮用）
-        text_rect: Option<TextBounds>,
-    },
+    /// 刚选了文字
+    Selected(SelectedText),
     /// 点了悬浮翻译按钮（这次点击已被吞掉，原程序的选区还在）
     ButtonClicked,
     /// 在别处按下鼠标 / 滚轮：该收起按钮了
@@ -257,6 +340,8 @@ pub struct DefaultHotkeys {
     pub instant: &'static str,
     /// 输入翻译（屏幕中间弹一条输入框）
     pub input_translate: &'static str,
+    /// 开始 / 停止录制（只在录制框在屏幕上时占用）
+    pub record: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -315,6 +400,9 @@ pub enum MediaKind {
     Microphone,
     Camera,
 }
+
+/// 摄像头来了一帧（正方形、已镜像）时调的回调。平台的 `Camera` 停了、断开了就把它丢掉
+pub type CameraSink = std::sync::Arc<dyn Fn(RgbaImage) + Send + Sync>;
 
 /// 麦克风 / 摄像头的授权状态
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -396,7 +484,8 @@ pub struct Permissions {
 #[derive(Clone, Debug)]
 pub struct SmsMessage {
     pub text: String,
-    /// 发件人（号码或邮箱），可能没有
+    /// 发件人（号码或邮箱），可能没有。是用户的隐私：只能给用户在界面上看，不许写进日志
+    #[allow(dead_code)]
     pub sender: Option<String>,
     /// 收到的时间（Unix 毫秒）
     pub at_ms: i64,
@@ -425,6 +514,8 @@ pub struct SysOcrLine {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// 有多大把握（0 到 1）。Windows 的引擎不给，一律 1
+    pub confidence: f32,
 }
 
 #[cfg(test)]

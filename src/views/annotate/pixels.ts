@@ -1,14 +1,19 @@
-// 原始像素源：放大镜、取色、马赛克都直接读原始像素，不经过任何已叠加标注的画布。
+// 原始像素源：放大镜、取色、打码看四周的颜色都直接读原始像素，不经过任何已叠加标注的画布。
 
-import { context2d, createCanvas } from '@/lib/canvas';
+import { context2d, createCanvas, type AnyCanvas } from '@/lib/canvas';
+import { isMac } from '@/lib/platform';
+import type { Rect } from '@/views/capture/geometry';
 
 export interface PixelSource {
   width: number;
   height: number;
   /** 越界返回 null */
   get(x: number, y: number): [number, number, number] | null;
-  /** 把 [x, y, w, h] 区域的平均色算出来（马赛克用） */
-  average(x: number, y: number, w: number, h: number): [number, number, number];
+  /**
+   * 每一小块里均匀地取 n×n 个点，RGBA，一块接一块（打码看外面一圈的颜色用）。**只取点，不许平滑缩放**：
+   * 平滑会把旁边的像素也带进来，挨着打码块的就带上了底下的内容（见 veil.ts 开头）。图外面的点给白的
+   */
+  samplePatches(rects: readonly Rect[], n: number): Uint8ClampedArray;
 }
 
 /** 解析我们自己编码的 24bpp 自下而上 BMP（`imaging::encode_bmp24`）。 */
@@ -43,7 +48,7 @@ export function rgbaSource(width: number, height: number, data: Uint8ClampedArra
 
 /**
  * 基于位图的像素源，按 256×256 分块懒读取。编辑器里的长图（1080×32000）整张
- * getImageData 要 138MB，分块读只碰到马赛克实际经过的地方。
+ * getImageData 要 138MB，分块读只碰到真要看颜色的地方。
  */
 export function bitmapSource(bitmap: ImageBitmap): PixelSource {
   const TILE = 256;
@@ -60,17 +65,36 @@ export function bitmapSource(bitmap: ImageBitmap): PixelSource {
     }
     return tile ?? null;
   };
-  return makeSource(bitmap.width, bitmap.height, (x, y) => {
+  const source = makeSource(bitmap.width, bitmap.height, (x, y) => {
     const tile = tileOf(Math.floor(x / TILE), Math.floor(y / TILE));
     if (!tile) return [0, 0, 0];
     const o = ((y % TILE) * TILE + (x % TILE)) * 4;
     return [tile.data[o] ?? 0, tile.data[o + 1] ?? 0, tile.data[o + 2] ?? 0];
   });
+  // 几十小块拼在一张小画布上，只读回来一次：每块各读一次的话光等显卡就要几十毫秒
+  let board: AnyCanvas | null = null;
+  source.samplePatches = (rects, n) => {
+    const rows = Math.max(1, rects.length * n);
+    board ??= createCanvas(n, rows);
+    // 改宽高会清空画布、把设置都复位
+    board.width = n;
+    board.height = rows;
+    // WebKit 上位图在显卡里，画到"常要读回"的画布会先把整张搬回内存（5K 图一次 6ms，六十几块就是 400ms；不要这个
+    // 标记总共 1ms）；Chromium 反过来，位图在内存里，直接在内存里取点最快（0.2ms，不要标记 7ms）
+    const c = context2d(board, { willReadFrequently: !isMac });
+    if (!c) return new Uint8ClampedArray(rows * n * 4).fill(255);
+    // 透明的地方按白底算：编辑窗口里图就垫在白底上
+    c.fillStyle = '#fff';
+    c.fillRect(0, 0, n, rows);
+    // 关掉平滑 = 每个目标像素只取原图上一个点
+    c.imageSmoothingEnabled = false;
+    rects.forEach((r, i) => c.drawImage(bitmap, r.x, r.y, r.width, r.height, 0, i * n, n, n));
+    return c.getImageData(0, 0, n, rows).data;
+  };
+  return source;
 }
 
 function makeSource(width: number, height: number, read: (x: number, y: number) => [number, number, number]): PixelSource {
-  const clampX = (x: number) => Math.max(0, Math.min(width - 1, x));
-  const clampY = (y: number) => Math.max(0, Math.min(height - 1, y));
   return {
     width,
     height,
@@ -78,27 +102,23 @@ function makeSource(width: number, height: number, read: (x: number, y: number) 
       if (x < 0 || y < 0 || x >= width || y >= height) return null;
       return read(Math.floor(x), Math.floor(y));
     },
-    average(x, y, w, h) {
-      const x0 = clampX(Math.floor(x));
-      const y0 = clampY(Math.floor(y));
-      const x1 = clampX(Math.ceil(x + w) - 1);
-      const y1 = clampY(Math.ceil(y + h) - 1);
-      // 大格子隔点采样，够用且快
-      const step = Math.max(1, Math.floor(Math.min(x1 - x0 + 1, y1 - y0 + 1) / 8));
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      let n = 0;
-      for (let yy = y0; yy <= y1; yy += step) {
-        for (let xx = x0; xx <= x1; xx += step) {
-          const p = read(xx, yy);
-          r += p[0];
-          g += p[1];
-          b += p[2];
-          n += 1;
+    samplePatches(rects, n) {
+      const out = new Uint8ClampedArray(rects.length * n * n * 4).fill(255);
+      let o = 0;
+      for (const r of rects) {
+        for (let v = 0; v < n; v += 1) {
+          const y = Math.floor(r.y + ((v + 0.5) * r.height) / n);
+          for (let u = 0; u < n; u += 1, o += 4) {
+            const x = Math.floor(r.x + ((u + 0.5) * r.width) / n);
+            if (x < 0 || y < 0 || x >= width || y >= height) continue;
+            const p = read(x, y);
+            out[o] = p[0];
+            out[o + 1] = p[1];
+            out[o + 2] = p[2];
+          }
         }
       }
-      return n ? [Math.round(r / n), Math.round(g / n), Math.round(b / n)] : [0, 0, 0];
+      return out;
     },
   };
 }

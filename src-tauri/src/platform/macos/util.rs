@@ -116,18 +116,30 @@ pub fn cgimage_from_rgba(image: &RgbaImage, opaque: bool) -> Option<CgImage> {
 }
 
 unsafe extern "C" fn release_shared(info: *mut c_void, _data: *const c_void, _size: usize) {
-    // SAFETY: info 是 `cgimage_sharing` 里 Arc::into_raw 出来的。
+    // SAFETY: info 是 `cgimage_rows` 里 Arc::into_raw 出来的。
     drop(unsafe { std::sync::Arc::from_raw(info.cast::<RgbaImage>().cast_const()) });
 }
 
 /// 整屏画面 → CGImage，不拷像素：CGImage 和调用方共同持有这张图（5K 屏一张 59MB，拷一遍要十几毫秒）。
 /// alpha 忽略。
 pub fn cgimage_sharing(image: &std::sync::Arc<RgbaImage>) -> Option<CgImage> {
-    let (w, h) = (image.width() as usize, image.height() as usize);
-    if w == 0 || h == 0 {
+    cgimage_rows(image, 0..image.height(), true)
+}
+
+/// 同上，只取图里的几行（贴图的长图切成几段，每段一个图层）。`opaque` 为 false 时保留 alpha（图是不预乘的）。
+pub fn cgimage_rows(
+    image: &std::sync::Arc<RgbaImage>,
+    rows: std::ops::Range<u32>,
+    opaque: bool,
+) -> Option<CgImage> {
+    let stride = image.width() as usize * 4;
+    let (from, to) = (rows.start as usize, rows.end.min(image.height()) as usize);
+    if stride == 0 || from >= to {
         return None;
     }
-    let (ptr, len) = (image.as_raw().as_ptr(), image.as_raw().len());
+    let (w, h) = (image.width() as usize, to - from);
+    let part = &image.as_raw()[from * stride..to * stride];
+    let (ptr, len) = (part.as_ptr(), part.len());
     let info = std::sync::Arc::into_raw(image.clone()).cast_mut();
     // SAFETY: 像素在 Arc 里不会移动也不会被改，provider 释放时（release_shared）才放掉这份引用。
     unsafe {
@@ -144,7 +156,11 @@ pub fn cgimage_sharing(image: &std::sync::Arc<RgbaImage>) -> Option<CgImage> {
             32,
             w * 4,
             srgb(),
-            ffi::kCGImageAlphaNoneSkipLast,
+            if opaque {
+                ffi::kCGImageAlphaNoneSkipLast
+            } else {
+                ffi::kCGImageAlphaLast
+            },
             provider,
             std::ptr::null(),
             false,

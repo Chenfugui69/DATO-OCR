@@ -69,6 +69,30 @@ fn portable_webview<'a>(
     }
 }
 
+/// 鼠标滚轮在这个窗口里是干什么用的（见 `platform::track_wheel`）。新加的窗口默认只是滚动页面
+pub fn wheel_use(label: &str) -> platform::WheelUse {
+    use platform::WheelUse;
+    if label.starts_with(crate::capture::overlay::LABEL_PREFIX) {
+        WheelUse::Step
+    } else if label.starts_with(crate::pin::COLOR_PREFIX) {
+        // 取色贴片不能缩放
+        WheelUse::Page
+    } else if label.starts_with(crate::pin::LABEL_PREFIX) {
+        WheelUse::Pin
+    } else if [
+        crate::ocr::WINDOW,
+        crate::editor::WINDOW,
+        crate::clipboard::panel::LABEL,
+        crate::clipboard::preview::LABEL,
+    ]
+    .contains(&label)
+    {
+        WheelUse::Zoom
+    } else {
+        WheelUse::Page
+    }
+}
+
 /// 带标题栏的"正经窗口"（识字、编辑、AI）的构建器：外框按平台的习惯来
 /// （Windows 无边框、页面自己画标题栏；macOS 用系统的红黄绿灯）。
 pub fn framed_builder<'a>(
@@ -232,12 +256,20 @@ pub fn visual_capabilities(app: &AppHandle) -> VisualCapabilities {
     }
 }
 
-/// 按当前能力给窗口加/去系统材质（主窗口、识字窗口这类"正经窗口"）。
+/// 主窗口侧栏的宽度（逻辑像素），macOS 按它垫系统的侧栏材质。
+/// 和 tokens.css 的 `--cn-sidebar-width` 一起改，不然侧栏边上会露出一条缝。
+const SIDEBAR_WIDTH: f64 = 212.0;
+
+/// 内容区左边两个圆角的半径（main.css 的 `--content-radius`）。圆角外面露出来的也得是侧栏材质，不然是两个和内容同色的
+/// 小三角，圆角等于没有。所以材质比侧栏多垫这么宽，多出来的压在内容区底下，看不见。
+const CONTENT_RADIUS: f64 = 10.0;
+
+/// 按当前能力设窗口的底（主窗口、识字窗口这类"正经窗口"）：只有主窗口的侧栏透毛玻璃，其余是实底。
+/// 只能在 UI 线程调用。
 pub fn apply_window_effects(app: &AppHandle, window: &WebviewWindow) {
-    let caps = visual_capabilities(app);
-    if let Err(err) = window.set_effects(platform::window_effects(caps.glass)) {
-        tracing::warn!(label = window.label(), "设置窗口材质失败：{err}");
-    }
+    let glass = visual_capabilities(app).glass;
+    let sidebar = (window.label() == MAIN).then_some(SIDEBAR_WIDTH + CONTENT_RADIUS);
+    platform::set_window_material(window, glass, sidebar);
     // Win11：无边框 + 透明的窗口系统默认不给圆角，四个角是直的，明确要一下（最大化时系统自己去掉）。
     // macOS 上是空操作
     platform::set_rounded(window, true);
@@ -425,13 +457,14 @@ pub fn conceal_floating(window: &WebviewWindow) {
     platform::set_exclude_from_capture(window, true);
 }
 
-/// 马上要抓屏了：还显示着的提示条、划词按钮先排除掉，别拍进截图里。
+/// 马上要抓屏了：还显示着的提示条、划词按钮、验证码小条先排除掉，别拍进截图里。
 pub fn conceal_all_floating(app: &AppHandle) {
-    for label in [TOAST, crate::translate::selection::BUTTON_WINDOW] {
+    for label in [TOAST, crate::translate::selection::BUTTON_WINDOW, crate::code_hint::WINDOW] {
         if let Some(window) = app.get_webview_window(label) {
             conceal_floating(&window);
         }
     }
+    crate::code_hint::dismiss(app);
 }
 
 /// 改了界面语言：已经开着的窗口，标题跟着换。
@@ -447,8 +480,19 @@ pub fn retitle(app: &AppHandle) {
     }
 }
 
-/// 带系统材质的窗口标签。
-const GLASS_WINDOWS: &[&str] = &[MAIN, "ocr", "editor"];
+/// 正经窗口：毛玻璃开关、深浅色变了要重设底。
+const GLASS_WINDOWS: &[&str] = &[
+    MAIN,
+    "ocr",
+    "editor",
+    crate::ai::WINDOW,
+    crate::record_edit::WINDOW,
+];
+
+/// 是不是正经窗口（主窗口、识字、编辑、AI、剪辑）：和别的程序的窗口排在一起，不像面板、贴图那样浮在上面
+pub fn is_framed(label: &str) -> bool {
+    GLASS_WINDOWS.contains(&label)
+}
 
 pub fn refresh_visuals(app: &AppHandle) {
     *state(app).visuals.write() = platform::system_visuals();
@@ -477,7 +521,7 @@ pub struct ToastPayload {
 #[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ToastAction {
-    /// 设置 → 系统权限（辅助功能、屏幕录制）
+    /// 设置 → 通用里的系统权限（辅助功能、屏幕录制）
     OpenPermissions,
     /// 设置 → 翻译
     OpenTranslateSettings,
@@ -487,10 +531,14 @@ pub enum ToastAction {
     OpenStorageSettings,
     /// 同步页
     OpenSync,
+    /// 设置 → 更新和关于
+    OpenUpdate,
     /// 打开日志文件夹
     OpenLogs,
     /// 识字引擎连续启动失败被停用：清掉失败计数，下次识别重新拉起
     RetryOcr,
+    /// 不再在刚才那个网站提示验证码。是哪个网站记在后端（`code_hint::block_asked_site`），不从页面传
+    BlockCodeHintSite,
 }
 
 /// 执行提示条按钮的动作（`toast_action_run` 命令调）。
@@ -501,19 +549,24 @@ pub fn run_toast_action(app: &AppHandle, action: ToastAction) -> AppResult<()> {
         ToastAction::OpenOcrSettings => "settings:ocr",
         ToastAction::OpenStorageSettings => "settings:storage",
         ToastAction::OpenSync => "sync",
+        ToastAction::OpenUpdate => "settings:update",
         ToastAction::OpenLogs => {
-            use tauri_plugin_opener::OpenerExt;
-            let dir = state(app).paths.logs();
-            return app
-                .opener()
-                .open_path(dir.to_string_lossy(), None::<&str>)
-                .map_err(|e| crate::error::AppError::msg(e.to_string()));
+            // 打开文件夹是同步的系统调用，别占着调用方的线程（见 `commands::system::shell_open`）
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let opened = crate::commands::system::open_data_folder(app.clone(), "logs".into());
+                if let Err(err) = opened.await {
+                    toast(&app, "error", err.to_string());
+                }
+            });
+            return Ok(());
         }
         ToastAction::RetryOcr => {
             crate::ocr::reset_failures(app);
             toast(app, "info", "已重新启用识字引擎，请再识别一次");
             return Ok(());
         }
+        ToastAction::BlockCodeHintSite => return crate::code_hint::block_asked_site(app),
     };
     show_main(app, Some(page));
     Ok(())
@@ -530,12 +583,20 @@ pub fn toast_action(
 }
 
 /// 启动时搬了数据位置（`paths::located_root`）：告诉用户搬完了 / 没搬成。搬的时候没有任何窗口，
-/// 用户只看到应用"过了好久才打开"，不说一声的话不知道搬成没有。等主窗口先出来再提示
+/// 用户只看到应用"过了好久才打开"，不说一声的话不知道搬成没有。等主窗口先出来再提示。
+/// 数据放在移动硬盘上、这次没接上也要说：不说的话用户看到的是记录、两步验证全没了
 pub fn report_relocation(app: &AppHandle) {
-    let message = match &state(app).paths.relocated {
-        Some(Ok(_)) => Ok(format!("数据已搬到 {}", state(app).paths.root().display())),
+    let paths = &state(app).paths;
+    let message = match &paths.relocated {
+        Some(Ok(_)) => Ok(format!("数据已搬到 {}", paths.root().display())),
         Some(Err(err)) => Err(format!("搬数据位置失败，还在原来的位置：{err}")),
-        None => return,
+        None => match paths.missing_root() {
+            Some(root) => Err(format!(
+                "数据放在 {}，现在打不开（硬盘没接上？）。先用着默认位置，以前的记录和两步验证接上后重启就回来",
+                root.display()
+            )),
+            None => return,
+        },
     };
     let app = app.clone();
     std::thread::spawn(move || {
@@ -642,4 +703,21 @@ fn show_toast(app: &AppHandle, kind: &'static str, message: String, action: Opti
             reveal_floating(app, &window);
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    /// 侧栏宽度写了两份（原生材质一份、页面一份），只改一处的话侧栏边上会露出一条缝
+    #[test]
+    fn sidebar_width_matches_css() {
+        let css = include_str!("../../src/styles/tokens.css");
+        assert!(css.contains(&format!("--cn-sidebar-width: {}px;", super::SIDEBAR_WIDTH)));
+    }
+
+    /// 圆角半径也写了两份，只改一处的话圆角外面会露出和内容同色的小三角
+    #[test]
+    fn content_radius_matches_css() {
+        let css = include_str!("../../src/views/main/main.css");
+        assert!(css.contains(&format!("--content-radius: {}px;", super::CONTENT_RADIUS)));
+    }
 }

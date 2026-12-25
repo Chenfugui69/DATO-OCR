@@ -15,7 +15,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::error::AppResult;
 use crate::platform::{self, FloatingKind, PhysicalRect, WindowHandle};
 use crate::state::state;
-use crate::{events, wm};
+use crate::{events, outside, wm};
+
+use super::one_by_one::Job;
 
 pub const LABEL: &str = "clipboard";
 /// 横向面板窗口高：面板 324（顶栏 60 + 卡片上方 8 + 卡片 232 + 下方 24，同 Paste）+ 上下透明边各 8
@@ -49,6 +51,16 @@ pub fn shown_rect() -> Option<PhysicalRect> {
 static SLID: Mutex<Option<(PhysicalRect, PhysicalRect)>> = Mutex::new(None);
 /// 每显示一次加一，滑出动画结束时用来判断中途有没有又被叫出来
 static SHOW_GEN: AtomicU64 = AtomicU64::new(0);
+/// 正在往下滑、还没藏起来的是第几次显示的那个
+static LEAVING: AtomicU64 = AtomicU64::new(0);
+/// 按在这些窗口上不算点了面板外面：从面板里弹出来的菜单、预览、拖着的影子，和提示条
+const FRIENDS: &[&str] = &[
+    crate::popmenu::WINDOW,
+    super::preview::LABEL,
+    super::peek::LABEL,
+    super::ghost::LABEL,
+    wm::TOAST,
+];
 const SLIDE_IN_MS: u32 = 280;
 const SLIDE_OUT_MS: u32 = 200;
 
@@ -235,6 +247,7 @@ fn show(app: &AppHandle) -> AppResult<()> {
     let _ = app.emit_to(LABEL, events::CLIPBOARD_PANEL_SHOW, PanelShow { style, reserve });
     window.show()?;
     platform::take_focus(&window)?;
+    outside::arm(app, LABEL, FRIENDS, pressed_outside);
     // 面板开着的时候允许被截图（用户就是想截它）；藏起来时再排除 —— 不排除的隐藏窗口会被
     // WGC 画成一块带标题栏的白块
     platform::set_exclude_from_capture(&window, false);
@@ -251,12 +264,17 @@ pub fn dismiss(app: &AppHandle) {
     let Some(window) = app.get_webview_window(LABEL) else {
         return;
     };
+    outside::disarm(app, LABEL);
+    let gen = SHOW_GEN.load(Ordering::SeqCst);
     let Some((_, start)) = SLID.lock().take() else {
-        hide(app);
+        // 已经在往下滑了，让它滑完：点一下外面，"按在外面"和"失焦"会各来一次
+        if LEAVING.load(Ordering::SeqCst) != gen {
+            hide(app);
+        }
         return;
     };
+    LEAVING.store(gen, Ordering::SeqCst);
     platform::slide_window(&window, start, SLIDE_OUT_MS);
-    let gen = SHOW_GEN.load(Ordering::SeqCst);
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(u64::from(SLIDE_OUT_MS)));
@@ -270,7 +288,14 @@ pub fn dismiss(app: &AppHandle) {
     });
 }
 
+/// 点了面板外面：收不收由页面定，和失焦走同一套判断（正在拖卡片、菜单还开着时不收）
+fn pressed_outside(app: &AppHandle) {
+    let _ = app.emit_to(LABEL, "clipboard-outside", ());
+}
+
 pub fn hide(app: &AppHandle) {
+    outside::disarm(app, LABEL);
+    LEAVING.store(0, Ordering::SeqCst);
     super::peek::hide(app);
     super::ghost::end(app);
     *SLID.lock() = None;
@@ -283,25 +308,74 @@ pub fn hide(app: &AppHandle) {
 
 /// 粘贴到面板打开前的那个窗口。
 pub fn paste(app: &AppHandle, id: i64, plain: bool) -> AppResult<()> {
+    let target = *PREVIOUS.lock();
+    // 一张卡片里也可能有好几个文件
+    if let Some(job) = Job::of_clips(app, &[id], plain, target)? {
+        return paste_job(app, job);
+    }
     let payload = super::payload_of(app, id, plain)?;
     super::write_own(app, &payload, Some(id))?;
+    paste_back(app, target)
+}
+
+/// 勾了几张按回车：全部粘贴到面板打开前的那个窗口。和拖出去粘贴一样分段（见 `paste_runs`），只是不用点一下
+pub fn paste_many(app: &AppHandle, ids: &[i64], plain: bool) -> AppResult<()> {
     let target = *PREVIOUS.lock();
+    if let Some(job) = Job::of_clips(app, ids, plain, target)? {
+        return paste_job(app, job);
+    }
+    let touch = (ids.len() == 1).then(|| ids[0]);
+    let mut runs = super::paste_runs(app, ids, plain)?;
+    if runs.len() <= 1 {
+        let payload = runs.pop().ok_or_else(|| crate::error::AppError::msg("没有选中的记录"))?;
+        super::write_own(app, &payload, touch)?;
+        return paste_back(app, target);
+    }
+    let ui_app = app.clone();
+    app.run_on_main_thread(move || hide(&ui_app))?;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        return_focus(target);
+        send_runs(&app, &runs);
+    });
+    Ok(())
+}
+
+/// 剪贴板已经写好了：收起面板，回到原来的窗口按粘贴
+fn paste_back(app: &AppHandle, target: Option<WindowHandle>) -> AppResult<()> {
     let ui_app = app.clone();
     app.run_on_main_thread(move || hide(&ui_app))?;
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(30));
-        if let Some(target) = target {
-            if let Err(err) = platform::focus_window(target) {
-                tracing::debug!("还原焦点失败：{err}");
-            }
-        }
-        // 等焦点切换完成，否则 Ctrl+V 会发给还没激活的窗口
-        std::thread::sleep(Duration::from_millis(70));
+        return_focus(target);
         if let Err(err) = platform::send_paste() {
             tracing::warn!("模拟粘贴失败：{err}");
         }
     });
     Ok(())
+}
+
+/// 对方一次只收一个文件：收起面板，回到原来的窗口一个一个贴
+fn paste_job(app: &AppHandle, job: Job) -> AppResult<()> {
+    let ui_app = app.clone();
+    app.run_on_main_thread(move || hide(&ui_app))?;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        return_focus(Some(job.target));
+        job.run(&app);
+    });
+    Ok(())
+}
+
+/// 面板刚收起：把焦点还给原来的窗口，等它接住
+fn return_focus(target: Option<WindowHandle>) {
+    std::thread::sleep(Duration::from_millis(30));
+    if let Some(target) = target {
+        if let Err(err) = platform::focus_window(target) {
+            tracing::debug!("还原焦点失败：{err}");
+        }
+    }
+    // 等焦点切换完成，否则 Ctrl+V 会发给还没激活的窗口
+    std::thread::sleep(Duration::from_millis(70));
 }
 
 /// 把卡片拖出面板、在别的地方松手：粘贴到松手的那个位置。先收起面板，在松手的地方点一下
@@ -310,7 +384,10 @@ pub fn drop_paste(app: &AppHandle, ids: &[i64]) -> AppResult<()> {
     tracing::debug!(count = ids.len(), "拖放粘贴：开始");
     let at = super::ghost::take_release_point().or_else(platform::cursor_position);
     let touch = (ids.len() == 1).then(|| ids[0]);
-    let mut runs = super::paste_runs(app, ids)?;
+    if let Some(job) = Job::of_clips(app, ids, false, drop_target(at))? {
+        return drop_job(app, job, at);
+    }
+    let mut runs = super::paste_runs(app, ids, false)?;
     if runs.len() <= 1 {
         let payload = runs.pop().ok_or_else(|| crate::error::AppError::msg("没有选中的记录"))?;
         return paste_at(app, &payload, touch, at);
@@ -322,26 +399,50 @@ pub fn drop_paste(app: &AppHandle, ids: &[i64]) -> AppResult<()> {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(60));
         click_drop_point(at);
-        let count = runs.len();
-        for (i, payload) in runs.iter().enumerate() {
-            if let Err(err) = super::write_own(&app, payload, None) {
-                tracing::warn!("多选粘贴：写剪贴板失败：{err}");
-                break;
-            }
-            // 剪贴板换了内容，目标程序要一点时间才认得到
-            std::thread::sleep(Duration::from_millis(40));
-            if let Err(err) = platform::send_paste() {
-                tracing::warn!("模拟粘贴失败：{err}");
-                break;
-            }
-            // 等它读完这一段再换下一段，不然它读到的是下一段（图片读得慢）
-            if i + 1 < count {
-                std::thread::sleep(Duration::from_millis(350));
-            }
-        }
-        tracing::info!(runs = count, "多选粘贴：文字和图片分段粘完");
+        send_runs(&app, &runs);
     });
     Ok(())
+}
+
+/// 分好的几段，一段一段写进剪贴板、粘贴
+fn send_runs(app: &AppHandle, runs: &[platform::ClipboardPayload]) {
+    let count = runs.len();
+    for (i, payload) in runs.iter().enumerate() {
+        if let Err(err) = super::write_own(app, payload, None) {
+            tracing::warn!("多选粘贴：写剪贴板失败：{err}");
+            break;
+        }
+        // 剪贴板换了内容，目标程序要一点时间才认得到
+        std::thread::sleep(Duration::from_millis(40));
+        if let Err(err) = platform::send_paste() {
+            tracing::warn!("模拟粘贴失败：{err}");
+            break;
+        }
+        // 等它读完这一段再换下一段，不然它读到的是下一段（图片读得慢）
+        if i + 1 < count {
+            std::thread::sleep(Duration::from_millis(350));
+        }
+    }
+    tracing::info!(runs = count, "多选粘贴：文字和图片分段粘完");
+}
+
+/// 对方一次只收一个文件：收起面板，在松手的地方点一下，再一个一个贴
+fn drop_job(app: &AppHandle, job: Job, at: Option<(i32, i32)>) -> AppResult<()> {
+    let ui_app = app.clone();
+    app.run_on_main_thread(move || hide(&ui_app))?;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // 等面板藏好，点下去才落在后面的窗口上
+        std::thread::sleep(Duration::from_millis(60));
+        click_drop_point(at);
+        job.run(&app);
+    });
+    Ok(())
+}
+
+/// 松手的地方是哪个窗口（我们自己的不算）
+fn drop_target(at: Option<(i32, i32)>) -> Option<WindowHandle> {
+    at.and_then(|(x, y)| platform::window_at(x, y)).filter(|w| !platform::is_own_window(*w))
 }
 
 /// 在松手的地方点一下，让那里的输入框拿到焦点。鼠标下面的程序不在前台时先把它叫到前台再点：
@@ -351,9 +452,7 @@ pub fn drop_paste(app: &AppHandle, ids: &[i64]) -> AppResult<()> {
 fn click_drop_point(at: Option<(i32, i32)>) {
     let app_of = |w| platform::app_info_of(w).map(|a| (a.name, a.exe_path));
     let cursor = at.or_else(platform::cursor_position);
-    let target = cursor
-        .and_then(|(x, y)| platform::window_at(x, y))
-        .filter(|w| !platform::is_own_window(*w));
+    let target = drop_target(cursor);
     let front = platform::foreground_window().and_then(app_of).map(|a| a.0);
     tracing::debug!(
         ?cursor,
@@ -409,6 +508,9 @@ fn click_drop_point(at: Option<(i32, i32)>) {
 /// 把 `payload` 粘贴到鼠标现在的位置：收起面板，在那儿点一下，再粘贴（主窗口截图库、识字记录拖出去也走这里）
 pub fn paste_at_cursor(app: &AppHandle, payload: &platform::ClipboardPayload, touch: Option<i64>) -> AppResult<()> {
     let at = super::ghost::take_release_point().or_else(platform::cursor_position);
+    if let Some(job) = Job::of_payload(payload, drop_target(at)) {
+        return drop_job(app, job, at);
+    }
     paste_at(app, payload, touch, at)
 }
 

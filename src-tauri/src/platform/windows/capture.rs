@@ -237,7 +237,7 @@ fn enumerate() -> AppResult<Vec<(Monitor, MonitorInfo)>> {
 
 // ───────────────────────── WGC：显卡设备 ─────────────────────────
 
-/// WGC 要的 D3D11 设备。截图和录屏、长截图共用一台：用到才建，没人拿着、[`GPU_IDLE`] 没用过就释放。
+/// WGC 要的 D3D11 设备。截图和录屏、长截图、贴图的画面（`pin_surface`）共用一台：用到才建，没人拿着、[`GPU_IDLE`] 没用过就释放。
 ///
 /// 权衡：常驻一台的话第一次截图最快，但显卡驱动的用户态内存一直多占 80～170MB（xcap 以前就是这样，
 /// 待机也不释放）；每次截图现建一台又让每次按热键都多等建设备的几十毫秒。按需建、空闲释放：连着截图时
@@ -246,9 +246,9 @@ fn enumerate() -> AppResult<Vec<(Monitor, MonitorInfo)>> {
 /// 截图线程、录屏线程、WGC 的回调线程会同时用它，建好就打开多线程保护
 /// （`ID3D11Multithread::SetMultithreadProtected`），立即上下文的调用由 D3D 自己排队。
 /// 设备丢了（驱动更新、睡眠唤醒、切换显卡）下次取的时候发现，丢掉重建。
-struct Gpu {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
+pub(super) struct Gpu {
+    pub(super) device: ID3D11Device,
+    pub(super) context: ID3D11DeviceContext,
 }
 
 /// (设备, 上次取用的时间)
@@ -257,7 +257,7 @@ static GPU: parking_lot::Mutex<Option<(Arc<Gpu>, std::time::Instant)>> =
 static GPU_REAPER: AtomicBool = AtomicBool::new(false);
 const GPU_IDLE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
-fn gpu() -> windows::core::Result<Arc<Gpu>> {
+pub(super) fn gpu() -> windows::core::Result<Arc<Gpu>> {
     let made = {
         let mut slot = GPU.lock();
         if let Some((gpu, used)) = slot.as_mut() {

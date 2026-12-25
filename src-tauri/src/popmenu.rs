@@ -4,6 +4,12 @@
 //! 贴图把菜单项交过来（`popmenu_open`），菜单窗口在鼠标那里弹出、量好自己多大再摆（`popmenu_place`，
 //! 靠屏幕边时往里收 / 往上翻），点了哪项把编号发回给贴图（`popmenu-select` 事件），点别处或按 Esc 就收起。
 //! 菜单项的内容 Rust 不管，原样转给菜单页面。
+//!
+//! 点别处收起有两条路：鼠标按在了别的地方（`outside`，不看焦点）；菜单窗口失焦（页面报上来）。只靠后一条不行：
+//! 程序不在前台时菜单不一定拿得到键盘焦点，从来没有焦点就没有失焦，点哪里都收不掉。
+//! 每弹一次编一个号：上一个菜单迟到的失焦带着旧编号来，不会把刚弹出来的新菜单关掉。
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -11,7 +17,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::AppResult;
 use crate::platform::{self, FloatingKind};
-use crate::wm;
+use crate::{outside, wm};
 
 pub const WINDOW: &str = "popmenu";
 /// 托盘图标要的菜单（Windows）：选了哪项不发事件给窗口，直接交给 `tray::run`
@@ -21,6 +27,8 @@ pub const TRAY_OWNER: &str = "tray";
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pending {
+    /// 第几次弹出的
+    pub seq: u64,
     pub owner: String,
     pub items: serde_json::Value,
     #[serde(skip)]
@@ -28,6 +36,7 @@ pub struct Pending {
 }
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn ensure(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     if let Some(w) = app.get_webview_window(WINDOW) {
@@ -52,7 +61,8 @@ fn ensure(app: &AppHandle) -> Option<tauri::WebviewWindow> {
 /// 弹出菜单：`owner` 是要菜单的窗口（选了哪项发给它）
 pub fn open(app: &AppHandle, owner: String, items: serde_json::Value) -> AppResult<()> {
     let at = platform::cursor_position().unwrap_or((0, 0));
-    let pending = Pending { owner, items, at };
+    let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let pending = Pending { seq, owner, items, at };
     *PENDING.lock() = Some(pending.clone());
     let ui = app.clone();
     app.run_on_main_thread(move || {
@@ -69,14 +79,18 @@ pub fn items() -> Option<Pending> {
     PENDING.lock().clone()
 }
 
-/// 页面量好了自己多大（CSS 像素，含四周给阴影留的 `margin`）：在鼠标那里摆好、显示、拿焦点（点别处时失焦收起）。
+/// 页面量好了自己多大（CSS 像素，含四周给阴影留的 `margin`）：在鼠标那里摆好、显示、拿焦点（方向键、Esc 要用）。
 /// 摆的是菜单本身（不含阴影那圈）：菜单的角对准鼠标，阴影那圈可以伸到屏幕可用区外面
 pub fn place(app: &AppHandle, width: f64, height: f64, margin: f64) -> AppResult<()> {
-    let Some((x, y)) = PENDING.lock().as_ref().map(|p| p.at) else {
+    let Some((seq, (x, y))) = PENDING.lock().as_ref().map(|p| (p.seq, p.at)) else {
         return Ok(());
     };
     let ui = app.clone();
     app.run_on_main_thread(move || {
+        // 排队等主线程的工夫里菜单已经收了、或者又弹了新的：别把它再亮出来
+        if PENDING.lock().as_ref().map(|p| p.seq) != Some(seq) {
+            return;
+        }
         let Some(w) = ui.get_webview_window(WINDOW) else { return };
         let monitor = wm::monitor_at(x, y);
         let scale = monitor.as_ref().map_or(1.0, |m| m.scale_factor);
@@ -96,6 +110,8 @@ pub fn place(app: &AppHandle, width: f64, height: f64, margin: f64) -> AppResult
         let _ = platform::set_bounds(&w, left, top, pw as u32, ph as u32);
         let _ = w.show();
         let _ = platform::take_focus(&w);
+        // 显示了才开始盯：弹菜单的那一下右键这时已经按完了。展开子菜单会再走到这里，重复盯没关系
+        outside::arm(&ui, WINDOW, &[], dismiss);
     })?;
     Ok(())
 }
@@ -119,20 +135,37 @@ pub fn pick(app: &AppHandle, id: String) {
     });
 }
 
-/// 不选了（点别处、Esc）：收起，并告诉要菜单的窗口菜单关了（剪贴板面板在菜单开着时不因失焦收起，
-/// 菜单关了它要重新看一眼焦点在不在自己这儿）
-pub fn close(app: &AppHandle) {
-    let owner = PENDING.lock().take().map(|p| p.owner);
+/// 菜单页面说不选了（失焦、按 Esc、点在菜单四周的透明边上）。`seq` 是它那时画着的第几个菜单，已经换了新的就不理；
+/// 已经收了的也不理（点外面收起之后，失焦多半会再报一次）：再藏一遍的话，可能正好藏掉紧接着弹出来的新菜单
+pub fn close(app: &AppHandle, seq: u64) {
+    let owner = {
+        let mut pending = PENDING.lock();
+        if pending.as_ref().map(|p| p.seq) != Some(seq) {
+            return;
+        }
+        pending.take().map(|p| p.owner)
+    };
     // 菜单自己还拿着焦点（按 Esc 关的）：焦点还给要菜单的窗口；已经失焦了（点了别处）就不抢
     let still_focused = app
         .get_webview_window(WINDOW)
         .and_then(|w| w.is_focused().ok())
         .unwrap_or(false);
+    finish(app, owner, still_focused);
+}
+
+/// 点了菜单外面（`outside` 报的）：收起。用户点了别处，焦点该去哪由那一下决定，这里不抢
+fn dismiss(app: &AppHandle) {
+    let owner = PENDING.lock().take().map(|p| p.owner);
+    finish(app, owner, false);
+}
+
+/// 没选就关了：收起，并告诉要菜单的窗口（剪贴板面板在菜单开着时不因失焦收起，菜单关了它要重新看一眼焦点在不在自己这儿）
+fn finish(app: &AppHandle, owner: Option<String>, give_focus: bool) {
     let ui = app.clone();
     let _ = app.run_on_main_thread(move || {
         hide(&ui);
         let Some(owner) = owner.filter(|o| o != TRAY_OWNER) else { return };
-        if still_focused {
+        if give_focus {
             if let Some(w) = ui.get_webview_window(&owner) {
                 let _ = platform::take_focus(&w);
             }
@@ -141,7 +174,8 @@ pub fn close(app: &AppHandle) {
     });
 }
 
-pub fn hide(app: &AppHandle) {
+fn hide(app: &AppHandle) {
+    outside::disarm(app, WINDOW);
     if let Some(w) = app.get_webview_window(WINDOW) {
         let _ = w.hide();
     }

@@ -6,35 +6,41 @@
 
 pub mod app_icon;
 pub mod backdrop;
+pub mod brand_icon;
 pub mod capture;
 pub mod clipboard;
 pub mod cursor;
 pub mod drag;
 pub mod effects;
+pub mod fields;
 pub mod hook;
 pub mod input;
 pub mod messages;
 pub mod ocr;
 pub mod pdf;
 pub mod permissions;
+pub mod pin_surface;
+pub mod press_watch;
 pub mod process;
 pub mod record_input;
 pub mod secret;
 pub mod selection_hook;
 pub mod system_events;
 pub mod system_info;
+pub mod wheel;
 pub mod window_enum;
 
 mod alloc;
 mod codes;
 mod elements;
 mod ffi;
+mod frame_link;
 mod media;
 mod speech;
 mod video;
 
 pub use elements::{editable_at, elements_at, elements_near, focused_element};
-pub use media::{media_access, request_media_access, Camera};
+pub use media::{camera_present, media_access, request_media_access, Camera};
 pub use speech::{is_speaking, speak, stop_speaking, voices};
 pub use video::{export as export_video, VideoWriter};
 mod geometry;
@@ -52,6 +58,8 @@ pub const DEFAULT_HOTKEYS: DefaultHotkeys = DefaultHotkeys {
     translate: "Ctrl+Alt+T",
     instant: "Alt+Shift+1",
     input_translate: "Alt+4",
+    // 不用 ⌃⌥R：那是窗口管理软件 Rectangle 的默认键，macOS 上两个软件会一起响应
+    record: "Alt+5",
 };
 pub const SYSTEM_OCR_NAME: &str = "Apple Vision";
 /// 菜单栏图标的习惯是左键就弹菜单
@@ -135,8 +143,51 @@ pub fn init_process() {
     }
 }
 
-/// 静默启动（开机自启）时不显示任何窗口，但 macOS 照样会把新启动的应用切到前台，
-/// 用户正在用的程序就丢了焦点。把前台还给启动前的那个应用。
+/// 见 `platform::ask_risky`
+pub fn ask_risky(app: &tauri::AppHandle, title: &str, body: &str, proceed: &str, cancel: &str) -> bool {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+    // 第一个按钮是默认的（按回车就是它），所以「取消」放前面
+    let answer = app
+        .dialog()
+        .message(body)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(cancel.into(), proceed.into()))
+        .blocking_show_with_result();
+    answer == MessageDialogResult::Custom(proceed.into())
+}
+
+/// 见 `platform::alert`。框是系统的一个后台程序画的：自己这边没有界面、没有事件循环也弹得出来
+pub fn alert(title: &str, body: &str) {
+    alert_for(title, body, 0.0);
+}
+
+/// `secs` 秒后自己收走，0 = 一直等到用户点
+pub fn alert_for(title: &str, body: &str, secs: f64) {
+    use objc2_core_foundation::{kCFUserNotificationStopAlertLevel, CFBundle, CFString, CFUserNotification};
+    // 不给图标的话是一个空白的系统图标，看不出是谁弹的
+    let icon = CFBundle::main_bundle().and_then(|b| {
+        b.resource_url(Some(&CFString::from_static_str("icon")), Some(&CFString::from_static_str("icns")), None)
+    });
+    let mut answer = 0;
+    // SAFETY: 几个字符串都活到调用结束，`answer` 可写；不给的几项文档写明可以为空。
+    unsafe {
+        CFUserNotification::display_alert(
+            secs,
+            kCFUserNotificationStopAlertLevel,
+            icon.as_deref(),
+            None,
+            None,
+            Some(&CFString::from_str(title)),
+            Some(&CFString::from_str(body)),
+            Some(&CFString::from_str(&crate::i18n::text("好"))),
+            None,
+            None,
+            &mut answer,
+        );
+    }
+}
+
 /// 见 `platform::scan_codes`。Vision 没认出来（很少见，比如码很小、很糊）再用 rqrr 试一遍。
 pub fn scan_codes(
     image: &image::RgbaImage,
@@ -148,6 +199,8 @@ pub fn scan_codes(
     Ok(found)
 }
 
+/// 静默启动（开机自启）时不显示任何窗口，但 macOS 照样会把新启动的应用切到前台，
+/// 用户正在用的程序就丢了焦点。把前台还给启动前的那个应用。
 pub fn after_silent_start() {
     let pid = LAUNCHED_OVER.load(std::sync::atomic::Ordering::SeqCst);
     if pid == 0 || pid == std::process::id() as i32 {

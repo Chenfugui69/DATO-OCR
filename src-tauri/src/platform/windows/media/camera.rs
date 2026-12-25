@@ -1,40 +1,47 @@
 //! 摄像头画面（录视频时叠在角落）：Media Foundation 的采集源 + Source Reader，在自己的线程上一帧帧读，
-//! 中间裁成正方形、缩到要的大小、左右镜像（像照镜子，和视频会议里看自己一样），留着最新的一帧。
+//! 中间裁成正方形、缩到要的大小、左右镜像（像照镜子，和视频会议里看自己一样），交给 `sink`。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
-use parking_lot::Mutex;
 use windows::core::Interface;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 
 use super::{init, mf_err, pack, unpack, Mt};
 use crate::error::{AppError, AppResult};
+use crate::platform::types::CameraSink;
+
+/// 关摄像头最多等读帧的线程这么久
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 pub struct Camera {
-    latest: Arc<Mutex<Option<RgbaImage>>>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    /// 读帧的线程退出时（它那头丢掉）这里就收到断开
+    done: Receiver<()>,
+    /// 读帧的线程卡住时从外面关设备用
+    source: Option<Mt<IMFMediaSource>>,
 }
 
 impl Camera {
-    pub fn start(size: u32) -> AppResult<Self> {
+    /// 每来一帧调一次 `sink`。拔掉了、被别的程序抢走了：读帧的线程自己退出，不再来帧
+    pub fn start(size: u32, sink: CameraSink) -> AppResult<Self> {
         let size = size.clamp(16, 1024);
-        let latest = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let (frame, flag) = (latest.clone(), stop.clone());
-        let thread = std::thread::Builder::new()
+        let (ready_tx, ready_rx) = channel::<Result<Mt<IMFMediaSource>, String>>();
+        let (done_tx, done) = channel::<()>();
+        let flag = stop.clone();
+        std::thread::Builder::new()
             .name("camera".into())
             .spawn(move || {
+                let _done = done_tx;
                 let (source, reader) = match open(size) {
-                    Ok(v) => {
-                        let _ = ready_tx.send(Ok(()));
-                        v
+                    Ok((source, reader)) => {
+                        let _ = ready_tx.send(Ok(Mt(source.0.clone())));
+                        (source, reader)
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.to_string()));
@@ -54,12 +61,17 @@ impl Camera {
                             Some(&mut sample),
                         )
                     };
+                    // 卡了很久才回来、这时已经不要了：别再交画面
+                    if flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     if read.is_err()
                         || flags
                             & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) as u32
                             != 0
                     {
-                        tracing::warn!("摄像头断开了");
+                        let err = read.err();
+                        tracing::warn!(flags, ?err, "摄像头断开了");
                         break;
                     }
                     let Some(sample) = sample else { continue };
@@ -73,7 +85,7 @@ impl Camera {
                     .map(unpack);
                     if let Ok((w, h)) = dims {
                         if let Some(img) = square_frame(&sample, w, h, size) {
-                            *frame.lock() = Some(img);
+                            sink(img);
                         }
                     }
                 }
@@ -83,10 +95,10 @@ impl Camera {
                 }
             })?;
         match ready_rx.recv_timeout(Duration::from_secs(8)) {
-            Ok(Ok(())) => Ok(Self {
-                latest,
+            Ok(Ok(source)) => Ok(Self {
                 stop,
-                thread: Some(thread),
+                done,
+                source: Some(source),
             }),
             Ok(Err(e)) => Err(AppError::Msg(e)),
             Err(_) => {
@@ -96,25 +108,40 @@ impl Camera {
             }
         }
     }
-
-    pub fn latest(&self) -> Option<RgbaImage> {
-        self.latest.lock().clone()
-    }
 }
 
 impl Drop for Camera {
+    /// 等读帧的线程退出，但不死等：它停在 `ReadSample`（同步的，摄像头不给画面就不返回）里时，
+    /// 等下去会把调用方一起拖住。超时就从外面关设备，`ReadSample` 会跟着报错返回，
+    /// 线程看到 `stop` 自己收尾；关设备也可能卡住，放到另一个线程上做
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let waited = Instant::now();
+        // 线程退出 = 它手里的发送端没了 = 断开；还在就等到超时
+        if self.done.recv_timeout(CLOSE_WAIT) != Err(RecvTimeoutError::Timeout) {
+            return;
         }
+        tracing::warn!(
+            waited_ms = waited.elapsed().as_millis() as u64,
+            "关摄像头：读帧的线程没有退出（摄像头不响应），不等了，从外面关设备"
+        );
+        let Some(source) = self.source.take() else { return };
+        let _ = std::thread::Builder::new()
+            .name("camera-close".into())
+            .spawn(move || {
+                // 整个包一起带进闭包（`Mt` 才是 Send 的，里面的对象不是）
+                let source = source;
+                // SAFETY: MF 的对象是自由线程的；重复关只会返回错误
+                let closed = unsafe { source.0.Shutdown() };
+                tracing::info!(?closed, "关摄像头：从外面关过了");
+            });
     }
 }
 
-/// 打开第一个摄像头：挑一个够大（短边不小于要的大小）又不太大的格式，输出 BGRA
-fn open(size: u32) -> AppResult<(Mt<IMFMediaSource>, Mt<IMFSourceReader>)> {
+/// 系统里的摄像头（只枚举，不打开）
+fn devices() -> AppResult<Vec<IMFActivate>> {
     init()?;
-    // SAFETY: 标准的枚举 / 激活流程；设备数组用 CoTaskMemFree 释放，里面的对象随数组一起 Release
+    // SAFETY: 标准的枚举流程；设备数组用 CoTaskMemFree 释放，里面的对象已经一个个取出来了
     unsafe {
         let mut a = None;
         MFCreateAttributes(&mut a, 1).map_err(|e| mf_err("打不开摄像头", e))?;
@@ -126,19 +153,33 @@ fn open(size: u32) -> AppResult<(Mt<IMFMediaSource>, Mt<IMFSourceReader>)> {
         .map_err(|e| mf_err("打不开摄像头", e))?;
         let (mut list, mut count) = (std::ptr::null_mut(), 0u32);
         MFEnumDeviceSources(&a, &mut list, &mut count).map_err(|e| mf_err("打不开摄像头", e))?;
-        if count == 0 || list.is_null() {
-            if !list.is_null() {
-                CoTaskMemFree(Some(list.cast()));
-            }
-            return Err(AppError::msg("找不到摄像头"));
+        if list.is_null() {
+            return Ok(Vec::new());
         }
-        let devices = std::slice::from_raw_parts_mut(list, count as usize);
-        let first = devices[0].take();
-        for d in devices.iter_mut() {
-            drop(d.take());
-        }
+        let found = std::slice::from_raw_parts_mut(list, count as usize)
+            .iter_mut()
+            .filter_map(Option::take)
+            .collect();
         CoTaskMemFree(Some(list.cast()));
-        let activate = first.ok_or_else(|| AppError::msg("找不到摄像头"))?;
+        Ok(found)
+    }
+}
+
+/// 有没有摄像头（只枚举，不打开）
+pub fn camera_present() -> bool {
+    devices()
+        .inspect_err(|err| tracing::warn!("枚举摄像头失败：{err}"))
+        .is_ok_and(|list| !list.is_empty())
+}
+
+/// 打开第一个摄像头：挑一个够大（短边不小于要的大小）又不太大的格式，输出 BGRA
+fn open(size: u32) -> AppResult<(Mt<IMFMediaSource>, Mt<IMFSourceReader>)> {
+    let activate = devices()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::msg("找不到摄像头"))?;
+    // SAFETY: 标准的激活流程（`devices` 里已经初始化过 MF）
+    unsafe {
         let source: IMFMediaSource = activate.ActivateObject().map_err(|e| {
             // 被别的程序占着、隐私设置里关了都会在这里失败
             if super::media_access(crate::platform::types::MediaKind::Camera)
@@ -297,9 +338,12 @@ mod tests {
     #[ignore]
     fn smoke_camera() {
         let dir = std::path::PathBuf::from(std::env::var("CHENOCR_SMOKE_OUT").unwrap());
-        let cam = super::Camera::start(240).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = std::sync::Arc::new(move |img: image::RgbaImage| drop(tx.send(img)));
+        let cam = super::Camera::start(240, sink).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(2));
-        let frame = cam.latest().expect("没有画面");
+        let frame = rx.try_iter().last().expect("没有画面");
+        drop(cam);
         frame.save(dir.join("camera.png")).unwrap();
         println!("ok {}x{}", frame.width(), frame.height());
     }

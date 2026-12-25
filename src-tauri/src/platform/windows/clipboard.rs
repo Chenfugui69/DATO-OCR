@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::util::{handle_of, hwnd as to_hwnd};
 use super::window_enum;
 use crate::error::{AppError, AppResult};
-use crate::platform::{ClipboardPayload, ClipboardSnapshot};
+use crate::platform::{ClipboardPayload, ClipboardSnapshot, Picture};
 
 /// 监听窗口句柄，写剪贴板时用作 owner。
 static LISTENER: AtomicU64 = AtomicU64::new(0);
@@ -50,6 +50,8 @@ struct Formats {
     png: u32,
     exclude: u32,
     can_include: u32,
+    can_upload: u32,
+    own_secret: u32,
     viewer_ignore: u32,
     drop_effect: u32,
 }
@@ -64,6 +66,9 @@ fn formats() -> &'static Formats {
             png: RegisterClipboardFormatW(w!("PNG")),
             exclude: RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
             can_include: RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
+            can_upload: RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
+            // 我们自己写的、带着密钥或两步验证码的内容，看到就一律不记（见 ClipboardSnapshot::own_secret）
+            own_secret: RegisterClipboardFormatW(w!("DatoOcrSecret")),
             viewer_ignore: RegisterClipboardFormatW(w!("Clipboard Viewer Ignore")),
             drop_effect: RegisterClipboardFormatW(w!("Preferred DropEffect")),
         }
@@ -301,6 +306,12 @@ fn read_snapshot(owner: Option<HWND>) -> AppResult<ClipboardSnapshot> {
     let mut dib: Option<Vec<u8>> = None;
     {
         let _guard = open(owner)?;
+        if has(f.own_secret) {
+            // 反正不会记，内容也不用读出来
+            snap.privacy_flagged = true;
+            snap.own_secret = true;
+            return Ok(snap);
+        }
         snap.privacy_flagged = has(f.exclude)
             || has(f.viewer_ignore)
             || (has(f.can_include)
@@ -328,37 +339,59 @@ fn read_snapshot(owner: Option<HWND>) -> AppResult<ClipboardSnapshot> {
             && snap.text.as_deref().is_none_or(|t| t.trim().is_empty())
             && crate::clipboard::want_images(snap.privacy_flagged);
         if want_image {
-            if has(f.png) {
-                png = read_bytes(f.png);
-            }
-            if png.is_none() {
-                if has(u32::from(CF_DIBV5.0)) {
-                    dib = read_dib(u32::from(CF_DIBV5.0));
-                } else if has(u32::from(CF_DIB.0)) {
-                    dib = read_dib(u32::from(CF_DIB.0));
-                }
-            }
+            (png, dib) = read_image_data();
         }
     }
-    // 解码放在关闭剪贴板之后，别让其他程序干等。先看文件头里的宽高，太大的不解码
+    // 解码放在关闭剪贴板之后，别让其他程序干等
+    (snap.image, snap.image_png) = decode_image_data(png, dib);
+    Ok(snap)
+}
+
+/// 剪贴板里图片的数据：（PNG，位图），只会有一个。剪贴板要已经打开
+fn read_image_data() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let png_format = formats().png;
+    if has(png_format) {
+        if let Some(png) = read_bytes(png_format) {
+            return (Some(png), None);
+        }
+    }
+    let dib = [u32::from(CF_DIBV5.0), u32::from(CF_DIB.0)]
+        .into_iter()
+        .find(|format| has(*format))
+        .and_then(read_dib);
+    (None, dib)
+}
+
+/// 解码 `read_image_data` 给的数据。返回（图，原样的 PNG）。先看文件头里的宽高，太大的不解码
+fn decode_image_data(png: Option<Vec<u8>>, dib: Option<Vec<u8>>) -> (Option<RgbaImage>, Option<Vec<u8>>) {
     if let Some(bytes) = png.filter(|b| crate::clipboard::encoded_image_ok(b)) {
         match image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
-            Ok(img) => {
-                snap.image = Some(img.into_rgba8());
-                snap.image_png = Some(bytes);
-            }
+            Ok(img) => return (Some(img.into_rgba8()), Some(bytes)),
             Err(err) => tracing::debug!("剪贴板 PNG 解码失败：{err}"),
         }
     }
-    if snap.image.is_none() {
-        if let Some(bytes) = dib {
-            match decode_dib(bytes) {
-                Ok(img) => snap.image = Some(img),
-                Err(err) => tracing::debug!("剪贴板位图解码失败：{err}"),
+    let image = dib.and_then(|bytes| {
+        decode_dib(bytes)
+            .inspect_err(|err| tracing::debug!("剪贴板位图解码失败：{err}"))
+            .ok()
+    });
+    (image, None)
+}
+
+/// 见 `platform::clipboard_read_picture`
+pub fn read_picture() -> Option<Picture> {
+    let owner = LISTENER.load(Ordering::SeqCst);
+    let (png, dib) = {
+        let _guard = open((owner != 0).then(|| to_hwnd(owner))).ok()?;
+        if has(u32::from(CF_HDROP.0)) {
+            let files = read_files();
+            if !files.is_empty() {
+                return Some(Picture::Files(files));
             }
         }
-    }
-    Ok(snap)
+        read_image_data()
+    };
+    decode_image_data(png, dib).0.map(Picture::Image)
 }
 
 pub fn read_text() -> Option<String> {
@@ -475,10 +508,19 @@ fn utf16z(text: &str) -> Vec<u8> {
         .collect()
 }
 
-pub fn write(payload: &ClipboardPayload) -> AppResult<()> {
+/// 写剪贴板。`secret`：里面有密钥或两步验证码，要标上「别记」（Win+V 的历史、云剪贴板、别的剪贴板工具）
+pub fn write(payload: &ClipboardPayload, secret: bool) -> AppResult<()> {
     let f = formats();
     // 编码在打开剪贴板之前做完，持有时间越短越好
     let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
+    if secret {
+        // 前两个写 0 表示「不要」，后面几个只看在不在
+        entries.push((f.can_include, 0u32.to_le_bytes().to_vec()));
+        entries.push((f.can_upload, 0u32.to_le_bytes().to_vec()));
+        entries.push((f.exclude, vec![1]));
+        entries.push((f.viewer_ignore, vec![1]));
+        entries.push((f.own_secret, vec![1]));
+    }
     match payload {
         ClipboardPayload::Text { text, html, rtf } => {
             entries.push((u32::from(CF_UNICODETEXT.0), utf16z(text)));
@@ -511,6 +553,14 @@ pub fn write(payload: &ClipboardPayload) -> AppResult<()> {
     for (format, bytes) in &entries {
         set(*format, bytes)?;
     }
+    Ok(())
+}
+
+pub fn clear() -> AppResult<()> {
+    let owner = LISTENER.load(Ordering::SeqCst);
+    let _guard = open((owner != 0).then(|| to_hwnd(owner)))?;
+    // SAFETY: 剪贴板已打开。
+    unsafe { EmptyClipboard()? };
     Ok(())
 }
 

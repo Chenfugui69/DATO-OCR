@@ -74,6 +74,8 @@ impl AppState {
         let next = next.sanitized();
         next.save(&self.paths.settings_file())?;
         *self.settings.write() = next.clone();
+        // 改设置的路不止设置页一条（导入、同步），都从这里过
+        platform::set_wheel_feel(next.general.smooth_scroll, next.general.scroll_speed);
         let _ = app.emit(events::SETTINGS_CHANGED, &next);
         Ok(next)
     }

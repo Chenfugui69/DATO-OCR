@@ -4,6 +4,7 @@ use tauri::{AppHandle, Emitter};
 use tauri_plugin_opener::OpenerExt;
 
 use super::blocking;
+use super::system::shell_open;
 use crate::clipboard::{self, panel};
 use crate::error::{AppError, AppResult};
 use crate::state::state;
@@ -226,6 +227,12 @@ pub async fn clipboard_paste(app: AppHandle, id: i64, plain: bool) -> AppResult<
     blocking(move || panel::paste(&app, id, plain)).await
 }
 
+/// 勾了几张按回车：全部粘贴
+#[tauri::command]
+pub async fn clipboard_paste_many(app: AppHandle, ids: Vec<i64>, plain: bool) -> AppResult<()> {
+    blocking(move || panel::paste_many(&app, &ids, plain)).await
+}
+
 #[tauri::command]
 pub async fn clipboard_copy(app: AppHandle, id: i64, plain: bool) -> AppResult<()> {
     blocking(move || panel::copy(&app, id, plain)).await
@@ -376,9 +383,10 @@ pub async fn clipboard_open(app: AppHandle, id: i64) -> AppResult<()> {
     match detail.item.kind.as_str() {
         "link" => {
             let url = detail.content_text.unwrap_or_default();
-            app.opener()
-                .open_url(url.trim(), None::<&str>)
-                .map_err(|e| AppError::msg(e.to_string()))
+            shell_open(app, move |app| {
+                app.opener().open_url(url.trim(), None::<&str>)
+            })
+            .await
         }
         "files" => {
             let first = detail
@@ -387,9 +395,7 @@ pub async fn clipboard_open(app: AppHandle, id: i64) -> AppResult<()> {
                 .first()
                 .cloned()
                 .ok_or_else(|| AppError::msg("没有文件"))?;
-            app.opener()
-                .reveal_item_in_dir(first)
-                .map_err(|e| AppError::msg(e.to_string()))
+            shell_open(app, move |app| app.opener().reveal_item_in_dir(first)).await
         }
         "image" => {
             let rel = detail
@@ -397,9 +403,7 @@ pub async fn clipboard_open(app: AppHandle, id: i64) -> AppResult<()> {
                 .file_path
                 .ok_or_else(|| AppError::msg("图片丢失"))?;
             let path = state(&app).paths.abs(&rel);
-            app.opener()
-                .reveal_item_in_dir(path)
-                .map_err(|e| AppError::msg(e.to_string()))
+            shell_open(app, move |app| app.opener().reveal_item_in_dir(path)).await
         }
         _ => Ok(()),
     }

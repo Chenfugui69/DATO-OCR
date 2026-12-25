@@ -7,12 +7,16 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useEvent } from '@/lib/events';
-import { formatDateTime } from '@/lib/format';
+import { dayLabel, formatDateTime } from '@/lib/format';
 import { capture, translate, translateHistory } from '@/lib/ipc';
 import { useSettings } from '@/lib/settings';
 import type { TranslateHistoryItem } from '@/lib/types';
-import { Button, EmptyState, IconButton, SearchField, Segmented, Spinner } from '@/ui/controls';
+import { Button, EmptyState, IconButton, Spinner } from '@/ui/controls';
 import { ContextMenu, confirmDialog, notify } from '@/ui/overlays';
+
+import { PageSearch } from './PageSearch';
+import { BarTitle, PageTitle } from './PageTitle';
+import { useHeadEdge, useTopOnChange } from './useHeadEdge';
 
 const PAGE = 40;
 
@@ -39,6 +43,11 @@ export function TranslateHistoryPage() {
   const [debounced, setDebounced] = useState('');
   const [filter, setFilter] = useState<'all' | 'favorites'>('all');
   const sentinel = useRef<HTMLDivElement>(null);
+  // 顶栏盖在列表上面，滚起来之后底下垫一条玻璃（见 useHeadEdge）
+  const pageRef = useRef<HTMLElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useHeadEdge(pageRef, barRef, bodyRef);
 
   useEffect(() => {
     const id = window.setTimeout(() => setDebounced(keyword.trim()), 250);
@@ -46,6 +55,7 @@ export function TranslateHistoryPage() {
   }, [keyword]);
 
   const query = useTranslateHistoryList(debounced, filter === 'favorites');
+  useTopOnChange(bodyRef, `${filter} ${debounced}`, query.isPlaceholderData);
   const items = useMemo(() => query.data?.pages.flatMap((p) => p.items) ?? [], [query.data]);
   const total = query.data?.pages[0]?.total ?? 0;
   // 划词面板、输入翻译在别的窗口存的：收到事件重拉
@@ -90,31 +100,29 @@ export function TranslateHistoryPage() {
         .catch(notify.error);
     });
 
+  const head = { title: t('nav.translateHistory'), count: total > 0 && t('translateHistory.count', { count: total }) };
   const saving = settings?.translate.saveHistory ?? true;
   const filtered = !!debounced || filter === 'favorites';
 
   return (
-    <section className="page">
-      <div className="page__head">
-        <div>
-          <h1 className="page__title">{t('nav.translateHistory')}</h1>
-          <div className="page__sub">{t('translateHistory.count', { count: total })}</div>
+    <section ref={pageRef} className="page page--under">
+      <div ref={barRef} className="lib-bar lib-bar--below edge-glass" data-tauri-drag-region>
+        <div className="chips">
+          {(['all', 'favorites'] as const).map((f) => (
+            <button key={f} type="button" className="chip" data-active={filter === f} aria-pressed={filter === f} onClick={() => setFilter(f)}>
+              {t(`translateHistory.${f}`)}
+            </button>
+          ))}
         </div>
-        <span className="page__spacer" />
-        <Segmented
-          value={filter}
-          options={[
-            { value: 'all', label: t('translateHistory.all') },
-            { value: 'favorites', label: t('translateHistory.favorites') },
-          ]}
-          onChange={setFilter}
-        />
-        <SearchField value={keyword} onChange={setKeyword} placeholder={t('translateHistory.search')} style={{ width: 220 }} />
-        <Button size="sm" variant="ghost" icon={Trash2} disabled={total === 0 || filtered} onClick={clearAll}>
+        <span className="page__spacer" data-tauri-drag-region />
+        <PageSearch value={keyword} onChange={setKeyword} placeholder={t('translateHistory.search')} />
+        <Button icon={Trash2} disabled={total === 0 || filtered} onClick={clearAll}>
           {t('translateHistory.clear')}
         </Button>
+        <BarTitle {...head} below />
       </div>
-      <div className="page__body">
+      <div ref={bodyRef} className="page__body">
+        <PageTitle {...head} />
         {query.isLoading ? (
           <div className="load-more">
             <Spinner size={20} />
@@ -145,11 +153,13 @@ export function TranslateHistoryPage() {
                     <div className="trh-source cn-selectable">{r.source}</div>
                     <div className="trh-result cn-selectable">{r.result}</div>
                     <div className="ocr-item__meta trh-meta">
-                      <span>{formatDateTime(r.updatedAt)}</span>
+                      <span className="cn-numeric" title={formatDateTime(r.updatedAt)}>
+                        {dayLabel(r.updatedAt)} {formatDateTime(r.updatedAt).slice(11)}
+                      </span>
                       <span>·</span>
                       <span className="trh-langs">
                         {langName(r.from)}
-                        <ArrowRight size={11} strokeWidth={2} />
+                        <ArrowRight size={12} strokeWidth={2} />
                         {langName(r.to)}
                       </span>
                       <span>·</span>
@@ -165,16 +175,18 @@ export function TranslateHistoryPage() {
                     </div>
                   </div>
                   <div className="trh-tools">
+                    <IconButton icon={Copy} size="sm" label={t('translateHistory.copyResult')} title={t('translateHistory.copyResult')} onClick={() => copy(r, 'result')} />
+                    <IconButton icon={Trash2} size="sm" label={t('common.delete')} title={t('common.delete')} onClick={() => remove(r)} />
+                    {/* 收藏的星平时也亮着，放最右边：另外两个没出来时它不会悬在半空 */}
                     <IconButton
                       icon={Star}
                       size="sm"
                       active={r.favorite}
                       className={r.favorite ? 'trh-fav' : undefined}
                       label={r.favorite ? t('translateHistory.unfavorite') : t('translateHistory.favorite')}
+                      title={r.favorite ? t('translateHistory.unfavorite') : t('translateHistory.favorite')}
                       onClick={() => toggleFavorite(r)}
                     />
-                    <IconButton icon={Copy} size="sm" label={t('translateHistory.copyResult')} onClick={() => copy(r, 'result')} />
-                    <IconButton icon={Trash2} size="sm" label={t('common.delete')} onClick={() => remove(r)} />
                   </div>
                 </div>
               </ContextMenu>
@@ -185,20 +197,6 @@ export function TranslateHistoryPage() {
           {query.isFetchingNextPage && <Spinner size={16} />}
         </div>
       </div>
-      <style>{`
-        .trh-item { cursor: default; align-items: flex-start; }
-        .trh-source, .trh-result {
-          display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; word-break: break-word;
-        }
-        .trh-source { font: var(--cn-text-callout); color: var(--cn-label-secondary); -webkit-line-clamp: 2; }
-        .trh-result { margin-top: 4px; font: var(--cn-text-body); color: var(--cn-label); -webkit-line-clamp: 4; }
-        .trh-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-        .trh-langs { display: inline-flex; align-items: center; gap: 3px; }
-        .trh-tools { display: flex; gap: 2px; flex: none; opacity: 0; transition: opacity var(--cn-duration-fast); }
-        .trh-item:hover .trh-tools, .trh-tools:focus-within, .trh-tools:has(.trh-fav) { opacity: 1; }
-        .trh-tools .trh-fav { color: var(--cn-orange, #ff9500); }
-        .trh-tools .trh-fav svg { fill: currentColor; }
-      `}</style>
     </section>
   );
 }

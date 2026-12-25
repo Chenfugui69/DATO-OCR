@@ -1,4 +1,4 @@
-/* 首次启动引导：铺满主窗口的一层，中间一张卡片。
+/* 首次启动引导：铺满主窗口的一层，左边是话，右边一块淡蓝底。
    z-index 低于对话框（1500）：引导里点"去授权"弹的确认框、报错提示都要在它上面 */
 .onboarding {
   position: fixed;
@@ -6,132 +6,336 @@
   z-index: 1400;
   display: flex;
   flex-direction: column;
-  background: var(--cn-bg-window);
+  background: var(--cn-bg-base);
   animation: cn-fade-in 160ms var(--cn-ease-out);
 }
+/* 底下留的和标题栏一样高，整块正好在窗口正中 */
 .onboarding__body {
   flex: 1;
   min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: var(--cn-space-6);
+  padding: 0 56px 44px;
   overflow: auto;
 }
-.onboarding__card {
-  width: min(460px, 100%);
-  padding: var(--cn-space-8) var(--cn-space-6) var(--cn-space-5);
-  border-radius: var(--cn-radius-2xl);
-  background: var(--cn-bg-elevated);
-  box-shadow: var(--cn-shadow-xl), 0 0 0 0.5px var(--cn-separator);
+/* 大小固定：每一步的标题、按钮都在同一个位置，来回翻不跳 */
+.onboarding__stage {
+  width: min(1000px, 100%);
+  height: 520px;
+  /* 窗口最矮时上下各留 8px，不顶着 Windows 的窗口按钮 */
+  max-height: calc(100% - 16px);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 56px;
+}
+.onboarding__main {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.onboarding__step {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-top: 40px;
+  animation: cn-rise-in 280ms var(--cn-ease-out);
+}
+.onboarding__title {
+  margin: 0;
+  font: 600 40px/50px var(--cn-font-sans);
+  letter-spacing: -0.6px;
+  color: var(--cn-label);
+  text-wrap: balance;
+}
+.onboarding__text {
+  max-width: 420px;
+  margin: 16px 0 0;
+  font: 400 16px/26px var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+  text-wrap: pretty;
+}
+.onboarding__hint {
+  max-width: 420px;
+  margin: 16px 0 0;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+  text-wrap: pretty;
+}
+.onboarding__actions {
+  flex: none;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  gap: var(--cn-space-1);
+  padding-top: var(--cn-space-5);
+}
+.onboarding__actions .cn-btn--primary {
+  min-width: 104px;
+  margin-right: var(--cn-space-1);
+}
+.onboarding__skip {
+  color: var(--cn-label-secondary);
 }
 .onboarding__dots {
   display: flex;
-  justify-content: center;
   gap: 6px;
-  margin-bottom: var(--cn-space-6);
+  margin-left: auto;
 }
 .onboarding__dot {
   width: 6px;
   height: 6px;
   border-radius: var(--cn-radius-full);
-  background: var(--cn-fill);
-  transition: width 200ms var(--cn-ease-out), background 200ms var(--cn-ease-out);
+  background: var(--cn-switch-off);
+  transition:
+    width 200ms var(--cn-ease-out),
+    background-color 200ms var(--cn-ease-out);
 }
 .onboarding__dot[data-active='true'] {
-  width: 18px;
+  width: 20px;
   background: var(--cn-accent);
 }
-.onboarding__step {
-  display: flex;
-  flex-direction: column;
+
+/* ── 右边那块 ── 淡蓝底，里面的按钮、键帽用白底（深色是浮起的灰） */
+.onboarding__side {
+  --cn-control: var(--cn-bg-elevated);
+  min-height: 0;
+  border-radius: var(--cn-radius-dialog);
+  background: var(--cn-accent-subtle);
+  overflow: hidden auto;
+}
+.onboarding__side-inner {
+  min-height: 100%;
+  display: grid;
   align-items: center;
-  text-align: center;
-  min-height: 260px;
+  padding: 28px 36px;
+  animation: cn-fade-in 280ms var(--cn-ease-out);
 }
-.onboarding__logo {
-  display: inline-flex;
-  margin-bottom: var(--cn-space-4);
+.onboarding__perm {
+  padding: 18px 0;
 }
-/* 和设置页左边栏一样：彩色圆角方块里一个白色图标 */
-.onboarding__icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 48px;
-  height: 48px;
-  margin-bottom: var(--cn-space-4);
-  border-radius: 12px;
-  background: var(--tile);
-  color: #fff;
+.onboarding__perm-title {
+  font: var(--cn-text-title-3);
 }
-.onboarding__title {
-  margin: 0 0 var(--cn-space-2);
-  font: var(--cn-text-title-1);
-  color: var(--cn-label);
-}
-.onboarding__text {
-  margin: 0 0 var(--cn-space-5);
+.onboarding__perm-desc {
+  margin: 4px 0 14px;
   font: var(--cn-text-body);
   color: var(--cn-label-secondary);
+  text-wrap: pretty;
 }
-.onboarding__list {
-  align-self: stretch;
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--cn-radius-lg);
-  background: var(--cn-fill-quaternary);
-  text-align: left;
-}
-.onboarding__row {
-  display: flex;
-  align-items: center;
-  gap: var(--cn-space-3);
-  justify-content: space-between;
-  padding: var(--cn-space-3) var(--cn-space-4);
-}
-.onboarding__row + .onboarding__row {
-  border-top: 0.5px solid var(--cn-separator);
-}
-.onboarding__row-text {
-  min-width: 0;
-}
-.onboarding__row-title {
-  font: var(--cn-text-body);
-  color: var(--cn-label);
-}
-.onboarding__row-desc {
-  font: var(--cn-text-footnote);
-  color: var(--cn-label-secondary);
-}
+/* 高度和按钮一样：点完授权、换成"已授权"时下面不跳 */
 .onboarding__ok {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  flex: none;
-  font: var(--cn-text-footnote);
-  color: var(--cn-green);
-}
-.onboarding__kbd {
-  flex: none;
-  padding: 2px 8px;
-  border-radius: var(--cn-radius-sm);
-  background: var(--cn-fill-secondary);
-  font: var(--cn-text-callout);
-  font-family: inherit;
+  gap: 6px;
+  height: 34px;
+  font: var(--cn-text-body);
   color: var(--cn-label);
 }
-.onboarding__hint {
-  margin: var(--cn-space-3) 0 0;
-  font: var(--cn-text-caption);
-  color: var(--cn-label-tertiary);
+.onboarding__ok svg {
+  color: var(--cn-accent);
 }
-.onboarding__actions {
+.onboarding__key {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cn-space-4);
+  min-height: 60px;
+  font: 400 15px/20px var(--cn-font-sans);
+}
+.onboarding__none {
+  color: var(--cn-label-secondary);
+}
+.onboarding__side .cn-kbd-group {
+  flex: none;
+  gap: 6px;
+}
+.onboarding__side .cn-kbd {
+  min-width: 36px;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: var(--cn-radius-control);
+  box-shadow: var(--cn-shadow-thumb);
+  font: 500 14px/1 var(--cn-font-sans);
+}
+
+/* ── 小插画 ── */
+.ob-scene {
+  position: relative;
+  width: min(330px, 100%);
+  margin: 0 auto;
+}
+.ob-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 32px 28px 40px;
+  border-radius: var(--cn-radius-dialog);
+  background: var(--cn-bg-elevated);
+  box-shadow: var(--cn-shadow-float);
+}
+.ob-line {
+  display: block;
+  height: 9px;
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-bg-nav-active);
+}
+.ob-line--head {
+  width: 42%;
+  height: 16px;
+  margin-bottom: 6px;
+  background: var(--cn-label);
+}
+/* 框选的框：四个角上有把手，框里的两行字变成主色 */
+.ob-select {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 6px -12px;
+  padding: 18px 12px;
+  border: 2px solid var(--cn-accent);
+  border-radius: 4px;
+  background: var(--cn-accent-subtle);
+  transform-origin: 0 0;
+  animation: ob-select-in 420ms 180ms var(--cn-ease-out) both;
+}
+.ob-select .ob-line {
+  background: var(--cn-accent);
+}
+.ob-select::before,
+.ob-select::after {
+  content: '';
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--cn-accent);
+  border-radius: 50%;
+  background: var(--cn-bg-elevated);
+}
+.ob-select::before {
+  left: -7px;
+  top: -7px;
+}
+.ob-select::after {
+  right: -7px;
+  bottom: -7px;
+}
+@keyframes ob-select-in {
+  from {
+    opacity: 0;
+    transform: scale(0.5, 0.3);
+  }
+}
+/* 和真的提示条一个样子 */
+.ob-toast {
+  position: absolute;
+  right: -14px;
+  bottom: -18px;
   display: flex;
   align-items: center;
   gap: var(--cn-space-2);
-  margin-top: var(--cn-space-6);
+  height: 40px;
+  padding: 0 18px 0 14px;
+  border-radius: 20px;
+  background: var(--cn-bg-inverse);
+  color: var(--cn-label-on-inverse);
+  font: var(--cn-text-body);
+  box-shadow: var(--cn-shadow-float);
+  animation: cn-rise-in 260ms 520ms var(--cn-ease-out) both;
 }
-.onboarding__spacer {
+/* "减少动画"只把时长归零（base.css），不管延迟：不去掉的话，框和提示条会晚半秒凭空冒出来 */
+[data-reduced-motion='true'] :is(.ob-select, .ob-toast) {
+  animation-delay: 0s;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ob-select,
+  .ob-toast {
+    animation-delay: 0s;
+  }
+}
+.ob-toast svg {
+  color: var(--cn-accent-on-inverse);
+}
+/* 一块小桌面：macOS 菜单栏在上面，Windows 任务栏在下面 */
+.ob-page--desk {
+  gap: 0;
+  padding: 0;
+  height: 230px;
+  overflow: hidden;
+}
+[data-platform='win'] .ob-page--desk {
+  flex-direction: column-reverse;
+}
+.ob-tray {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  height: 44px;
+  padding: 0 16px;
+  background: var(--cn-control-hover);
+}
+.ob-tray i {
+  width: 14px;
+  height: 14px;
+  border-radius: 5px;
+  background: var(--cn-label-quaternary);
+}
+.ob-tray__logo {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--cn-radius-control);
+  background: var(--cn-accent-solid);
+  color: var(--cn-label-on-accent);
+}
+.ob-keys {
   flex: 1;
+  display: grid;
+  place-items: center;
+}
+/* 深色里键帽和小桌面是同一种灰，换亮一档才看得出是键 */
+[data-theme='dark'] .ob-keys .cn-kbd {
+  background: var(--cn-control-hover);
+}
+.ob-keys .cn-kbd {
+  min-width: 56px;
+  height: 56px;
+  padding: 0 16px;
+  border-radius: var(--cn-radius-card);
+  font-size: 20px;
+}
+
+@media (max-width: 979px) {
+  .onboarding__body {
+    padding: 0 40px 44px;
+  }
+  .onboarding__stage {
+    gap: 40px;
+  }
+  .onboarding__title {
+    font: var(--cn-text-large-title);
+    letter-spacing: -0.4px;
+  }
+  .onboarding__text {
+    font: 400 15px/24px var(--cn-font-sans);
+  }
+  .onboarding__side-inner {
+    padding: 20px 28px;
+  }
+}
+@media (max-height: 639px) {
+  .onboarding__step {
+    padding-top: 28px;
+  }
+  .onboarding__perm {
+    padding: 12px 0;
+  }
+  .onboarding__key {
+    min-height: 54px;
+  }
 }

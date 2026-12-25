@@ -1,17 +1,17 @@
-// 设置 → 剪贴板 → 邮箱验证码：连上邮箱（IMAP），新邮件里的验证码自动复制。Windows、macOS 一样。
+// 设置 → 验证码 → 邮箱验证码：连上邮箱（IMAP），新邮件里的验证码自动复制。Windows、macOS 一样。
 // 密码（各家叫授权码 / 应用专用密码）只往后端送，存进加密的密钥表；页面上读不回来，只知道存没存。
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ExternalLink } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { clipboard, system } from '@/lib/ipc';
-import type { Settings } from '@/lib/types';
+import type { MailCodesStatus } from '@/lib/types';
 import { Button, Segmented, Select, Switch, TextField } from '@/ui/controls';
 import { notify } from '@/ui/overlays';
 
-import { Row } from './settingsParts';
+import { Row, type SettingsPageProps } from './settingsParts';
 
 const PROVIDERS = ['qq', '163', 'gmail', 'icloud', 'proton', 'custom'] as const;
 type Provider = (typeof PROVIDERS)[number];
@@ -23,7 +23,7 @@ const HELP: Partial<Record<Provider, string>> = {
   proton: 'https://proton.me/mail/bridge',
 };
 
-export function MailCodesRows({ settings, set }: { settings: Settings; set: (mutate: (d: Settings) => void) => void }) {
+export function MailCodesRows({ settings, set }: SettingsPageProps) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const mail = settings.clipboard.mailCodes;
@@ -39,13 +39,29 @@ export function MailCodesRows({ settings, set }: { settings: Settings; set: (mut
   const s = status.data;
   const refresh = () => void qc.invalidateQueries({ queryKey: ['mail-codes-status'] });
 
-  const savePassword = async () => {
+  /** 正在存的那一次。存要等系统的钥匙串，紧接着点「清除」的得排在它后面，不然清完又被它存回去 */
+  const saving = useRef<{ value: string; done: Promise<void> } | null>(null);
+  // 移开焦点就存，不用再点一下「保存」：以前没点就切走，填的就没了
+  const savePassword = () => {
     const value = password.trim();
-    if (!value) return;
-    await clipboard.mailCodesSetPassword(value).then(() => setPassword(''), notify.error);
-    refresh();
+    // 按了回车又移开焦点：同一个值正在存，不用再存一遍
+    if (!value || saving.current?.value === value) return;
+    const done = clipboard
+      .mailCodesSetPassword(value)
+      .then(() => {
+        // 先说已经有密码了、再清空输入框：反过来的话「测试连接」会灰一下，正按下去的那一下就丢了
+        qc.setQueryData<MailCodesStatus>(['mail-codes-status', mail], (d) => d && { ...d, hasPassword: true });
+        // 存的这会儿又接着打了字：那是新的，留着
+        setPassword((now) => (now.trim() === value ? '' : now));
+      }, notify.error)
+      .finally(() => {
+        saving.current = null;
+        refresh();
+      });
+    saving.current = { value, done };
   };
   const clearPassword = async () => {
+    await saving.current?.done;
     await clipboard.mailCodesSetPassword(null).catch(notify.error);
     refresh();
   };
@@ -71,15 +87,12 @@ export function MailCodesRows({ settings, set }: { settings: Settings; set: (mut
 
   return (
     <>
-      <Row title={t('settings.mailCodes.title')} desc={t('settings.mailCodes.desc')}>
-        <>
-          {mail.enabled && stateText && (
-            <span className="set-row__value" style={s?.state === 'error' ? { color: 'var(--cn-danger, #d92d20)' } : undefined}>
-              {stateText}
-            </span>
-          )}
-          <Switch checked={mail.enabled} onChange={(v) => set((d) => void (d.clipboard.mailCodes.enabled = v))} />
-        </>
+      <Row
+        title={t('settings.mailCodes.title')}
+        desc={mail.enabled && stateText && (s?.state === 'error' ? <span className="set-row__error">{stateText}</span> : stateText)}
+        hint={t('settings.mailCodes.desc')}
+      >
+        <Switch checked={mail.enabled} onChange={(v) => set((d) => void (d.clipboard.mailCodes.enabled = v))} />
       </Row>
       {mail.enabled && (
         <>
@@ -87,7 +100,7 @@ export function MailCodesRows({ settings, set }: { settings: Settings; set: (mut
             <>
               {help && (
                 <Button size="sm" variant="ghost" onClick={() => void system.openUrl(help).catch(notify.error)}>
-                  <ExternalLink size={13} />
+                  <ExternalLink size={14} strokeWidth={2} />
                   {t('settings.mailCodes.howTo')}
                 </Button>
               )}
@@ -115,7 +128,7 @@ export function MailCodesRows({ settings, set }: { settings: Settings; set: (mut
             />
           </Row>
           {provider === 'custom' && (
-            <Row title={t('settings.mailCodes.server')} desc={t('settings.mailCodes.serverDesc')}>
+            <Row title={t('settings.mailCodes.server')} hint={t('settings.mailCodes.serverDesc')}>
               <>
                 <Segmented
                   value={mail.security === 'starttls' ? 'starttls' : 'tls'}
@@ -140,7 +153,7 @@ export function MailCodesRows({ settings, set }: { settings: Settings; set: (mut
             </Row>
           )}
           {(provider === 'custom' || provider === 'proton') && (
-            <Row title={t('settings.mailCodes.port')} desc={provider === 'proton' ? t('settings.mailCodes.portDescProton') : undefined}>
+            <Row title={t('settings.mailCodes.port')} hint={provider === 'proton' ? t('settings.mailCodes.portDescProton') : undefined}>
               <TextField
                 key={mail.port}
                 type="number"
@@ -156,7 +169,7 @@ export function MailCodesRows({ settings, set }: { settings: Settings; set: (mut
               />
             </Row>
           )}
-          <Row title={t('settings.mailCodes.password')} desc={t('settings.mailCodes.passwordDesc')}>
+          <Row title={t('settings.mailCodes.password')} hint={t('settings.mailCodes.passwordDesc')}>
             <>
               <TextField
                 type="password"
@@ -166,18 +179,13 @@ export function MailCodesRows({ settings, set }: { settings: Settings; set: (mut
                 placeholder={s?.hasPassword ? t('settings.mailCodes.passwordSaved') : t('settings.mailCodes.passwordEmpty')}
                 style={{ width: 200 }}
                 onChange={(e) => setPassword(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void savePassword()}
+                onBlur={savePassword}
+                onKeyDown={(e) => e.key === 'Enter' && savePassword()}
               />
-              {password.trim() ? (
-                <Button size="sm" variant="primary" onClick={() => void savePassword()}>
-                  {t('settings.mailCodes.save')}
+              {s?.hasPassword && (
+                <Button size="sm" onClick={() => void clearPassword()}>
+                  {t('settings.mailCodes.passwordClear')}
                 </Button>
-              ) : (
-                s?.hasPassword && (
-                  <Button size="sm" onClick={() => void clearPassword()}>
-                    {t('settings.mailCodes.passwordClear')}
-                  </Button>
-                )
               )}
               <Button size="sm" disabled={testing || !mail.address || (!password.trim() && !s?.hasPassword)} onClick={() => void test()}>
                 {testing ? t('settings.mailCodes.testing') : t('settings.mailCodes.test')}

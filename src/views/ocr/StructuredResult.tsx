@@ -267,7 +267,7 @@ export function FormulaView({ text, onCopy }: { text: string; onCopy: (text: str
           <p className="ocr-struct__hint">{t('ocr.structured.noPreview')}</p>
         )}
         <textarea
-          className="ocr-latex cn-selectable"
+          className="cn-textarea ocr-latex cn-selectable"
           value={latex}
           spellCheck={false}
           onChange={(e) => setLatex(e.currentTarget.value)}

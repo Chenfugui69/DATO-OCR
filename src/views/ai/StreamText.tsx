@@ -1,8 +1,9 @@
 // AI 回答的正文。正在回复的那一条不是整段整段地蹦出来，而是：
 //
-// - 按词一段段淡入（中文 2–4 个字一段，英文一个词一段），每段从透明、4px 模糊变清晰；
-// - 末尾一个闪烁的光标跟着走；
-// - 气泡的高度平滑地长高（内容一行行多出来时不是一跳一跳的）。
+// - 按词一段段淡入（中文 2–4 个字一段，英文一个词一段），只动透明度：每段都带模糊的话，长回答一屏几十个合成层；
+// - 末尾一颗呼吸的圆点跟着最后一个字走，就是等第一个字时的那颗，答完淡出。
+//
+// 高度不另做过渡：回答直接写在底色上，一行行长高看不出跳动，整列平滑地跟到底部就够了（见 Messages.tsx）。
 //
 // 回答是 Markdown，每来一点新内容整段重新渲染成 HTML（加粗、列表这些随时会变结构），所以淡入不能靠
 // "新插进来的节点放动画"：重新渲染后所有节点都是新的。这里给每一段记下它第一次出现的时间，重新渲染时
@@ -17,8 +18,13 @@ import { renderMarkdown } from '@/lib/markdown';
 
 import { settledEnd } from './settled';
 
+/** 圆点呼吸一轮多久（毫秒），和 ai.css 里 ai-breathe 的时长一致 */
+const BREATH_MS = 1200;
+/** 圆点从这一轮的哪儿接着呼吸：等第一个字的那颗、跟在字后面的那颗用同一只钟，换过来时看着是同一颗 */
+export const breathing = (): string => `${-Math.round(performance.now() % BREATH_MS)}ms`;
+
 /** 每段淡入多久（毫秒），和 ai.css 里 ai-chunk-in 的时长一致 */
-const FADE_MS = 420;
+const FADE_MS = 240;
 /** 同一批到的几段，一段比一段晚这么久开始 */
 const STAGGER_MS = 32;
 /** 一批到得再多，最晚的那段也只等这么久 */
@@ -79,8 +85,9 @@ function wrapChunks(root: HTMLElement): HTMLSpanElement[] {
   return spans;
 }
 
-/** 光标放在最后一段文字的后面：一路走到最后一个子元素，碰到代码块、表格这种就停在它外面。 */
-function appendCaret(root: HTMLElement) {
+/** 光标（圆点）放在最后一段文字的后面：一路走到最后一个子元素，碰到代码块、表格这种就停在它外面。
+    `out` = 答完了，放一遍淡出就拿掉 */
+function appendCaret(root: HTMLElement, out = false) {
   let host: HTMLElement = root;
   for (;;) {
     const last = host.lastElementChild as HTMLElement | null;
@@ -88,8 +95,11 @@ function appendCaret(root: HTMLElement) {
     host = last;
   }
   const caret = document.createElement('span');
-  caret.className = 'ai-caret';
+  caret.className = out ? 'ai-caret is-out' : 'ai-caret';
   caret.setAttribute('aria-hidden', 'true');
+  if (out) caret.addEventListener('animationend', () => caret.remove());
+  // 每刷一次光标都是新节点：按同一只钟接着呼吸，不然一直停在刚开头那一下
+  else caret.style.animationDelay = breathing();
   host.appendChild(caret);
 }
 
@@ -102,7 +112,6 @@ function renderPart(source: string): { nodes: ChildNode[]; spans: HTMLSpanElemen
 }
 
 export function StreamText({ content, streaming, className }: { content: string; streaming: boolean; className?: string }) {
-  const clip = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   /** 这条消息流式出过（刷新出来的历史消息没有）：只有流式出过的才拆段 */
   const streamed = useRef(streaming);
@@ -114,8 +123,7 @@ export function StreamText({ content, streaming, className }: { content: string;
 
   useLayoutEffect(() => {
     const box = inner.current;
-    const outer = clip.current;
-    if (!box || !outer) return;
+    if (!box) return;
     if (!streamed.current) {
       box.innerHTML = renderMarkdown(content);
       return;
@@ -162,23 +170,12 @@ export function StreamText({ content, streaming, className }: { content: string;
       span.classList.add('ai-chunk--in');
       span.style.animationDelay = `${-elapsed}ms`;
     });
-    if (streaming) appendCaret(box);
-
-    // 高度平滑长高：外面一层按里面的实际高度过渡；回复完了交还给自动高度
-    if (streaming) {
-      outer.style.height = `${box.offsetHeight}px`;
-    } else if (outer.style.height) {
-      outer.style.height = `${box.offsetHeight}px`;
-      const done = window.setTimeout(() => (outer.style.height = ''), 240);
-      return () => window.clearTimeout(done);
-    }
+    appendCaret(box, !streaming);
   }, [content, streaming]);
 
   return (
     <div className={className}>
-      <div ref={clip} className="ai-stream" data-streaming={streaming || undefined}>
-        <div ref={inner} className="ai-md" />
-      </div>
+      <div ref={inner} className="ai-md" />
     </div>
   );
 }

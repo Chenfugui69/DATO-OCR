@@ -254,6 +254,15 @@ mod tests {
             translate("文件读写失败：No such file or directory (os error 2)", 0, false).as_deref(),
             Some("File error: No such file or directory (os error 2)")
         );
+        // AI 服务的报错：人话换成英文，状态码和服务给的原文不动
+        assert_eq!(
+            translate("密钥无效或没有权限（401）：Invalid token (id：7)", 0, false).as_deref(),
+            Some("Invalid API key or no permission (401): Invalid token (id：7)")
+        );
+        assert_eq!(
+            translate("服务返回错误（500）", 0, false).as_deref(),
+            Some("The service returned an error (500)")
+        );
         assert_eq!(translate("表里没有的一句话", 0, false), None);
         assert_eq!(translate("already English", 0, false), None);
     }
@@ -264,6 +273,11 @@ mod tests {
         assert_eq!(
             translate("截图失败：抓屏失败：系统没有返回画面", 0, true).as_deref(),
             Some("截圖失敗：抓屏失敗：系統沒有返回畫面")
+        );
+        // 指路的话里写的设置分类，要和界面上的名字对得上
+        assert_eq!(
+            translate("DATO OCR 有新版本 0.4.0，可以在「设置 → 更新和关于」里查看", 0, true).as_deref(),
+            Some("DATO OCR 有新版本 0.4.0，可以在「設定 → 更新和關於」裡查看")
         );
         // 占位里的路径是用户自己的，不转
         let out = translate("文件读写失败：D:\\文件\\截图.png", 0, true).unwrap();

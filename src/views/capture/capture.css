@@ -1,7 +1,12 @@
 /*
  * 截图遮罩（规格 06 §6.3）：这个窗口不用玻璃材质、不用任何背景色 ——
  * 整体必须没有不透明背景，压暗只由 .cap-mask 的半透明色提供，任何一层留了底色，
- * 下面的原生底图就被盖住了。只有工具条和尺寸提示用玻璃。
+ * 下面的原生底图就被盖住了。
+ *
+ * 浮在画面上的东西分三种样子：
+ * - 工具条（an-toolbar 那几条，样式在 annotate.css）：扁平 / 半透明 / 磨砂玻璃，用户在设置里选
+ * - 面板和提示条（下面"浮在画面上的面板"那一节）：一律实底
+ * - 贴着选区的小标签（尺寸、录制提示这些）：深色半透明底白字，两个主题一样
  */
 html[data-view='capture'],
 html[data-view='capture'] body,
@@ -205,33 +210,45 @@ html[data-view='capture'] #root {
   --clip: polygon(var(--out) -4px, calc(100% + 4px) -4px, calc(100% + 4px) calc(100% + 4px), -4px calc(100% + 4px), -4px var(--out), var(--out) var(--out));
 }
 
-/* 截图工具条的完成按钮跟选区框同一个颜色 */
+/* 截图工具条的完成按钮跟选区框同一个颜色（设置里换过框的颜色，按钮跟着换）。
+   是哪个颜色由页面给（CaptureView 的 frameVars） */
 .cap-root .an-btn--primary,
 .cap-root .an-btn--primary:hover:not(:disabled) {
-  background: var(--cap-frame-color);
+  background: var(--cap-done-color);
   color: var(--cap-frame-fg, #fff);
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--cap-frame-color) 40%, transparent);
 }
 .cap-root .an-btn--primary:hover:not(:disabled) {
-  filter: brightness(1.08);
+  background: color-mix(in srgb, var(--cap-done-color) 92%, #000);
 }
 
 /*
- * 尺寸提示：淡一点的小标签，不抢选区的视觉。拖动时它每一帧都在挪、数字也在变，所以不加
- * backdrop-filter（每帧都得重算；遮罩窗口是透明的，底下的截图在另一个窗口里，本来也模糊不到）
+ * 贴着选区的小标签：尺寸、"截图翻译"这类说明、录制准备的提示、对照原图的标题。都是深色半透明底、白字，
+ * 压在白纸上对比度 5.7（以前尺寸提示是两成黑底加七成白字，录制准备时画面不压暗，在白底网页上几乎看不见）。
+ * 拖动时尺寸提示每一帧都在挪、数字也在变，所以不加 backdrop-filter（每帧都得重算；遮罩窗口是透明的，
+ * 底下的截图在另一个窗口里，本来也模糊不到）
  */
+.cap-size,
+.cap-intent.cn-glass-thin,
+.cap-original__tag,
+.rec-hint {
+  border: 0;
+  border-radius: 7px;
+  color: #fff;
+  background: rgba(16, 17, 20, 0.64);
+  backdrop-filter: none;
+  box-shadow: none;
+  font: 500 12px/16px var(--cn-font-sans);
+  white-space: nowrap;
+}
+.cap-intent.cn-glass-thin::before {
+  display: none;
+}
 .cap-size {
   position: absolute;
   left: 0;
   top: 0;
-  padding: 2px 6px;
-  border-radius: 5px;
-  font: 400 10.5px/14px var(--cn-font-sans);
-  letter-spacing: 0.01em;
-  color: rgba(255, 255, 255, 0.7);
-  background: rgba(0, 0, 0, 0.2);
+  padding: 3px 7px;
   pointer-events: none;
-  white-space: nowrap;
   /* 自己一层：跟着选区挪位置时不用重画 */
   will-change: transform;
 }
@@ -242,57 +259,103 @@ html[data-view='capture'] #root {
   cursor: pointer;
 }
 .cap-size--interactive:hover {
-  background: rgba(0, 0, 0, 0.45);
-  color: #fff;
+  background: rgba(16, 17, 20, 0.84);
 }
 .cap-size__lock {
-  margin-right: 3px;
+  margin-right: 4px;
   vertical-align: -0.5px;
 }
+/*
+ * 浮在画面上的面板：选区面板、二维码卡片、LaTeX 输入框、表格 / 翻译的操作条、长截图的提示条和预览。
+ * 不管开没开毛玻璃都用实底：遮罩窗口是透明的，底下的画面在另一个原生窗口里，模糊滤镜够不着，
+ * 用玻璃只是一层没模糊的半透明，画面一花、字就糊在一起，还白费一层滤镜。
+ * 外沿画在里面，和扁平的工具条一样（见 annotate.css），深色浅色画面上都看得出边
+ */
+.cap-panel.cn-glass,
+.cap-codes.cn-glass,
+.cap-latex.cn-glass,
+.cap-trbar.cn-glass,
+.ls-bar.cn-glass,
+.ls-preview.cn-glass {
+  border: 0;
+  border-radius: var(--cn-radius-card);
+  background: var(--cn-bg-elevated);
+  backdrop-filter: none;
+  box-shadow:
+    inset 0 0 0 1px var(--cn-edge),
+    var(--cn-shadow-float);
+}
+/* 一直贴在选区边上的几条：阴影用小的那一档，不晕进选区（长截图时会被拍进图里，压着公式也看不清公式） */
+.cap-latex.cn-glass,
+.cap-trbar.cn-glass,
+.ls-bar.cn-glass,
+.ls-preview.cn-glass {
+  box-shadow:
+    inset 0 0 0 1px var(--cn-edge),
+    var(--cn-shadow-thumb);
+}
+:is(.cap-panel, .cap-codes, .cap-latex, .cap-trbar, .ls-bar, .ls-preview).cn-glass::before {
+  display: none;
+}
+/* 尺寸标签（22）+ 空隙 + 面板一共 140 高：页面按 140 判断下面放不放得下（SizeHint 的 below），
+   再高的话选区靠近屏幕底边时面板最下面一行会伸出去 */
 .cap-panel-anchor {
   position: absolute;
   left: 0;
-  top: calc(100% + 6px);
+  top: calc(100% + 4px);
   cursor: default;
 }
 .cap-panel-anchor--above {
   top: auto;
-  bottom: calc(100% + 6px);
+  bottom: calc(100% + 4px);
 }
 .cap-panel {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px;
-  border-radius: 12px;
-  font: 400 12px/1.2 var(--cn-font-sans);
+  gap: 6px;
+  padding: 10px 12px 8px;
+  font: 400 13px/1.2 var(--cn-font-sans);
   color: var(--cn-label);
-  letter-spacing: 0;
   white-space: nowrap;
+}
+/* 遮罩里弹出来的菜单（录制设置的下拉、表格的右键菜单）：别的窗口里只靠阴影，这里会压在同色的面板、
+   任意画面上，补一圈外沿 */
+html[data-view='capture'] .cn-menu {
   box-shadow:
-    0 10px 30px rgba(0, 0, 0, 0.25),
-    0 0 0 0.5px rgba(0, 0, 0, 0.25);
+    inset 0 0 0 1px var(--cn-edge),
+    var(--cn-menu-shadow);
+}
+/* 悬停提示、提示条也一样：深色主题的是浅底，压在白底网页上就看不出是个气泡；浅色主题的压在黑画面上也是。
+   描一圈很淡的边，和屏幕右下角的提示窗口（ToastView）同一个写法 */
+html[data-view='capture'] :is(.cn-tooltip, .cn-toast) {
+  box-shadow:
+    0 0 0 0.5px color-mix(in srgb, var(--cn-label-on-inverse) 24%, transparent),
+    var(--cn-shadow-thumb);
+}
+/* 录制设置里的下拉撑满一格，比菜单最窄的 180 还宽：菜单跟着按钮一样宽，左右两边才对得齐 */
+html[data-view='capture'] .cn-select-menu {
+  min-width: max(120px, var(--radix-select-trigger-width));
 }
 .cap-panel__row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 10px;
 }
 .cap-panel__field {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   color: var(--cn-label-secondary);
 }
 .cap-panel__field input {
-  width: 64px;
-  height: 24px;
-  padding: 0 6px;
-  border-radius: 6px;
-  border: 0.5px solid var(--cn-separator, rgba(128, 128, 128, 0.35));
-  background: var(--cn-fill-tertiary);
+  width: 60px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--cn-radius-md);
+  border: 0;
+  background: var(--cn-control);
   color: var(--cn-label);
-  font: 400 12px/24px var(--cn-font-sans);
+  font: 400 13px/28px var(--cn-font-sans);
   font-variant-numeric: tabular-nums;
   outline: none;
   -moz-appearance: textfield;
@@ -303,41 +366,47 @@ html[data-view='capture'] #root {
   margin: 0;
 }
 .cap-panel__field input:focus {
-  border-color: var(--cn-accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--cn-accent) 30%, transparent);
+  background: var(--cn-bg-base);
+  box-shadow: inset 0 0 0 1.5px var(--cn-accent);
 }
+/* 比例是一排里选一个：平时只有字，选中的才有底 */
 .cap-panel__ratios {
-  gap: 4px;
+  gap: 2px;
 }
 .cap-panel__lock {
   color: var(--cn-accent);
-  margin-right: 2px;
+  margin-right: 4px;
+}
+/* 没锁比例时第一个是"自由"：往左让出自己的留白，字和上面的 X、下面的图标对齐成一条线 */
+.cap-panel__chip:first-child {
+  margin-left: -10px;
 }
 .cap-panel__chip {
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 6px;
-  color: var(--cn-label);
-  background: var(--cn-fill-tertiary);
-  font: 500 11.5px/22px var(--cn-font-sans);
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--cn-radius-md);
+  color: var(--cn-label-secondary);
+  font: 500 13px/28px var(--cn-font-sans);
 }
 .cap-panel__chip:hover {
   background: var(--cn-bg-hover);
+  color: var(--cn-label);
 }
 .cap-panel__chip--active,
 .cap-panel__chip--active:hover {
   background: var(--cn-accent-subtle);
-  color: var(--cn-accent);
+  color: var(--cn-accent-on-subtle);
 }
 .cap-panel__last {
   display: flex;
   align-items: center;
-  gap: 6px;
-  height: 26px;
+  gap: 8px;
+  height: 28px;
+  margin: 0 -8px;
   padding: 0 8px;
-  border-radius: 7px;
+  border-radius: var(--cn-radius-md);
   color: var(--cn-label);
-  font: 400 12px/26px var(--cn-font-sans);
+  font: 400 13px/28px var(--cn-font-sans);
 }
 .cap-panel__last:hover:not(:disabled) {
   background: var(--cn-bg-hover);
@@ -350,12 +419,12 @@ html[data-view='capture'] #root {
   color: var(--cn-label-secondary);
 }
 
-/* 识别出来的二维码 / 条码：码上一个框，旁边一张结果卡片 */
+/* 识别出来的二维码 / 条码：码上一个框，旁边一张结果卡片。框外面一圈白，压在深色画面上也看得见 */
 .cap-code-box {
   position: absolute;
   border: 2px solid var(--cn-accent);
-  border-radius: 6px;
-  box-shadow: 0 0 12px color-mix(in srgb, var(--cn-accent) 60%, transparent);
+  border-radius: var(--cn-radius-sm);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7);
   pointer-events: none;
 }
 /* 自动识别出来的码：码中间一个小圆图标 */
@@ -367,11 +436,11 @@ html[data-view='capture'] #root {
   height: 26px;
   margin: -13px 0 0 -13px;
   border-radius: 50%;
-  color: #fff;
-  background: var(--cn-accent);
+  color: var(--cn-label-on-accent);
+  background: var(--cn-accent-solid);
   box-shadow:
-    0 0 0 2px rgba(255, 255, 255, 0.9),
-    0 2px 8px rgba(0, 0, 0, 0.35);
+    0 0 0 2px #fff,
+    0 2px 8px rgba(16, 17, 20, 0.3);
   cursor: pointer;
   transition: transform 120ms ease;
   animation: cap-badge-in 160ms ease-out;
@@ -386,14 +455,13 @@ html[data-view='capture'] #root {
     transform: scale(0.6);
   }
 }
-.cap-codes--float {
-  width: 280px;
-  padding: 6px;
-}
 /* 原位显示的表格 / 公式：正好盖在选区上（坐标是选区里的 CSS 像素） */
 .cap-inplace {
   position: absolute;
   overflow: hidden;
+  /* 字要和底下的原图对齐，怎么折行不跟界面语言走（韩文界面按词换行，见 base.css） */
+  word-break: normal;
+  overflow-wrap: normal;
   cursor: text;
   user-select: text;
   -webkit-user-select: text;
@@ -491,21 +559,18 @@ html[data-view='capture'] #root {
   display: block;
   width: 100%;
   height: 100%;
-  border-radius: 4px;
+  border-radius: var(--cn-radius-xs);
+  /* 阴影用小的那一档：原图就摆在选区旁边 12px，大阴影会晕进选区、把结果那一侧压暗 */
   box-shadow:
-    0 0 0 1px rgba(0, 0, 0, 0.18),
-    0 6px 20px rgba(0, 0, 0, 0.28);
+    0 0 0 1px rgba(16, 17, 20, 0.18),
+    var(--cn-shadow-thumb);
 }
 /* 标签放在图的上面（图外），不挡原图的内容 */
 .cap-original__tag {
   position: absolute;
   left: 0;
-  bottom: calc(100% + 4px);
-  padding: 1px 6px;
-  border-radius: 4px;
-  font: 500 11px/16px var(--cn-font-sans);
-  color: #fff;
-  background: rgba(0, 0, 0, 0.45);
+  bottom: calc(100% + 6px);
+  padding: 3px 7px;
 }
 /* AI 认出的表格和原位的格子对不上时：自己画一张表铺满原来的范围（底色、线、字色按原图取） */
 .cap-inplace--plain .cap-inplace__cell {
@@ -535,27 +600,29 @@ html[data-view='capture'] #root {
   top: 0;
   display: flex;
   align-items: stretch;
-  padding: 4px;
-  border-radius: var(--cn-radius-lg);
+  padding: 5px;
   animation: cn-fade-in 140ms var(--cn-ease-out);
 }
 .cap-latex textarea {
   flex: 1;
-  min-height: 30px;
+  min-height: 32px;
   max-height: 160px;
-  padding: 6px 8px;
+  padding: 6px 9px;
   border: 0;
-  border-radius: 7px;
+  border-radius: calc(var(--cn-radius-card) - 5px);
   resize: none;
-  font: 13px/1.5 'Cascadia Mono', Consolas, ui-monospace, Menlo, monospace;
+  font: 13px/1.5 var(--cn-font-mono);
   color: var(--cn-label);
   background: transparent;
   outline: none;
   user-select: text;
   -webkit-user-select: text;
 }
+.cap-latex textarea::placeholder {
+  color: var(--cn-label-secondary);
+}
 .cap-latex[data-invalid] textarea {
-  color: var(--cn-red, #ff3b30);
+  color: var(--cn-red);
 }
 .cap-inplace__math {
   max-width: 100%;
@@ -575,47 +642,49 @@ html[data-view='capture'] #root {
   max-height: 60vh;
   overflow: auto;
   padding: 8px;
-  border-radius: 12px;
-  font: 400 12px/1.4 var(--cn-font-sans);
+  font: 400 13px/18px var(--cn-font-sans);
   color: var(--cn-label);
-  box-shadow:
-    0 10px 30px rgba(0, 0, 0, 0.25),
-    0 0 0 0.5px rgba(0, 0, 0, 0.25);
+}
+/* 压在放大镜上面：鼠标移到卡片的按钮上时，放大镜跟着鼠标，正好把按钮挡住 */
+.cap-codes--float {
+  z-index: 1;
+  width: 280px;
 }
 .cap-codes__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 2px 6px 4px;
-  color: var(--cn-label-secondary);
-  font-weight: 500;
+  padding: 0 0 0 8px;
+  font-weight: 600;
 }
 .cap-codes__icon {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--cn-radius-md);
   color: var(--cn-label-secondary);
+}
+.cap-codes__icon svg {
+  stroke-width: 2;
 }
 .cap-codes__icon:hover {
   background: var(--cn-bg-hover);
+  color: var(--cn-label);
 }
+/* 一个码一段，靠留白分开，不再一块块灰底 */
 .cap-codes__item {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 8px;
-  border-radius: 8px;
-  background: var(--cn-fill-tertiary);
+  gap: 2px;
+  padding: 6px 8px 4px;
 }
 .cap-codes__item + .cap-codes__item {
-  margin-top: 6px;
+  margin-top: 8px;
 }
 .cap-codes__kind {
-  font: 600 10.5px/1 var(--cn-font-sans);
-  color: var(--cn-accent);
-  letter-spacing: 0.02em;
+  font: var(--cn-text-footnote);
+  color: var(--cn-label-secondary);
 }
 .cap-codes__text {
   word-break: break-all;
@@ -628,25 +697,33 @@ html[data-view='capture'] #root {
 }
 .cap-codes__actions {
   display: flex;
-  gap: 4px;
+  gap: 6px;
+  margin-top: 6px;
 }
 .cap-codes__btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--cn-radius-control);
+  background: var(--cn-control);
   color: var(--cn-label);
-  font: 500 11.5px/24px var(--cn-font-sans);
+  font: 500 13px/28px var(--cn-font-sans);
+}
+.cap-codes__btn svg {
+  stroke-width: 2;
 }
 .cap-codes__btn:hover {
-  background: var(--cn-bg-hover);
+  background: var(--cn-control-hover);
 }
 
 /* 自由选区：外接矩形里轮廓外的压暗 + 轮廓线 */
 .cap-shape {
   position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   overflow: visible;
   pointer-events: none;
 }
@@ -675,6 +752,118 @@ html[data-view='capture'] #root {
   top: 0;
 }
 
+/* 工具条和跟着它的几条。平时这一层不参与排版（里面各自定位） */
+.cap-bars {
+  display: contents;
+}
+/* 拼图时画新框、拖框：都让开。只变透明、点不到，不卸掉 */
+.cap-bars > :is(.an-toolbar, .an-subtoolbar, .an-groupbar) {
+  transition: opacity 120ms var(--cn-ease-out);
+}
+.cap-bars[data-away] > :is(.an-toolbar, .an-subtoolbar, .an-groupbar) {
+  opacity: 0;
+  pointer-events: none;
+}
+/* 拼图时工具条固定在屏幕底下，提示条也在底下：抬到两条上面去，不然压住「完成」 */
+html[data-view='capture']:has(.cap-bars[data-docked]) .cn-toaster {
+  bottom: 128px;
+}
+/* 选区靠近屏幕底边时工具条正好落在提示条那块（geometry.ts 的 overToast）：也抬上去，抬到它和二级条都压不着的高度 */
+html[data-view='capture']:has([data-low]) .cn-toaster {
+  bottom: 212px;
+}
+/* 进出拼图的那一下：从选区旁边滑到屏幕底下（或者滑回来） */
+.cap-bars > .an-toolbar[data-glide] {
+  transition:
+    transform 240ms var(--cn-ease-out),
+    opacity 120ms var(--cn-ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  .cap-bars > .an-toolbar[data-glide] {
+    transition: none;
+  }
+}
+
+/*
+ * 多选框拼图（CollageUI.tsx）
+ */
+/* 拼出来的图到哪里为止：四条细虚线，黑白相间，深色浅色画面上都看得见 */
+.cap-box-edge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.cap-box-edge span {
+  position: absolute;
+  left: 0;
+  top: 0;
+  will-change: transform;
+}
+.cap-box-edge span[data-dir='h'] {
+  height: 1px;
+  background: repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.85) 0 4px, rgba(16, 17, 20, 0.5) 4px 8px);
+}
+.cap-box-edge span[data-dir='v'] {
+  width: 1px;
+  background: repeating-linear-gradient(180deg, rgba(255, 255, 255, 0.85) 0 4px, rgba(16, 17, 20, 0.5) 4px 8px);
+}
+/* 单击会加进来的窗口：不管选区框设成什么线型，这里都是虚线 */
+.cap-candidate {
+  --cap-frame-style: dashed;
+}
+/* 拼图条：和标注的二级条同一套样子（an-subtoolbar），只多几段文字 */
+.cap-collage {
+  animation: cn-fade-in 140ms var(--cn-ease-out);
+}
+.cap-collage__info {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px 0 10px;
+  color: var(--cn-label-secondary);
+  font: 400 13px/30px var(--cn-font-sans);
+  white-space: nowrap;
+}
+.cap-collage__info b {
+  color: var(--cn-label);
+  font-weight: 500;
+}
+.cap-collage__label {
+  padding: 0 4px;
+  color: var(--cn-label-secondary);
+  font: 400 13px/30px var(--cn-font-sans);
+  white-space: nowrap;
+}
+/* 透明：小方格 */
+.an-color--clear {
+  background: repeating-conic-gradient(#c9ccd3 0 25%, #fff 0 50%) 0 0 / 9px 9px;
+}
+/* 尺寸标签上的叉：去掉这个框 */
+.cap-size__x {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  margin: 0 -4px 0 4px;
+  border-radius: 5px;
+  color: rgba(255, 255, 255, 0.8);
+  vertical-align: top;
+}
+/* 标签只有 22 高，叉点得到的范围放大到整个标签那么高、再往外伸一点 */
+.cap-size__x::after {
+  content: '';
+  position: absolute;
+  inset: -6px -5px -6px -4px;
+}
+.cap-size__x:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.2);
+}
+
 /* 上下都放不下时工具条进到选区里面：加一层更不透明的底，免得和截图内容糊在一起 */
 .cap-toolbar--inside {
   background: var(--cn-glass-bg-chrome);
@@ -683,10 +872,12 @@ html[data-view='capture'] #root {
 /* 磨砂玻璃工具条：底图是冻结画面缩小模糊后的图（CaptureView 的 glassOf），整屏大小铺开、按工具条自己的位置
    （--gx / --gy，和它的 translate 一样）往回挪，露出来的正好是它底下那块画面。纯页面画的，拖动时每一帧都在。
    录制的工具条、录制栏、移动把手也一样：录制时露出来的是真实桌面、底图是开始截图时的画面，
-   工具条大多在选区外面，那里一般不怎么变，模糊之后看不出差别 */
+   工具条大多在选区外面，那里一般不怎么变，模糊之后看不出差别。
+   底图上罩的那层颜色和剪贴板面板的玻璃一样浓（浅色 62%、深色 68%）：以前只有四分之一，浅色主题截深色的
+   编辑器、深色主题截白底网页时，图标和底糊成一片 */
 .cap-root[data-toolbar-style='frosted'][data-glass-ready] :is(.an-toolbar, .an-subtoolbar, .an-groupbar, .rec-move) {
   background-image:
-    linear-gradient(color-mix(in srgb, var(--cn-glass-bg-thin) 55%, transparent), color-mix(in srgb, var(--cn-glass-bg-thin) 55%, transparent)),
+    linear-gradient(var(--cn-glass-bg), var(--cn-glass-bg)),
     var(--cap-glass);
   background-size:
     auto,
@@ -698,13 +889,20 @@ html[data-view='capture'] #root {
   backdrop-filter: none;
 }
 
+/* 半透明、磨砂的条底下什么颜色都可能有：灰字改成接近正文的深浅，深色主题里选中的按钮改成蓝底白字，
+   不然压在反色的画面上对比度不到 4.5。只改条上的这几样，录制栏的弹层是实底的，照常 */
+.cap-root:not(.an-flat) :is(.rec-time:not(.is-warn), .rec-swatches__icon, .an-range__value, .an-hint) {
+  color: color-mix(in srgb, var(--cn-label) 92%, transparent);
+}
+[data-theme='dark'] .cap-root:not(.an-flat) :is(.an-btn--active, .an-size--active, .an-choice--active, .an-groupbar__item--active, .an-groupbar__item--hint, .rec-format--on) {
+  --cn-accent-subtle: color-mix(in srgb, var(--cn-accent-solid) 55%, transparent);
+  --cn-accent-on-subtle: #fff;
+  --cn-accent: #fff;
+}
+
 .cap-intent {
-  padding: 4px 10px;
-  border-radius: var(--cn-radius-sm);
-  font: var(--cn-text-callout);
-  color: var(--cn-label);
+  padding: 3px 9px;
   pointer-events: none;
-  white-space: nowrap;
 }
 
 /* ── 放大镜 ── */
@@ -712,31 +910,34 @@ html[data-view='capture'] #root {
   position: absolute;
   left: 0;
   top: 0;
-  width: 120px;
+  /* 和 Magnifier.tsx 的 WIDTH 是同一个数 */
+  width: 174px;
   /* 自己一层：跟着鼠标挪位置时不用重画 */
   will-change: transform;
   pointer-events: none;
-  border-radius: var(--cn-radius-md);
+  border-radius: var(--cn-radius-card);
   overflow: hidden;
-  background: rgba(28, 28, 30, 0.92);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35), 0 0 0 0.5px rgba(255, 255, 255, 0.18);
+  /* 两个主题都是深底：旁边是放大的像素，亮底会干扰看颜色。外面一圈浅边，压在黑色画面上也分得清 */
+  background: rgba(16, 17, 20, 0.92);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.22),
+    0 8px 24px rgba(16, 17, 20, 0.3);
 }
 .cap-magnifier__view {
   position: relative;
-  width: 120px;
   height: 120px;
   overflow: hidden;
 }
 .cap-magnifier__view canvas {
-  width: 120px;
-  height: 120px;
+  width: 100%;
+  height: 100%;
   image-rendering: pixelated;
   display: block;
 }
 .cap-magnifier__h,
 .cap-magnifier__v {
   position: absolute;
-  background: rgba(0, 122, 255, 0.28);
+  background: color-mix(in srgb, var(--cn-accent) 30%, transparent);
 }
 .cap-magnifier__h {
   left: 0;
@@ -748,29 +949,35 @@ html[data-view='capture'] #root {
 }
 .cap-magnifier__px {
   position: absolute;
-  box-shadow: 0 0 0 1px #007aff;
+  /* 蓝框里再垫一圈白：放大的正好是蓝色画面时也看得见中心在哪 */
+  box-shadow:
+    0 0 0 1px #fff,
+    0 0 0 2px var(--cn-accent);
 }
 .cap-magnifier__info {
-  padding: 5px 8px 6px;
-  font: 500 11px/16px var(--cn-font-sans);
-  color: rgba(255, 255, 255, 0.92);
+  padding: 4px 8px;
+  font: 500 12px/16px var(--cn-font-sans);
+  white-space: nowrap;
+  color: #fff;
 }
 .cap-magnifier__color {
   display: flex;
   align-items: center;
   gap: 6px;
 }
+/* 日文一行放不下，折成两行（放大镜多高是量出来的，折几行都不会伸出屏幕）。
+   keep-all：只在空格处折，不把"格式"拆开 */
 .cap-magnifier__keys {
-  font-size: 9.5px;
-  letter-spacing: -0.3px;
-  white-space: nowrap;
-  color: rgba(255, 255, 255, 0.6);
+  font-weight: 400;
+  white-space: normal;
+  word-break: keep-all;
+  color: rgba(255, 255, 255, 0.78);
 }
 .cap-magnifier__color span {
   width: 12px;
   height: 12px;
-  border-radius: 3px;
-  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.5);
+  border-radius: var(--cn-radius-xs);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.4);
 }
 
 /* ── 长截图 ── */
@@ -795,22 +1002,31 @@ html[data-view='capture'] #root {
   position: absolute;
   left: 0;
   top: 0;
+  /* 选区贴着屏幕边、剩的地方太窄时还是会碰到预览：条压在预览上面，取消、完成才点得到 */
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: var(--cn-space-2);
-  height: 44px;
-  padding: 0 6px 0 14px;
-  border-radius: var(--cn-radius-xl);
+  /* 平时一行 44 高；最宽多少由页面给（LongshotUI 的 barRoom），长的提示折成两行 */
+  min-height: 44px;
+  padding: 6px 6px 6px 14px;
   font: var(--cn-text-body);
   color: var(--cn-label);
-  white-space: nowrap;
   transition: background-color var(--cn-duration-normal);
 }
-.ls-bar--warn {
-  background: color-mix(in srgb, var(--cn-warning) 88%, transparent);
-  color: #fff;
+.ls-bar > svg {
+  flex: none;
+  stroke-width: 2;
+  color: var(--cn-label-secondary);
 }
-.ls-bar--ok svg:first-child {
+/* 没拼上、滚不动这些：整条换成淡红底。用户这时盯着正在滚的页面，只换图标颜色注意不到 */
+.ls-bar--warn.cn-glass {
+  background: color-mix(in srgb, var(--cn-red) 12%, var(--cn-bg-elevated));
+}
+.ls-bar--warn > svg {
+  color: var(--cn-red);
+}
+.ls-bar--ok > svg {
   color: var(--cn-accent);
 }
 .ls-bar__msg {
@@ -818,38 +1034,60 @@ html[data-view='capture'] #root {
 }
 .ls-bar__actions {
   display: flex;
+  flex: none;
+  white-space: nowrap;
   gap: 4px;
 }
 .ls-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: var(--cn-radius-md);
-  font: 500 12px/1 var(--cn-font-sans);
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: calc(var(--cn-radius-card) - 6px);
+  font: 500 13px/1 var(--cn-font-sans);
   color: inherit;
-  background: var(--cn-fill-quaternary);
+  background: var(--cn-control);
   transition: background-color var(--cn-duration-fast);
 }
+.ls-btn svg {
+  stroke-width: 2;
+}
 .ls-btn:hover:not(:disabled) {
-  background: var(--cn-fill-tertiary);
+  background: var(--cn-control-hover);
+}
+/* 提示条变成淡红底时，灰按钮叠上去发脏，换成半透明的 */
+.ls-bar--warn .ls-btn:not(.ls-btn--primary, .ls-btn--on) {
+  background: color-mix(in srgb, var(--cn-label) 7%, transparent);
+}
+.ls-bar--warn .ls-btn:not(.ls-btn--primary, .ls-btn--on):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--cn-label) 12%, transparent);
 }
 .ls-btn:disabled {
   opacity: 0.4;
 }
 .ls-btn kbd {
-  font: 500 10px/1 var(--cn-font-sans);
-  opacity: 0.6;
+  font: 500 12px/1 var(--cn-font-sans);
+  color: var(--cn-label-secondary);
 }
-.ls-btn--primary,
+.ls-bar--warn .ls-btn kbd {
+  color: inherit;
+}
+.ls-btn--primary {
+  padding: 0 14px 0 12px;
+  border-radius: var(--cn-radius-full);
+  font-weight: 600;
+  background: var(--cn-accent-solid);
+  color: var(--cn-label-on-accent);
+}
 .ls-btn--primary:hover:not(:disabled) {
-  background: var(--cn-accent);
-  color: #fff;
+  background: var(--cn-accent-solid-hover);
 }
-/* 自动滚动进行中：按钮带主色描边，一眼看出现在是自动在滚 */
-.ls-btn--on {
-  box-shadow: inset 0 0 0 1.5px var(--cn-accent);
+/* 自动滚动进行中：淡主色底，和工具条上选中的按钮一样，一眼看出现在是自动在滚 */
+.ls-btn--on,
+.ls-btn--on:hover:not(:disabled) {
+  background: var(--cn-accent-subtle);
+  color: var(--cn-accent-on-subtle);
 }
 .ls-preview {
   position: absolute;
@@ -857,9 +1095,7 @@ html[data-view='capture'] #root {
   flex-direction: column;
   gap: 0;
   padding: 6px 6px 0;
-  border-radius: var(--cn-radius-lg);
   overflow: hidden;
-  box-shadow: var(--cn-shadow-lg), 0 0 0 0.5px var(--cn-separator);
   /* 换到选区另一边时平滑地挪过去；大小是逐帧跟手变的（见 LongshotUI 的 useChase），不加过渡 */
   transition: left 280ms cubic-bezier(0.22, 1, 0.36, 1);
   animation: ls-preview-in 320ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -874,10 +1110,17 @@ html[data-view='capture'] #root {
   position: relative;
   flex: none;
   overflow: hidden;
-  border-radius: var(--cn-radius-sm);
-  /* 图的边上一圈细线：浅色网页的截图和毛玻璃底分得开 */
-  box-shadow: inset 0 0 0 0.5px var(--cn-separator);
-  background: var(--cn-fill-quaternary);
+  border-radius: calc(var(--cn-radius-card) - 6px);
+  background: var(--cn-control);
+}
+/* 图的边上一圈细线：浅色网页的截图和白底分得开。画在图的上面，写成 box-shadow 会被图盖住 */
+.ls-preview__img::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--cn-edge);
+  pointer-events: none;
 }
 /* 整张虚拟长图；显示长度没追上时往上长的要整体上移，把顶上没追上的那截藏起来 */
 .ls-preview__track {
@@ -902,7 +1145,6 @@ html[data-view='capture'] #root {
   height: 2px;
   margin-top: -1px;
   background: var(--cn-accent);
-  box-shadow: 0 0 6px var(--cn-accent);
 }
 .ls-preview__meta {
   height: 28px;
@@ -920,8 +1162,11 @@ html[data-view='capture'] #root {
 .cap-compare {
   position: absolute;
   pointer-events: none;
-  border-radius: var(--cn-radius-md);
-  box-shadow: var(--cn-shadow-lg), 0 0 0 0.5px var(--cn-separator);
+  border-radius: var(--cn-radius-xs);
+  /* 外沿和小阴影，理由同 .cap-original；两个主题一样：图是照原样画的，不跟主题变 */
+  box-shadow:
+    0 0 0 1px rgba(16, 17, 20, 0.18),
+    var(--cn-shadow-thumb);
   animation: cap-compare-in 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 @keyframes cap-compare-in {
@@ -936,12 +1181,13 @@ html[data-view='capture'] #root {
   position: absolute;
   left: 0;
   top: 0;
+  /* 选区贴着屏幕右边时别被右边剩的那点宽度挤成竖排 */
+  width: max-content;
   display: flex;
   align-items: center;
   gap: 2px;
   height: 34px;
   padding: 3px;
-  border-radius: var(--cn-radius-lg);
   user-select: none;
   /* 位置写在 transform 上，入场只动 translate / scale 这两个独立属性，不会互相覆盖 */
   animation: cap-trbar-in 420ms cubic-bezier(0.22, 1, 0.36, 1) 260ms both;
@@ -956,23 +1202,30 @@ html[data-view='capture'] #root {
 .cap-trbar button {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   height: 28px;
-  padding: 0 9px;
+  min-width: 28px;
+  padding: 0 8px;
   border: none;
-  border-radius: 7px;
+  border-radius: calc(var(--cn-radius-card) - 4px);
   background: transparent;
-  color: var(--cn-label-secondary);
-  font: 500 12px/1 var(--cn-font-sans);
+  color: var(--cn-label);
+  font: 500 13px/1 var(--cn-font-sans);
   cursor: pointer;
+}
+.cap-trbar button svg {
+  stroke-width: 2;
+}
+.cap-trbar button:focus-visible {
+  outline-offset: -2px;
 }
 .cap-trbar button:hover {
   background: var(--cn-bg-hover);
-  color: var(--cn-label);
 }
-.cap-trbar button.is-on {
-  background: var(--cn-accent);
-  color: var(--cn-label-on-accent);
+.cap-trbar button.is-on,
+.cap-trbar button.is-on:hover {
+  background: var(--cn-accent-subtle);
+  color: var(--cn-accent-on-subtle);
 }
 .cap-trbar button:disabled {
   opacity: 0.4;
@@ -980,7 +1233,6 @@ html[data-view='capture'] #root {
 }
 .cap-trbar button:disabled:hover {
   background: transparent;
-  color: var(--cn-label-secondary);
 }
 /* 表格 / 公式的条：认好之后马上出来（翻译那条要等译文显现到一半） */
 .cap-trbar--structured {
@@ -994,70 +1246,31 @@ html[data-view='capture'] #root {
 }
 /* 认出了几张表 / 几个公式 */
 .cap-trbar__count {
-  padding: 0 6px 0 4px;
-  color: var(--cn-label-tertiary);
-  font: 500 12px/1 var(--cn-font-sans);
+  padding: 0 6px 0 8px;
+  color: var(--cn-label-secondary);
+  font: 400 13px/1 var(--cn-font-sans);
   white-space: nowrap;
 }
 .cap-trbar__sep {
-  width: 0.5px;
-  height: 18px;
+  width: 1px;
+  height: 16px;
   margin: 0 4px;
-  background: var(--cn-separator);
+  background: var(--cn-edge);
 }
 
-/* ── GIF 录制 ── */
+/* ── 录制 ── */
+/* 选区外面一圈红框：正在录。外面再一圈淡白，压在红色、深色画面上也看得见 */
 .gif-frame {
   position: absolute;
-  border: 2px solid #ff3b30;
+  border: 2px solid var(--cn-red);
   border-radius: 3px;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.35), 0 0 18px rgba(255, 59, 48, 0.35);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.45);
   pointer-events: none;
-}
-.gif-bar {
-  position: absolute;
-  left: 0;
-  top: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 44px;
-  padding: 0 6px 0 14px;
-  border-radius: var(--cn-radius-xl);
-  font: var(--cn-text-body);
-  color: var(--cn-label);
-  white-space: nowrap;
-}
-.gif-bar__dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: #ff3b30;
-  box-shadow: 0 0 0 3px rgba(255, 59, 48, 0.25);
-  animation: gif-pulse 1.2s ease-in-out infinite;
 }
 @keyframes gif-pulse {
   50% {
     opacity: 0.35;
   }
-}
-.gif-bar__label {
-  color: var(--cn-label-secondary);
-}
-.gif-bar__time {
-  min-width: 92px;
-  font: 600 14px/1 var(--cn-font-sans);
-}
-.gif-bar__time small {
-  font-weight: 400;
-  color: var(--cn-label-tertiary);
-}
-.gif-bar__time.is-warn {
-  color: #ff3b30;
-}
-.gif-bar__actions {
-  display: flex;
-  gap: 4px;
 }
 
 /* 截图原位翻译的加载和显现（CaptureView 的 TranslateLoading），一道光贯穿始终：
@@ -1212,25 +1425,45 @@ html[data-view='capture'] #root {
 .rec-toolbar--autohide:hover {
   opacity: 1;
 }
-/* 开始：主色……录制用红色的圆点 */
+/* 开始 / 停止：红色实底的胶囊，和截图工具条的完成按钮一样大，这一条里只有它是大块颜色。
+   两个类名：annotate.css 比这里后加载，单个类名盖不过 .an-btn（下面 .an-toolbar.rec-bar 这些也是） */
+.an-btn.rec-btn--start,
+.an-btn.rec-btn--stop {
+  width: 46px;
+  margin: 0 4px 0 2px;
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-red-solid);
+  color: #fff;
+}
+.an-btn.rec-btn--start:hover:not(:disabled),
+.an-btn.rec-btn--stop:hover:not(:disabled) {
+  background: var(--cn-red-solid-hover);
+}
+.an-btn.rec-btn--start:focus-visible,
+.an-btn.rec-btn--stop:focus-visible {
+  outline-offset: 2px;
+}
 .rec-btn--start .rec-dot {
-  width: 16px;
-  height: 16px;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
-  background: var(--cn-red, #ff3b30);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--cn-red, #ff3b30) 22%, transparent);
-  transition: transform 120ms var(--cn-ease-out);
+  background: #fff;
 }
-.rec-btn--start:hover .rec-dot {
-  transform: scale(1.12);
+/* 图标右边写着快捷键：跟着字变宽。没设快捷键时还是上面那个 46 宽 */
+.an-btn.rec-btn--keyed {
+  display: inline-flex;
+  align-items: center;
+  width: auto;
+  gap: 7px;
+  padding: 0 13px;
 }
-.rec-btn--stop {
-  color: var(--cn-red, #ff3b30);
+.rec-btn__key {
+  font: 600 12px/1 var(--cn-font-sans);
 }
 .rec-time {
-  min-width: 64px;
+  min-width: 72px;
   padding: 0 6px;
-  font: 500 13px/1 var(--cn-font-sans);
+  font: 500 14px/1 var(--cn-font-sans);
   color: var(--cn-label-secondary);
   text-align: center;
 }
@@ -1240,18 +1473,19 @@ html[data-view='capture'] #root {
 .rec-time--live::before {
   content: '';
   display: inline-block;
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   margin-right: 6px;
   vertical-align: 1px;
   border-radius: 50%;
-  background: var(--cn-red, #ff3b30);
+  background: var(--cn-red);
   animation: gif-pulse 1.2s ease-in-out infinite;
 }
 .rec-time.is-warn {
-  color: var(--cn-red, #ff3b30);
+  color: var(--cn-red);
 }
-.rec-bar {
+/* 录制栏：比上面的主工具条矮一点，和截图的二级工具条一样高 */
+.an-toolbar.rec-bar {
   height: 40px;
   padding: 3px 5px;
   overflow: visible;
@@ -1260,191 +1494,280 @@ html[data-view='capture'] #root {
   position: relative;
   display: inline-flex;
 }
-.rec-btn--text {
+.an-btn.rec-btn--text {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   width: auto;
-  gap: 3px;
-  padding: 0 7px;
-  font: 500 12px/1 var(--cn-font-sans);
+  gap: 4px;
+  padding: 0 8px;
+  font: 500 13px/1 var(--cn-font-sans);
 }
 .rec-formats {
   display: inline-flex;
   gap: 2px;
 }
+/* 和旁边的图标按钮一样高，选中的底块才对得齐 */
 .rec-format {
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 7px;
-  font: 600 11.5px/1 var(--cn-font-sans);
-  letter-spacing: 0.02em;
-  color: var(--cn-label-secondary);
+  height: 34px;
+  padding: 0 10px;
+  border-radius: calc(var(--cn-radius-card) - 5px);
+  font: 500 13px/1 var(--cn-font-sans);
+  color: var(--cn-label);
+  white-space: nowrap;
+  transition: background-color var(--cn-duration-fast);
 }
 .rec-format:hover:not(:disabled) {
   background: var(--cn-bg-hover);
-  color: var(--cn-label);
 }
 .rec-format--on,
 .rec-format--on:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--cn-accent) 18%, transparent);
-  color: var(--cn-accent);
+  background: var(--cn-accent-subtle);
+  color: var(--cn-accent-on-subtle);
+}
+.rec-format:focus-visible {
+  outline-offset: -2px;
 }
 .rec-format:disabled {
   opacity: 0.35;
 }
+/* 色点：和标注工具的颜色一样是圆的。中心距 22，选中那一圈（3.5）不碰到旁边的 */
 .rec-swatches {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 0 2px;
+  gap: 6px;
+  padding: 0 4px 0 0;
 }
 .rec-swatches__icon {
   display: grid;
   place-items: center;
-  width: 22px;
+  width: 28px;
+  margin-right: -2px;
   color: var(--cn-label-secondary);
 }
+.rec-swatches__icon svg {
+  stroke-width: 1.75;
+}
 .rec-swatch {
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18);
+  position: relative;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--cn-edge);
   transition: transform 100ms var(--cn-ease-out);
+}
+/* 色点只有 16，点得到的范围放大到整条的高度、左右到相邻两个的正中间 */
+.rec-swatch::after {
+  content: '';
+  position: absolute;
+  inset: -9px -3px;
 }
 .rec-swatch:hover {
   transform: scale(1.12);
 }
-/* "不画"：斜杠格子 */
+/* 选中的已经有一圈主色了，焦点框再往外挪，两圈才分得开 */
+.rec-swatch--on:focus-visible {
+  outline-offset: 4px;
+}
+/* "不画"：中间一道斜杠。用灰的，红色在录制栏里只留给"正在录" */
 .rec-swatch--none {
-  background: linear-gradient(to top right, transparent calc(50% - 1px), #ff3b30 calc(50% - 1px), #ff3b30 calc(50% + 1px), transparent calc(50% + 1px)), var(--cn-fill-tertiary);
+  background: linear-gradient(to top right, transparent calc(50% - 1px), var(--cn-label-secondary) calc(50% - 1px), var(--cn-label-secondary) calc(50% + 1px), transparent calc(50% + 1px)), var(--cn-control);
 }
 .rec-swatch--on {
   box-shadow:
-    0 0 0 2px var(--cn-bg-elevated, #fff),
+    inset 0 0 0 1px var(--cn-edge),
+    0 0 0 2px var(--cn-bg-elevated),
     0 0 0 3.5px var(--cn-accent);
 }
-/* 录制栏的弹层：从按钮下面（或上面）弹出来 */
+/* 录制栏的弹层：从按钮下面（或上面）弹出来。
+   宽度写 max-content：它的包含块只有按钮那么宽，不写的话会被压到最窄、说明文字一行只剩几个字。
+
+   往哪边弹由页面定：量出弹层有多高，再看上下哪边放得下（RecordUI 的 popUp，geometry.ts 的 popsUp），往上弹时
+   录制栏带 rec-bar--up。这里只管封顶：上下都放不下时，页面挑的是宽敞的那边，按那边的高度在里面滚动
+
+   离录制栏 6，和录制栏离工具条一样：翻到工具条那边时下沿正好和工具条对齐、整条盖住，
+   留 10 的话底下会露出一线工具条的红按钮 */
 .rec-pop {
+  --pop-x: -50%;
+  --room-below: calc(100vh - var(--gy, 0px) - 54px);
+  --room-above: calc(var(--gy, 0px) - 14px);
   position: absolute;
-  top: calc(100% + 10px);
+  /* 是相对按钮（34 高）算的，录制栏上下还各有 3 的留白：9 - 3 = 离录制栏 6 */
+  top: calc(100% + 9px);
   left: 50%;
   z-index: 5;
+  width: max-content;
   min-width: 200px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  transform: translateX(-50%);
+  max-width: 280px;
+  max-height: max(var(--room-below), var(--room-above));
+  padding: 10px 14px;
+  overflow-y: auto;
+  border-radius: var(--cn-radius-card);
+  transform: translateX(var(--pop-x));
   background: var(--cn-bg-elevated);
   color: var(--cn-label);
   box-shadow:
-    0 12px 32px rgba(0, 0, 0, 0.28),
-    0 0 0 0.5px var(--cn-separator);
-  font: 400 12.5px/1.4 var(--cn-font-sans);
+    inset 0 0 0 1px var(--cn-edge),
+    var(--cn-shadow-float);
+  font: var(--cn-text-body);
   white-space: normal;
   cursor: default;
   animation: cn-fade-in 140ms var(--cn-ease-out);
 }
 .rec-bar--up .rec-pop {
   top: auto;
-  bottom: calc(100% + 10px);
+  bottom: calc(100% + 9px);
 }
 .rec-pop--row {
   display: flex;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
+  max-width: none;
+  padding: 4px;
 }
 /* 大面板靠右对齐（按钮在录制栏最右边，居中会伸出屏幕） */
 .rec-pop--panel {
+  --pop-x: 0px;
   left: auto;
-  right: -6px;
+  right: -5px;
   width: 420px;
-  transform: none;
+  max-width: none;
+  padding: 16px;
 }
 .rec-pop--settings {
-  width: 460px;
+  width: 480px;
 }
 .rec-pop__title {
-  margin-bottom: 10px;
-  font: 600 13px/1 var(--cn-font-sans);
+  margin-bottom: 12px;
+  font: var(--cn-text-title-3);
 }
 .rec-pop__row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 5px 0;
+  min-height: 36px;
+  /* 英文的开关名会折成两行：上下留一点，不和下一行挤在一起 */
+  padding: 4px 0;
+  line-height: 18px;
 }
 .rec-pop__radio {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 0;
+  gap: 10px;
+  min-height: 32px;
+  cursor: pointer;
+}
+/* 日文折成两行时按词组断，不把"保存"拆到两行（WebView2 认；系统的 WebKit 还不认，照旧按字断） */
+.rec-pop__row > span:lang(ja) {
+  word-break: auto-phrase;
+}
+/* 单选圈自己画：系统的样子两个平台不一样，深色下还是白的 */
+.rec-pop__radio input {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  border-radius: 50%;
+  background: var(--cn-control);
+  box-shadow: inset 0 0 0 1.5px var(--cn-switch-off);
+  cursor: pointer;
+}
+.rec-pop__radio input:checked {
+  background: #fff;
+  box-shadow: inset 0 0 0 5.5px var(--cn-accent-solid);
 }
 .rec-pop__hint {
-  margin-top: 6px;
+  margin: 6px 0 2px;
   font: var(--cn-text-footnote);
-  color: var(--cn-label-tertiary);
+  color: var(--cn-label-secondary);
 }
 .rec-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 10px 16px;
+  gap: 12px 20px;
 }
 .rec-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
 }
 .rec-field__label {
-  font: 500 12px/1.2 var(--cn-font-sans);
+  font: var(--cn-text-footnote);
   color: var(--cn-label-secondary);
 }
 .rec-field__label em {
   font-style: normal;
-  color: var(--cn-label-tertiary);
 }
+/* 和下拉（cn-select-trigger）、普通输入框（cn-field）一样高、一样的底 */
 .rec-field__box {
   display: flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 7px;
-  background: var(--cn-fill-quaternary);
-  box-shadow: inset 0 0 0 0.5px var(--cn-separator);
+  gap: 8px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--cn-radius-control);
+  background: var(--cn-control);
+  transition: background-color var(--cn-duration-fast);
+}
+.rec-field__box:hover {
+  background: var(--cn-control-hover);
+}
+.rec-field__box:focus-within {
+  background: var(--cn-bg-base);
+  box-shadow:
+    0 0 0 3px var(--cn-accent-subtle),
+    inset 0 0 0 1px var(--cn-accent);
 }
 .rec-field__box input {
   flex: 1;
   min-width: 0;
+  /* 输入框自带 2px 的内边距，不去掉的话字比旁边下拉里的往右错一点 */
+  padding: 0;
   border: 0;
   outline: none;
   background: transparent;
   color: var(--cn-label);
-  font: 13px/1 var(--cn-font-sans);
+  font: var(--cn-text-body);
+}
+/* 色值显示成大写，和取色弹层、放大镜一样；只管看着，存的不变 */
+.rec-field__box .rec-field__hex {
+  text-transform: uppercase;
 }
 .rec-field__box em {
   font-style: normal;
-  color: var(--cn-label-tertiary);
+  color: var(--cn-label-secondary);
 }
 .rec-field__swatch {
+  flex: none;
   width: 16px;
   height: 16px;
-  border-radius: 4px;
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.2);
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--cn-edge);
 }
+/* 滑块撑满这一格、上下居中在 34 里，和旁边的下拉对齐 */
+.rec-field .cn-slider {
+  width: 100%;
+  height: 34px;
+}
+/* 几个开关：和上面的下拉靠留白分开，不画线 */
 .rec-switches {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 0 16px;
-  margin-top: 10px;
-  padding-top: 8px;
-  box-shadow: inset 0 0.5px 0 var(--cn-separator);
+  gap: 0 20px;
+  margin-top: 14px;
 }
+/* 三种底色上的样子。最左边是白的，靠外面一圈才和面板分得开（描在格子上面，写成内阴影会被格子盖住） */
 .rec-hl-preview {
   display: flex;
-  height: 30px;
-  border-radius: 7px;
+  height: 34px;
+  border-radius: var(--cn-radius-control);
   overflow: hidden;
+  outline: 1px solid var(--cn-edge);
+  outline-offset: -1px;
 }
 .rec-hl-preview i {
   flex: 1;
@@ -1456,7 +1779,7 @@ html[data-view='capture'] #root {
   height: 20px;
   border-radius: 50%;
 }
-/* 选区右下角外面的移动把手 */
+/* 选区右下角外面的移动把手：外沿、阴影和工具条一样 */
 .rec-move {
   position: absolute;
   z-index: 4;
@@ -1466,18 +1789,29 @@ html[data-view='capture'] #root {
   place-items: center;
   width: 28px;
   height: 28px;
-  border-radius: 50%;
   color: var(--cn-label);
   cursor: grab;
   touch-action: none;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
 }
-.an-flat .rec-move {
+.rec-move.cn-glass {
+  border: 0;
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 1px var(--cn-edge),
+    var(--cn-shadow-thumb);
+}
+.an-flat .rec-move.cn-glass {
   background: var(--cn-bg-elevated);
   backdrop-filter: none;
   box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.18),
-    0 0 0 0.5px var(--cn-separator);
+    inset 0 0 0 1px var(--cn-edge),
+    var(--cn-shadow-thumb);
+}
+.an-flat .rec-move::before {
+  display: none;
+}
+.rec-move:hover {
+  color: var(--cn-accent);
 }
 .rec-move--dragging {
   cursor: grabbing;
@@ -1494,17 +1828,15 @@ html[data-view='capture'] #root {
 .rec-hint {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 11px;
-  background: rgba(0, 0, 0, 0.55);
-  color: #fff;
-  font: 500 11px/1 var(--cn-font-sans);
-  backdrop-filter: blur(8px);
+  gap: 5px;
+  padding: 3px 8px;
 }
+.rec-hint svg {
+  stroke-width: 2;
+}
+/* 关着的：字淡一些，不能连底一起变淡，不然白底网页上看不清 */
 .rec-hint--off {
-  opacity: 0.55;
+  color: rgba(255, 255, 255, 0.86);
 }
 /* 摄像头画面的位置框：虚线、能拖 */
 .rec-camera {
@@ -1520,7 +1852,7 @@ html[data-view='capture'] #root {
   color: #fff;
   outline: 2px dashed rgba(255, 255, 255, 0.85);
   outline-offset: -2px;
-  font: 500 11px/1.2 var(--cn-font-sans);
+  font: 500 12px/1.3 var(--cn-font-sans);
   text-align: center;
   cursor: grab;
   touch-action: none;

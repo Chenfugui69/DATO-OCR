@@ -5,7 +5,7 @@
 //
 // 两块画布都是**图像物理像素分辨率**：已完成的标注一块、正在画的那一笔一块（画完合并）。
 //
-// 画完的标注可以再选中：拖动挪位置，拖控制点改大小（矩形、椭圆、矩形马赛克、文字块是八个点，
+// 画完的标注可以再选中：拖动挪位置，拖控制点改大小（矩形、椭圆、框选的打码、文字块是八个点，
 // 箭头是两头，文字是四个角、按比例缩放字号），Delete 删掉，选中时改颜色 / 粗细直接作用在它身上。
 // 撤销按"操作"回退（加、挪、改、删都算一步），每步前存一份快照。
 
@@ -30,13 +30,17 @@ import {
   drawAnnotation,
   drawSpotlights,
   drawWatermark,
+  isMask,
   LABEL_REVEAL_MS,
+  maskGroups,
   measureText,
-  mosaicCell,
   placeMagnifier,
+  releaseVeils,
   type Backdrop,
+  type PaintEnv,
 } from './render';
 import { instantiate, listTemplates } from './templates';
+import { strokeRects, type FramePart } from './veil';
 
 type Spotlight = Extract<Annotation, { kind: 'spotlight' }>;
 const isSpotlight = (a: Annotation): a is Spotlight => a.kind === 'spotlight';
@@ -94,6 +98,15 @@ function distToSegment(p: Point, a: Point, b: Point): number {
   const t = len2 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0;
   return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
 }
+
+/** 离一串点连成的线不超过 `dist` */
+function nearPath(points: readonly Point[], p: Point, dist: number): boolean {
+  if (points.length === 1) return Math.hypot(p.x - points[0]!.x, p.y - points[0]!.y) <= dist;
+  for (let i = 1; i < points.length; i += 1) if (distToSegment(p, points[i - 1]!, points[i]!) <= dist) return true;
+  return false;
+}
+
+const newSeed = () => crypto.getRandomValues(new Int32Array(1))[0]!;
 
 const inRect = (r: Rect, p: Point, pad = 0) => p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad;
 
@@ -157,6 +170,8 @@ export class AnnotationEngine {
   draft: Annotation | null = null;
   text: TextDraft | null = null;
   clip: Rect | null = null;
+  /** 真正留下来的几块（`clip` 是它们的外接矩形）：多选框拼图的每一块、自由画的那一圈。null = 就是 `clip` 这一整块 */
+  private clipParts: readonly FramePart[] | null = null;
   /** 选区外面的那截也画出来、但淡一些（录制框外面不压暗，要看得出画出框的部分不会录进去）；false = 裁掉 */
   ghostOutside = false;
   backdrop: Backdrop = { pixels: null, bitmap: null };
@@ -167,6 +182,12 @@ export class AnnotationEngine {
    * 编辑器里超长图片只给可见区域建画布，滚动时移动原点。
    */
   origin: Point = { x: 0, y: 0 };
+  /**
+   * 编辑器里图放大了多少：设备像素 / 图像像素。标注的坐标、粗细都按图像像素记，不跟着它变；它只管两件事：
+   * 画布按屏幕的像素画（放大看线条照样锐利，缩小看长图也不用开一张几千万像素的画布），手感上的距离（误触、
+   * 抖动、橡皮擦）在屏幕上一样大。截图遮罩里恒为 1，导出时不用它
+   */
+  zoom = 1;
   version = 0;
   /** 选中的标注 id */
   selected: string | null = null;
@@ -181,11 +202,17 @@ export class AnnotationEngine {
   /** 已提交的那层画布上现在有没有东西（没有就不用清） */
   private committedDirty = false;
   private history: Annotation[][] = [];
+  /** 撤销记录满了以后从最早那头丢掉的步数（见 `depth`） */
+  private dropped = 0;
   private transform: { handle: AnnotationHandle | 'move'; at: Point; orig: Annotation; moved: boolean } | null = null;
   /** 水印（整张图平铺），null = 不画。不进撤销历史：改设置一样随时开关 */
   watermark: Watermark | null = null;
   /** 角度标注画完第一条边、松开了鼠标：在等第二条边（移鼠标定方向，再点一下完成） */
   private anglePending = false;
+  /** 打码花纹的种子：同一张图里不变（撤销、滚动、拖动都不闪），换图才换 */
+  private veilSeed = newSeed();
+  /** 排在下一帧的重画：'draft' 正在画的那一笔，'committed' 已画好的那一层 */
+  private pending: { raf: number; draft: boolean; committed: boolean } = { raf: 0, draft: false, committed: false };
   /** 橡皮擦正按着：拖过的标注都擦掉，整次拖动算一步撤销 */
   private erasing: { checkpointed: boolean; tolerance: number } | null = null;
 
@@ -207,6 +234,9 @@ export class AnnotationEngine {
 
   reset() {
     this.stopReveal();
+    this.cancelPending();
+    releaseVeils();
+    this.veilSeed = newSeed();
     this.lockedGroups.clear();
     this.annotations = [];
     this.draft = null;
@@ -218,6 +248,7 @@ export class AnnotationEngine {
     this.anglePending = false;
     this.watermark = null;
     this.history = [];
+    this.dropped = 0;
     this.clearCanvas(this.committed);
     this.committedEmpty = true;
     this.clearCanvas(this.drafting);
@@ -225,8 +256,13 @@ export class AnnotationEngine {
     this.changed();
   }
 
-  setClip(clip: Rect | null) {
+  /**
+   * `parts`：真正留下来的是哪几块（拼图的每一块、自由画的轮廓），不传就是 `clip` 这一整块。画到几块之间空处的标注
+   * 裁掉，聚光灯、水印照外接矩形铺；打码不看留不下来的地方是什么颜色
+   */
+  setClip(clip: Rect | null, parts: readonly FramePart[] | null = null) {
     this.clip = clip;
+    this.clipParts = clip ? parts : null;
     // 拖选区时每帧都会走到这里。没有标注时画布本来就是空的，不用再整块清一遍
     // （4K 画布清一次就要几毫秒，还得把整张画布重新上传给合成器）
     if (this.annotations.length === 0 && !this.watermark && this.committedEmpty) return;
@@ -243,6 +279,7 @@ export class AnnotationEngine {
   setBackdrop(b: Backdrop) {
     this.backdrop = b;
     this.renderCommitted();
+    this.renderDraft();
   }
 
   // ───────────────────────── 历史 ─────────────────────────
@@ -250,7 +287,18 @@ export class AnnotationEngine {
   /** 改动之前调一次：存一份快照，撤销时回到这里。 */
   private checkpoint() {
     this.history.push(structuredClone(this.annotations));
-    if (this.history.length > MAX_HISTORY) this.history.shift();
+    if (this.history.length > MAX_HISTORY) {
+      this.history.shift();
+      this.dropped += 1;
+    }
+  }
+
+  /**
+   * 标注一共改过多少步（撤销会往回减）。拼图时加框、挪框另有一本撤销记录，靠它比谁更晚：
+   * 所以丢掉的老步数也要算上，不然满 100 步以后它就不涨了，分不出先后
+   */
+  get depth(): number {
+    return this.dropped + this.history.length;
   }
 
   get canUndo(): boolean {
@@ -291,7 +339,7 @@ export class AnnotationEngine {
       return;
     }
     if (tool === 'eraser') {
-      this.erasing = { checkpointed: false, tolerance: 6 * s };
+      this.erasing = { checkpointed: false, tolerance: (6 * s) / this.zoom };
       this.eraseAt(p);
       this.changed();
       return;
@@ -319,7 +367,7 @@ export class AnnotationEngine {
             : o.shape === 'rect'
               ? { kind: 'highlightRect', id: newId(), rect: fromPoints(p, p), color: o.color }
               : o.shape === 'magnifier'
-                ? { kind: 'magnifier', id: newId(), source: fromPoints(p, p), ...placeMagnifier(fromPoints(p, p), this.clip), color: o.color }
+                ? { kind: 'magnifier', id: newId(), source: fromPoints(p, p), ...placeMagnifier(fromPoints(p, p), this.roomAt(p)), color: o.color }
                 : { kind: 'spotlight', id: newId(), rect: fromPoints(p, p), dim: o.dim };
         break;
       }
@@ -342,8 +390,8 @@ export class AnnotationEngine {
         const o = opts.mosaic;
         this.draft =
           o.shape === 'rect'
-            ? { kind: 'mosaicRect', id: newId(), rect: fromPoints(p, p), cell: mosaicCell(o.brushSize * s), mode: o.mode }
-            : { kind: 'mosaic', id: newId(), points: [p], brushSize: o.brushSize * s, mode: o.mode };
+            ? { kind: 'mosaicRect', id: newId(), rect: fromPoints(p, p), mode: o.mode, color: o.color }
+            : { kind: 'mosaic', id: newId(), points: [p], brushSize: o.brushSize * s, mode: o.mode, color: o.color };
         break;
       }
     }
@@ -385,7 +433,7 @@ export class AnnotationEngine {
       case 'magnifier': {
         // 框要放大的那块；圆跟着摆在旁边
         d.source = fromPoints(start, shift ? constrainSquare(start, p) : p);
-        const placed = placeMagnifier(d.source, this.clip);
+        const placed = placeMagnifier(d.source, this.roomAt(start));
         d.center = placed.center;
         d.radius = placed.radius;
         break;
@@ -398,13 +446,38 @@ export class AnnotationEngine {
       case 'mosaic': {
         const last = d.points[d.points.length - 1];
         // 太密的采样点没有意义，还会让贝塞尔平滑变抖
-        if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= 1.5 * this.scale) d.points.push(p);
+        if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= (1.5 * this.scale) / this.zoom) d.points.push(p);
         break;
       }
       default:
         break;
     }
-    this.renderDraft();
+    this.schedule('draft');
+  }
+
+  /**
+   * 排到下一帧再画。高回报率的鼠标一帧里能来七八次移动，每次都重画的话，前面几次画了也没人看得到，
+   * 白白把这一帧的时间用光
+   */
+  private schedule(what: 'draft' | 'committed') {
+    const p = this.pending;
+    p[what] = true;
+    if (p.raf) return;
+    p.raf = requestAnimationFrame(() => {
+      const { draft, committed } = p;
+      this.cancelPending();
+      if (committed) this.renderCommitted();
+      if (draft) this.renderDraft();
+    });
+  }
+
+  /** 排着的那次不用了（马上要当场画，或者东西已经没了） */
+  private cancelPending() {
+    const p = this.pending;
+    if (p.raf) cancelAnimationFrame(p.raf);
+    p.raf = 0;
+    p.draft = false;
+    p.committed = false;
   }
 
   /** 画完一笔。太小的（误触）丢掉。 */
@@ -418,7 +491,7 @@ export class AnnotationEngine {
     const d = this.draft;
     // 角度的第一条边拖完了：留着草稿，接着等第二条边
     if (d?.kind === 'angle' && !this.anglePending && d.b === d.a) {
-      if (Math.hypot(d.a.x - d.vertex.x, d.a.y - d.vertex.y) < 4 * this.scale) {
+      if (Math.hypot(d.a.x - d.vertex.x, d.a.y - d.vertex.y) < (4 * this.scale) / this.zoom) {
         this.cancelDraft();
         return;
       }
@@ -426,17 +499,19 @@ export class AnnotationEngine {
       this.changed();
       return;
     }
+    this.cancelPending();
     this.anglePending = false;
     this.draft = null;
     this.start = null;
     this.clearCanvas(this.drafting);
     this.lastDraftBounds = null;
     if (!d) return;
+    const min = Math.max(1, 3 / this.zoom);
     const tiny =
       ((d.kind === 'rect' || d.kind === 'ellipse' || d.kind === 'mosaicRect' || d.kind === 'highlightRect' || d.kind === 'spotlight') &&
-        (d.rect.width < 3 || d.rect.height < 3)) ||
-      (d.kind === 'magnifier' && (d.source.width < 3 || d.source.height < 3)) ||
-      ((d.kind === 'arrow' || d.kind === 'distance') && Math.hypot(d.to.x - d.from.x, d.to.y - d.from.y) < 4);
+        (d.rect.width < min || d.rect.height < min)) ||
+      (d.kind === 'magnifier' && (d.source.width < min || d.source.height < min)) ||
+      ((d.kind === 'arrow' || d.kind === 'distance') && Math.hypot(d.to.x - d.from.x, d.to.y - d.from.y) < min + 1);
     if (tiny) {
       // 拖聚光灯时草稿是画在已提交那层上的，丢掉的话要把那层重画回去
       if (d.kind === 'spotlight') this.renderCommitted();
@@ -460,11 +535,15 @@ export class AnnotationEngine {
 
   /** 扔掉正在画的那一笔（Esc） */
   cancelDraft() {
+    // 聚光灯的草稿是画在已提交那层上的，丢掉的话要把那层重画回去
+    const spot = this.draft?.kind === 'spotlight';
+    this.cancelPending();
     this.draft = null;
     this.start = null;
     this.anglePending = false;
     this.clearCanvas(this.drafting);
     this.lastDraftBounds = null;
+    if (spot) this.renderCommitted();
     this.changed();
   }
 
@@ -495,8 +574,8 @@ export class AnnotationEngine {
   }
 
   private erasable(a: Annotation, p: Point, tol: number): boolean {
-    // 手绘马赛克平时点不中（是一片涂抹），橡皮擦要能擦：碰到任意一个笔刷点就算
-    if (a.kind === 'mosaic') return a.points.some((q) => Math.hypot(p.x - q.x, p.y - q.y) <= a.brushSize / 2 + tol);
+    // 涂抹的打码平时点不中（是一片涂抹），橡皮擦要能擦：碰到笔画经过的地方就算
+    if (a.kind === 'mosaic') return nearPath(a.points, p, a.brushSize / 2 + tol);
     // 空心框只认边，擦的时候框里面也算
     if (a.kind === 'rect' || a.kind === 'ellipse' || a.kind === 'spotlight') return inRect(a.rect, p, tol);
     return this.hits(a, p, tol);
@@ -537,6 +616,28 @@ export class AnnotationEngine {
     if (this.selected && !this.find(this.selected)) this.selected = null;
     this.renderCommitted();
     this.changed();
+  }
+
+  /** `within` 里打过码的地方（整数矩形，图像坐标）。照原图识字的功能要先把这些地方抹掉 */
+  maskedAreas(within: Rect): Rect[] {
+    return this.annotations.filter(isMask).flatMap((m) =>
+      (m.kind === 'mosaicRect' ? [m.rect] : strokeRects(m.points, m.brushSize)).flatMap((r) => {
+        const x = Math.floor(r.x);
+        const y = Math.floor(r.y);
+        const hit = intersect({ x, y, width: Math.ceil(r.x + r.width) - x, height: Math.ceil(r.y + r.height) - y }, within);
+        return hit ? [hit] : [];
+      }),
+    );
+  }
+
+  /** 把打码块照原样画到另一张画布上（`ctx` 已经挪好，坐标就是图像坐标）。原图要在别处露面时用：截图翻译旁边的对照图 */
+  drawMasks(ctx: CanvasRenderingContext2D, area: Rect) {
+    const env = this.paintEnv(this.annotations, area);
+    for (const m of env.masks) {
+      ctx.save();
+      drawAnnotation(ctx, m, env);
+      ctx.restore();
+    }
   }
 
   /** 某一组整体显示 / 隐藏（看原文），不算撤销步骤。 */
@@ -608,11 +709,13 @@ export class AnnotationEngine {
     return this.selected ? (this.find(this.selected) ?? null) : null;
   }
 
-  /** 点中了哪个标注（从上往下找）。手绘马赛克是一片涂抹，不参与。 */
+  /** 点中了哪个标注（从上往下找，译文总在最下面，见 `drawAll`）。涂抹的打码不参与。 */
   hit(p: Point, tolerance: number): Annotation | null {
-    for (let i = this.annotations.length - 1; i >= 0; i -= 1) {
-      const a = this.annotations[i]!;
-      if (this.hits(a, p, tolerance)) return a;
+    for (const labels of [false, true]) {
+      for (let i = this.annotations.length - 1; i >= 0; i -= 1) {
+        const a = this.annotations[i]!;
+        if ((a.kind === 'label') === labels && this.hits(a, p, tolerance)) return a;
+      }
     }
     return null;
   }
@@ -643,7 +746,7 @@ export class AnnotationEngine {
       case 'spotlight': {
         // 聚光灯只认边：框里正是要标注的地方，点进去要能接着画
         const r = a.rect;
-        const t = tol + 2 * this.scale;
+        const t = tol + (2 * this.scale) / this.zoom;
         return inRect(r, p, t) && !(p.x > r.x + t && p.x < r.x + r.width - t && p.y > r.y + t && p.y < r.y + r.height - t);
       }
       case 'counter':
@@ -656,10 +759,7 @@ export class AnnotationEngine {
         return distToSegment(p, a.vertex, a.a) <= a.lineWidth * 2 + tol || distToSegment(p, a.vertex, a.b) <= a.lineWidth * 2 + tol;
       case 'highlight':
       case 'pen': {
-        const lim = a.lineWidth / 2 + tol;
-        if (a.points.length === 1) return Math.hypot(p.x - a.points[0]!.x, p.y - a.points[0]!.y) <= lim;
-        for (let i = 1; i < a.points.length; i += 1) if (distToSegment(p, a.points[i - 1]!, a.points[i]!) <= lim) return true;
-        return false;
+        return nearPath(a.points, p, a.lineWidth / 2 + tol);
       }
       case 'text':
         return inRect(annotationBounds(a), p, tol);
@@ -766,7 +866,7 @@ export class AnnotationEngine {
     const dx = p.x - tf.at.x;
     const dy = p.y - tf.at.y;
     // 抖一两个像素不算挪（单击文字要进编辑，不能因为手抖变成拖动）
-    if (!tf.moved && Math.hypot(dx, dy) < 3 * this.scale) return;
+    if (!tf.moved && Math.hypot(dx, dy) < (3 * this.scale) / this.zoom) return;
     if (!tf.moved) {
       tf.moved = true;
       this.checkpoint();
@@ -788,22 +888,28 @@ export class AnnotationEngine {
     } else if (o.kind === 'text' && tf.handle !== 'from' && tf.handle !== 'to' && tf.handle !== 'vertex') {
       next = scaledText(o, tf.handle, p);
     }
-    this.replace(next);
+    this.replace(next, true);
   }
 
   /** 松手。返回是否真的挪 / 改了（没动 = 单击）。 */
   endTransform(): boolean {
     const moved = this.transform?.moved ?? false;
     this.transform = null;
+    if (this.pending.committed) {
+      this.cancelPending();
+      this.renderCommitted();
+    }
     this.changed();
     return moved;
   }
 
-  private replace(next: Annotation) {
+  /** `later`：拖着改的时候一帧只画一次（虚线框是界面画的，也在这一帧里更新，两边不会错开） */
+  private replace(next: Annotation, later = false) {
     const i = this.annotations.findIndex((a) => a.id === next.id);
     if (i < 0) return;
     this.annotations[i] = next;
-    this.renderCommitted();
+    if (later) this.schedule('committed');
+    else this.renderCommitted();
     this.changed();
   }
 
@@ -862,7 +968,7 @@ export class AnnotationEngine {
         next = { ...a, color: opts.text.color, fontSize: opts.text.fontSize * s, bold: opts.text.bold, style: opts.text.style };
         break;
       case 'mosaicRect':
-        next = { ...a, mode: opts.mosaic.mode, cell: mosaicCell(opts.mosaic.brushSize * s) };
+        next = { ...a, mode: opts.mosaic.mode, color: opts.mosaic.color };
         break;
       default:
         return;
@@ -907,7 +1013,7 @@ export class AnnotationEngine {
       case 'text':
         return { ...base, text: { color: a.color, fontSize: near(a.fontSize), bold: a.bold, style: a.style ?? 'plain' } };
       case 'mosaicRect':
-        return { ...base, mosaic: { ...base.mosaic, mode: a.mode, shape: 'rect' } };
+        return { ...base, mosaic: { ...base.mosaic, mode: a.mode, shape: 'rect', color: a.color ?? base.mosaic.color } };
       default:
         return base;
     }
@@ -980,6 +1086,19 @@ export class AnnotationEngine {
 
   // ───────────────────────── 渲染 ─────────────────────────
 
+  /** 放大镜的圆能摆的范围：拼图时是从哪个框里拉出来的就摆在哪个框里，摆进框之间的空处会被裁掉、看不见 */
+  private roomAt(p: Point): Rect | null {
+    return this.clipParts?.find((c) => inRect(c.rect, p))?.rect ?? this.clip;
+  }
+
+  /** 裁到选区里（拼图时是那几块）。自由画的轮廓外面不在这里裁：后端出图时整个切掉 */
+  private clipTo(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D) {
+    if (!this.clip) return;
+    ctx.beginPath();
+    for (const { rect: r } of this.clipParts ?? [{ rect: this.clip }]) ctx.rect(r.x, r.y, r.width, r.height);
+    ctx.clip();
+  }
+
   private clearCanvas(c: HTMLCanvasElement | null) {
     const ctx = c?.getContext('2d');
     if (!c || !ctx) return;
@@ -1007,18 +1126,26 @@ export class AnnotationEngine {
       return;
     }
     ctx.save();
-    if (this.clip) {
-      ctx.beginPath();
-      ctx.rect(this.clip.x, this.clip.y, this.clip.width, this.clip.height);
-      ctx.clip();
-    }
+    this.clipTo(ctx);
     fn();
     ctx.restore();
   }
 
-  setOrigin(origin: Point) {
+  /** 编辑器滚动、缩放了：画布换到图上的 `origin` 那里，按 `zoom` 画。正在画的那一笔也要跟过去 */
+  setView(origin: Point, zoom: number) {
     this.origin = origin;
+    this.zoom = zoom;
     this.renderCommitted();
+    if (!this.draft) return;
+    this.clearCanvas(this.drafting);
+    this.lastDraftBounds = null;
+    this.renderDraft();
+  }
+
+  /** 之后按图像坐标画 */
+  private useImageSpace(ctx: CanvasRenderingContext2D) {
+    const k = this.zoom;
+    ctx.setTransform(k, 0, 0, k, -this.origin.x * k, -this.origin.y * k);
   }
 
   /** 已提交画布上现在什么都没画（setClip 据此跳过重画） */
@@ -1038,15 +1165,40 @@ export class AnnotationEngine {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, c.width, c.height);
     this.committedEmpty = empty;
-    ctx.setTransform(1, 0, 0, 1, -this.origin.x, -this.origin.y);
-    this.withClip(ctx, () => this.drawAll(ctx, list, true));
+    this.useImageSpace(ctx);
+    this.withClip(ctx, () => this.drawAll(ctx, list, true, this.onCanvas(c)));
   }
 
-  /** 先统一画聚光灯的压暗（见 drawSpotlights），再按顺序画其余标注 */
-  private drawAll(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, list: Annotation[], animate: boolean) {
+  /** 这块画布上看得到的范围（图像坐标） */
+  private onCanvas(c: HTMLCanvasElement): Rect {
+    const all = { x: this.origin.x, y: this.origin.y, width: c.width / this.zoom, height: c.height / this.zoom };
+    // 选区外面变淡的那种还要画出来，不能按选区裁
+    return (this.clip && !this.ghostOutside && intersect(all, this.clip)) || all;
+  }
+
+  private paintEnv(list: readonly Annotation[], visible: Rect, live = false): PaintEnv {
+    const masks = list.filter(isMask);
+    const px = this.backdrop.pixels;
+    const whole = px ? { x: 0, y: 0, width: px.width, height: px.height } : visible;
+    const parts = this.clipParts ?? [{ rect: this.clip ?? whole }];
+    const kept = parts.flatMap((c): FramePart[] => {
+      const rect = intersect(whole, c.rect);
+      return rect ? [{ ...c, rect }] : [];
+    });
+    const frame = kept.length ? kept : [{ rect: whole }];
+    return { bg: this.backdrop, masks, groups: maskGroups(masks, this.scale), frame, visible, scale: this.scale, seed: this.veilSeed, live };
+  }
+
+  /**
+   * 先统一画聚光灯的压暗（见 drawSpotlights），再画译文，最后按顺序画其余标注。
+   * 译文总在最下面：它是照着没打码的原图翻的，盖在打码块上面的话，刚遮住的号码又写出来了
+   */
+  private drawAll(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, list: Annotation[], animate: boolean, visible: Rect) {
     const spots = list.filter(isSpotlight);
     if (spots.length && this.clip) drawSpotlights(ctx, spots, this.clip);
-    for (const a of list) drawAnnotation(ctx, a, this.backdrop, animate && this.reveal ? this.revealProgress(a) : 1);
+    const env = this.paintEnv(list, visible);
+    for (const a of list) if (a.kind === 'label') drawAnnotation(ctx, a, env, animate && this.reveal ? this.revealProgress(a) : 1);
+    for (const a of list) if (a.kind !== 'label') drawAnnotation(ctx, a, env);
     // 水印压在所有标注上面
     if (this.watermark && this.clip) drawWatermark(ctx, this.watermark, this.clip);
   }
@@ -1063,10 +1215,16 @@ export class AnnotationEngine {
     // 只清上一帧画过的那块，4K 画布整块清每帧也要好几毫秒
     const b = annotationBounds(d);
     const dirty = this.lastDraftBounds ? union(this.lastDraftBounds, b) : b;
-    ctx.setTransform(1, 0, 0, 1, -this.origin.x, -this.origin.y);
-    ctx.clearRect(dirty.x - 2, dirty.y - 2, dirty.width + 4, dirty.height + 4);
+    // 凑成画布上的整数像素再清：半个像素的边清不干净，拖过的地方会留一道淡印子
+    const k = this.zoom;
+    const x = Math.floor((dirty.x - this.origin.x) * k) - 2;
+    const y = Math.floor((dirty.y - this.origin.y) * k) - 2;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(x, y, Math.ceil(dirty.width * k) + 5, Math.ceil(dirty.height * k) + 5);
+    this.useImageSpace(ctx);
     this.lastDraftBounds = b;
-    this.withClip(ctx, () => drawAnnotation(ctx, d, this.backdrop), { x: b.x - 2, y: b.y - 2, width: b.width + 4, height: b.height + 4 });
+    const env = this.paintEnv([...this.annotations, d], this.onCanvas(c), true);
+    this.withClip(ctx, () => drawAnnotation(ctx, d, env), { x: b.x - 2, y: b.y - 2, width: b.width + 4, height: b.height + 4 });
   }
 
   private get visible(): Annotation[] {
@@ -1093,14 +1251,11 @@ export class AnnotationEngine {
     if (!b) return null;
     const canvas = createCanvas(b.width, b.height);
     const ctx = context2d(canvas);
-    if (!ctx) return null;
+    // 不能当成"没有标注"返回空：那样会把没打码的原图复制、存出去
+    if (!ctx) throw new Error('canvas 2d context failed');
     ctx.translate(-b.x, -b.y);
-    if (this.clip) {
-      ctx.beginPath();
-      ctx.rect(this.clip.x, this.clip.y, this.clip.width, this.clip.height);
-      ctx.clip();
-    }
-    this.drawAll(ctx, this.visible, false);
+    this.clipTo(ctx);
+    this.drawAll(ctx, this.visible, false, b);
     const blob = await canvasToBlob(canvas, 'image/png');
     return { png: new Uint8Array(await blob.arrayBuffer()), at: [b.x, b.y] };
   }

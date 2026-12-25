@@ -238,6 +238,8 @@ pub fn start(
         _hook: hook,
     });
     tracing::info!(session = session.id, ?local, "长截图开始");
+    // 后面哪一步没成（采集线程没起来），心跳就不会动，由它收掉
+    capture::session_watch::start(app);
 
     let ui_app = app.clone();
     let event = LongshotStateEvent {
@@ -1146,6 +1148,7 @@ pub fn finish(app: &AppHandle) {
             scale,
             source_app,
             false,
+            None,
         );
         if let Err(err) = result {
             wm::toast(app, "error", err.to_string());

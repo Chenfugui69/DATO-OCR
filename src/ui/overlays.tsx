@@ -14,6 +14,7 @@ import { shortcutLabel } from '@/lib/platform';
 import { toastStay } from '@/lib/toast';
 
 import { Button, Icon, TextField } from './controls';
+import { legacyLook } from './legacyLook';
 
 // ───────────────────────── Tooltip ─────────────────────────
 
@@ -60,12 +61,16 @@ export interface MenuItemSpec {
   checked?: boolean;
   /** 单选列表（筛选这种）：照样显示图标，选中的那项文字变强调色、末尾一个勾 */
   selected?: boolean;
+  /** 不是线性图标的（各家服务的标志）：放在 icon 的位置 */
+  leading?: ReactNode;
   onSelect?: () => void;
   separator?: boolean;
   submenu?: MenuItemSpec[];
 }
 
 type Primitive = typeof RadixContext | typeof RadixDropdown;
+
+const menuIcon = legacyLook ? 14 : 16;
 
 function renderItems(P: Primitive, items: MenuItemSpec[]): ReactNode {
   return items.map((item, i) => {
@@ -74,7 +79,7 @@ function renderItems(P: Primitive, items: MenuItemSpec[]): ReactNode {
       return (
         <P.Sub key={i}>
           <P.SubTrigger className="cn-menu__item">
-            {item.icon && <Icon icon={item.icon} size={14} />}
+            {item.icon && <Icon icon={item.icon} size={menuIcon} />}
             {item.label}
             <span className="cn-menu__shortcut">›</span>
           </P.SubTrigger>
@@ -95,14 +100,14 @@ function renderItems(P: Primitive, items: MenuItemSpec[]): ReactNode {
       >
         {item.selected !== undefined ? (
           <>
-            {item.icon && <Icon icon={item.icon} size={14} />}
+            {item.icon && <Icon icon={item.icon} size={menuIcon} />}
             <span className="cn-menu__text">{item.label}</span>
             {item.selected && <Icon icon={Check} size={14} className="cn-menu__tick" />}
           </>
         ) : item.checked !== undefined ? (
           <span className="cn-menu__check">{item.checked ? '✓' : ''}</span>
         ) : (
-          item.icon && <Icon icon={item.icon} size={14} />
+          item.leading ?? (item.icon && <Icon icon={item.icon} size={menuIcon} />)
         )}
         {item.selected === undefined && item.label}
         {item.shortcut && <span className="cn-menu__shortcut">{shortcutLabel(item.shortcut)}</span>}
@@ -186,8 +191,11 @@ interface DialogRequest {
 }
 
 const useDialogStore = create<{ request: DialogRequest | null }>(() => ({ request: null }));
+/** 弹出来之前焦点在哪：收起后还回去，不然用键盘的人按了取消，焦点就掉到页面最前面 */
+let opener: Element | null = null;
 
 export function confirmDialog(opts: { title: string; body?: string; confirmLabel?: string; danger?: boolean }): Promise<boolean> {
+  opener = document.activeElement;
   return new Promise((resolve) => {
     useDialogStore.setState({
       request: { kind: 'confirm', ...opts, resolve: (v) => resolve(v === true) },
@@ -196,6 +204,7 @@ export function confirmDialog(opts: { title: string; body?: string; confirmLabel
 }
 
 export function promptDialog(opts: { title: string; initial?: string; placeholder?: string; confirmLabel?: string }): Promise<string | null> {
+  opener = document.activeElement;
   return new Promise((resolve) => {
     useDialogStore.setState({
       request: { kind: 'prompt', ...opts, resolve: (v) => resolve(typeof v === 'string' ? v : null) },
@@ -230,6 +239,12 @@ export function DialogHost() {
               setTimeout(() => inputRef.current?.select(), 0);
             }
           }}
+          onCloseAutoFocus={(e) => {
+            // 剪贴板面板自己管焦点，照旧
+            if (legacyLook || !(opener instanceof HTMLElement) || !opener.isConnected) return;
+            e.preventDefault();
+            opener.focus();
+          }}
         >
           <RadixDialog.Title className="cn-dialog__title">{request?.title}</RadixDialog.Title>
           {request?.body && <RadixDialog.Description className="cn-dialog__body">{request.body}</RadixDialog.Description>}
@@ -239,7 +254,7 @@ export function DialogHost() {
                 e.preventDefault();
                 close(text);
               }}
-              style={{ marginBottom: 'var(--cn-space-5)' }}
+              className="cn-dialog__form"
             >
               <TextField ref={inputRef} value={text} placeholder={request.placeholder} onChange={(e) => setText(e.target.value)} />
             </form>
@@ -294,7 +309,7 @@ export function Toaster() {
   return (
     <div className="cn-toaster" aria-live="polite">
       {toasts.map((t) => (
-        <div key={t.id} className={clsx('cn-toast cn-glass', `cn-toast--${t.kind}`)} data-leaving={t.leaving || undefined}>
+        <div key={t.id} className={clsx('cn-toast', legacyLook && 'cn-glass', `cn-toast--${t.kind}`)} data-leaving={t.leaving || undefined}>
           <Icon icon={toastIcons[t.kind]} size={16} />
           <span>{t.message}</span>
         </div>

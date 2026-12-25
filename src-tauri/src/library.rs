@@ -1,6 +1,7 @@
 //! 截图库：每次截图完成都存一份（文件 + 数据库），主窗口「截图库」页查看（规格 02 §3.8.5）。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use image::RgbaImage;
 use tauri::{AppHandle, Emitter};
@@ -14,7 +15,45 @@ use crate::{events, imaging};
 /// 截图库里 GIF 的 kind（另外两种是 normal、longshot）
 pub const KIND_GIF: &str = "gif";
 
+/// 存一张。存之前先看图里有没有两步验证的二维码，有就不存（密钥就在那张图里）。
+/// 这一眼要几十到几百毫秒，所以只在后台线程上、用户要的事情做完之后调
 pub fn add(
+    app: &AppHandle,
+    image: &RgbaImage,
+    kind: &str,
+    source_app: Option<String>,
+    annotated: bool,
+    scale: f64,
+) -> AppResult<i64> {
+    if crate::totp::guard::has_secret(image) {
+        crate::totp::guard::tell_kept_out(app);
+        return Err(AppError::msg("图里有两步验证的二维码，没有存进截图库"));
+    }
+    store(app, image, kind, source_app, annotated, scale)
+}
+
+/// 先存、再在旁边看有没有两步验证的二维码，有就删掉。截图转识字用：识字窗口等着要编号，等不了那一眼
+pub fn add_then_check(
+    app: &AppHandle,
+    image: &Arc<RgbaImage>,
+    source_app: Option<String>,
+    annotated: bool,
+    scale: f64,
+) -> AppResult<i64> {
+    let id = store(app, image, "normal", source_app, annotated, scale)?;
+    let (app, image) = (app.clone(), image.clone());
+    std::thread::spawn(move || {
+        if crate::totp::guard::has_secret(&image) {
+            crate::totp::guard::tell_kept_out(&app);
+            if let Err(err) = delete(&app, id) {
+                tracing::error!(id, "带两步验证二维码的截图没删掉：{err}");
+            }
+        }
+    });
+    Ok(id)
+}
+
+fn store(
     app: &AppHandle,
     image: &RgbaImage,
     kind: &str,

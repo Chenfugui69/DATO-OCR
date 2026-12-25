@@ -1,6 +1,6 @@
-// 自动打码（截图遮罩、图片编辑窗口共用）：识字 → 找敏感内容 → 在对应位置加矩形马赛克。
+// 自动打码（截图遮罩、图片编辑窗口共用）：识字 → 找敏感内容 → 在对应位置盖上打码块。入口在「马赛克」的二级菜单里。
 //
-// 加出来的就是普通的矩形马赛克标注（和手动画的同一种），一次加的算一步撤销，每块都能单独选中、拖动、删掉。
+// 加出来的就是普通的框选打码（和手动画的同一种），一次加的算一步撤销，每块都能单独选中、拖动、删掉。
 // 识字要一两秒：同一时间只跑一个，再点一下按钮取消。识字本身停不下来（后端引擎在跑），取消只是不要它的结果了。
 
 import { useSyncExternalStore } from 'react';
@@ -13,24 +13,15 @@ import type { Rect } from '@/views/capture/geometry';
 import type { AnnotationEngine } from './engine';
 import { newId, type Annotation, type ToolOptions } from './model';
 import { redactKindsOf, redactRegions } from './redact';
-import { mosaicCell } from './render';
 
-/** 识出来的矩形 → 马赛克标注。格子按字高放大：小格子盖不住大字，字还能认出来 */
+/** 识出来的矩形 → 打码标注，样子和颜色用工具条上现在选着的 */
 export function redactAnnotations(
   blocks: OcrTextBlock[],
   kinds: readonly string[] | null | undefined,
-  o: { clip: Rect | null; scale: number; mosaic: ToolOptions['mosaic']; blurReady: boolean },
+  o: { clip: Rect | null; scale: number; mosaic: ToolOptions['mosaic'] },
 ): Annotation[] {
   const regions = redactRegions(blocks, redactKindsOf(kinds), { clip: o.clip, minPad: 2 * o.scale });
-  const base = mosaicCell(o.mosaic.brushSize * o.scale);
-  return regions.map((r) => ({
-    kind: 'mosaicRect',
-    id: newId(),
-    rect: r.rect,
-    cell: Math.max(base, Math.round(r.rect.height / 3)),
-    // 模糊要等整张位图到位；还没到就先用像素化（之后在二级工具条上能改成模糊）
-    mode: o.mosaic.mode === 'blur' && !o.blurReady ? 'pixelate' : o.mosaic.mode,
-  }));
+  return regions.map((r) => ({ kind: 'mosaicRect', id: newId(), rect: r.rect, mode: o.mosaic.mode, color: o.mosaic.color }));
 }
 
 let running: number | null = null;
@@ -70,8 +61,8 @@ export async function runRedact(p: {
   kinds: readonly string[] | null | undefined;
   clip: Rect | null;
   scale: number;
-  mosaic: ToolOptions['mosaic'];
-  blurReady: () => boolean;
+  /** 识完字再问：识字要一两秒，这中间可能换了样子 */
+  mosaic: () => ToolOptions['mosaic'];
   stillValid: () => boolean;
 }): Promise<number | null> {
   if (running !== null) {
@@ -89,7 +80,7 @@ export async function runRedact(p: {
   try {
     const blocks = await p.fetch();
     if (!mine() || !p.stillValid()) return null;
-    const list = redactAnnotations(blocks, p.kinds, { clip: p.clip, scale: p.scale, mosaic: p.mosaic, blurReady: p.blurReady() });
+    const list = redactAnnotations(blocks, p.kinds, { clip: p.clip, scale: p.scale, mosaic: p.mosaic() });
     if (!list.length) {
       notify.info(i18n.t(blocks.length ? 'redact.none' : 'redact.noText'));
       return 0;

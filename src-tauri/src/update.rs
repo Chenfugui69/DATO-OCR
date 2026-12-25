@@ -1,26 +1,44 @@
-//! 检查更新、下载、校验、安装。
+//! 检查更新、下载、校验、换成新版本。
 //!
 //! - 两个渠道：国内（Gitee）、国外（GitHub）。按选的渠道先试，连不上再试另一个
 //! - 更新清单是 Tauri updater 兼容的 JSON，多带一个 `changes`（新增 / 修复 / 改进），给设置页的更新简介用
 //! - 安装包下载完先用 minisign 公钥验签（私钥只在发版的电脑上，见 `scripts/release.mjs`），
 //!   签名里的可信注释带着文件名、文件名里有版本号，对不上就拒绝（防止有人把旧版的安装包配上新版本号骗你"降级"）
-//! - 自动检查：启动 30 秒后一次，之后每 6 小时一次，可在设置里关掉；手动检查随时可以
+//! - 自动检查：启动 30 秒后一次，之后每 6 小时一次（没查成就半小时后再试），可在设置里关掉；手动检查随时可以
+//! - 自动更新（默认关）：发现新版本就在后台下载好，**绝不自己重启**
+//!
+//! 走到哪一步由 [`flow`] 管（纯状态），下载在 [`download`]，换文件和重开在 [`apply`]：
+//! 下好之后停在「重启更新」，只有用户点了才往下走。
 //!
 //! 联网走 `net::client`，跟着设置里的代理走（国内用户常开代理，GitHub 也常要代理）。
+//!
+//! 锁：状态只有一把 [`UpdateService::flow`]，拿着它不发事件、不读设置、不碰磁盘。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+mod apply;
+mod download;
+mod flow;
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::watch;
 
+use crate::commands::update::UserRestart;
 use crate::error::{AppError, AppResult};
+use crate::settings::UpdateSettings;
 use crate::state::state;
 use crate::storage::now_ms;
-use crate::{events, net, wm};
+use crate::webview_env::UpdateBlock;
+use crate::{events, net, webview_env, wm};
+
+use download::{Cancel, Request, Staged, Stop};
+use flow::{Flow, Job, Phase, Switches, Target};
 
 /// 发版签名的公钥（`tauri signer generate` 生成，minisign 格式再 base64）。
 /// 换钥匙的话，已经装着旧版的用户就验不过新版了，只能手动下载一次——别随便换。
@@ -33,8 +51,17 @@ const GLOBAL_MANIFEST: &str =
     "https://raw.githubusercontent.com/Chenfugui69/DATO-OCR/main/update/latest.json";
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
-const MAX_INSTALLER: u64 = 300 * 1024 * 1024;
+/// 多久醒一次看看有没有该做的（该检查了、该自动下载了）。按墙上时间比，电脑睡过去的也算
+const TICK: Duration = Duration::from_secs(60);
+/// 下载进度最快多久报一次
+const PROGRESS_GAP: Duration = Duration::from_millis(200);
+
+/// 数据库 kv：发现新版本提示过的版本（每个版本只提示一次）
+const KV_NOTIFIED: &str = "update.notified";
+/// 数据库 kv：「已经下载好」提示过的版本
+const KV_READY_NOTIFIED: &str = "update.readyNotified";
+/// 数据库 kv：正在换成哪个版本。下次启动靠它知道换成了没有
+const KV_APPLYING: &str = "update.applying";
 
 fn platform_key() -> &'static str {
     // 绿色版用自己的包（zip）：安装包会另装一份到别处
@@ -73,7 +100,7 @@ fn pubkey() -> String {
     PUBKEY.to_string()
 }
 
-/// 测试开关 `CHENOCR_TEST_UPDATE_NO_INSTALL=1`：下载并验签，但不运行安装包、不退出。
+/// 测试开关 `CHENOCR_TEST_UPDATE_NO_INSTALL=1`：下载、验签、点「重启更新」都照走，但不换文件、不退出。
 fn test_no_install() -> bool {
     std::env::var("CHENOCR_TEST_UPDATE_NO_INSTALL").is_ok_and(|v| v == "1")
 }
@@ -124,9 +151,31 @@ pub struct Manifest {
     pub platforms: std::collections::HashMap<String, Platform>,
 }
 
+impl Manifest {
+    /// 这份清单里给这台电脑的新版本；没有更新的、或者没有这个平台的包就是 None
+    fn newer(self, current: &str, platform: &str, source: &str) -> Option<Target> {
+        if !is_newer(&self.version, current) {
+            return None;
+        }
+        let package = self.platforms.get(platform).cloned()?;
+        Some(Target {
+            info: UpdateInfo {
+                version: self.version.trim().trim_start_matches('v').to_string(),
+                date: self.pub_date,
+                changes: self.changes,
+                changes_en: self.changes_en,
+                notes: self.notes,
+                size: package.size,
+            },
+            package,
+            source: source.to_string(),
+        })
+    }
+}
+
 /// 设置页显示的更新简介。
-#[derive(Clone, Debug, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct UpdateInfo {
     pub version: String,
     pub date: Option<String>,
@@ -136,34 +185,73 @@ pub struct UpdateInfo {
     pub size: Option<u64>,
 }
 
+/// 给界面的状态。侧栏那一行、设置页都照它画
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
     pub current: String,
     pub checking: bool,
     pub last_check: Option<i64>,
+    /// 「检查」出的错
     pub error: Option<String>,
     pub available: Option<UpdateInfo>,
-    /// downloading | verifying | installing | ready（测试模式下载好了） | None
-    pub stage: Option<String>,
+    pub phase: Phase,
     /// 下载进度 0–1（不知道总大小时为 None）
     pub progress: Option<f32>,
+    /// 「下载 / 换成新版本」出的错
+    pub download_error: Option<String>,
+    /// 这次下载是用户点的，不是自动更新起的
+    pub by_user: bool,
+    /// 有值 = 这份程序不能自己换新，只能手动下载
+    pub manual_reason: Option<String>,
+    /// 侧栏那一行显示不显示
+    pub sidebar: bool,
 }
 
 #[derive(Default)]
 pub struct UpdateService {
-    status: Mutex<UpdateStatus>,
-    pending: Mutex<Option<(Manifest, Platform)>>,
-    installing: AtomicBool,
+    flow: Mutex<Flow>,
+    /// 现在算数的那个下载任务的代次；旧任务看到它变大就停
+    epoch: watch::Sender<u64>,
+    /// 更新目录同一时间只让一个人动。取消后马上再点下载时，新任务要等旧的收完尾，不然两个一起写同一个文件
+    dir: tokio::sync::Mutex<()>,
+    /// 发状态的先后。见 [`emit`]
+    emitting: Mutex<()>,
 }
 
-fn emit(app: &AppHandle) {
-    let _ = app.emit(events::UPDATE_STATUS, status(app));
-}
-
-fn set(app: &AppHandle, f: impl FnOnce(&mut UpdateStatus)) {
-    f(&mut state(app).update.status.lock());
+/// 改状态，改完告诉界面（锁先放掉）
+fn with<R>(app: &AppHandle, f: impl FnOnce(&mut Flow) -> R) -> R {
+    let st = state(app);
+    let svc = &st.update;
+    let (out, epoch) = {
+        let mut flow = svc.flow.lock();
+        let out = f(&mut flow);
+        (out, flow.epoch())
+    };
+    svc.epoch.send_if_modified(|now| {
+        let newer = epoch > *now;
+        if newer {
+            *now = epoch;
+        }
+        newer
+    });
     emit(app);
+    out
+}
+
+/// 更新这一节的设置，和离线模式开着没有
+fn switches(app: &AppHandle) -> (UpdateSettings, bool) {
+    let st = state(app);
+    let s = st.settings.read();
+    (s.update.clone(), s.general.offline_mode)
+}
+
+/// 读状态和发出去要排着队一起做：两条线程各改各的时，读得早、发得晚的那条会用旧状态盖掉新的，
+/// 界面就停在「正在下载 42%」上了
+fn emit(app: &AppHandle) {
+    let st = state(app);
+    let _turn = st.update.emitting.lock();
+    let _ = app.emit(events::UPDATE_STATUS, status(app));
 }
 
 pub fn current_version(app: &AppHandle) -> String {
@@ -171,9 +259,9 @@ pub fn current_version(app: &AppHandle) -> String {
 }
 
 pub fn status(app: &AppHandle) -> UpdateStatus {
-    let mut s = state(app).update.status.lock().clone();
-    s.current = current_version(app);
-    s
+    let (settings, _) = switches(app);
+    let flow = state(app).update.flow.lock().clone();
+    flow.status(current_version(app), &settings)
 }
 
 /// `remote` 比 `current` 新才算更新。版本号解析不了的一律不算。
@@ -187,37 +275,177 @@ pub fn is_newer(remote: &str, current: &str) -> bool {
     }
 }
 
-pub fn start(app: &AppHandle) {
-    let app = app.clone();
-    std::thread::spawn(move || {
-        // 测试时不用等半分钟
-        let delay = if test_url().is_some() {
-            Duration::from_secs(3)
-        } else {
-            FIRST_CHECK_DELAY
-        };
-        std::thread::sleep(delay);
-        loop {
-            if state(&app).settings.read().update.auto_check {
-                let _ = tauri::async_runtime::block_on(check(&app, false));
-                // 测试开关 `CHENOCR_TEST_UPDATE_AUTO_INSTALL=1`（只在 CHENOCR_TEST_UPDATE_URL 也设了时有效）：
-                // 查到更新直接安装，不用点界面，好把"下载 → 验签 → 替换 → 重开"整个自动走一遍
-                if test_url().is_some()
-                    && std::env::var("CHENOCR_TEST_UPDATE_AUTO_INSTALL").is_ok_and(|v| v == "1")
-                    && status(&app).available.is_some()
-                {
-                    if let Err(err) = tauri::async_runtime::block_on(install(&app)) {
-                        tracing::warn!("测试自动安装失败：{err}");
-                    }
-                }
-            }
-            std::thread::sleep(CHECK_INTERVAL);
-        }
-    });
+/// 更新目录：放下载的包。放在系统的缓存目录，不放用户的数据目录——那个能搬到 exFAT 盘上，
+/// macOS 在那种盘上解包会多出 `._` 文件，签名就验不过了
+fn work_dir(app: &AppHandle) -> AppResult<PathBuf> {
+    if std::env::var_os("CHENOCR_TEST_DATA_DIR").is_some() {
+        return Ok(state(app).paths.root().join("update"));
+    }
+    if let Some(dir) = crate::paths::portable_dir() {
+        return Ok(dir.join(crate::paths::PORTABLE_DATA).join("update"));
+    }
+    // Windows 上它和 WebView2 的 EBWebView 同级：只能动自己这个子目录
+    Ok(app.path().app_cache_dir()?.join("update"))
 }
 
-async fn fetch_manifest(app: &AppHandle, url: &str) -> AppResult<Manifest> {
-    let res = net::client(app, net::Purpose::Update)
+// ───────────────────────── 定时 ─────────────────────────
+
+/// 定时的那条线程，设置改了用它叫醒（见 `settings_changed`）
+static CLOCK: OnceLock<Thread> = OnceLock::new();
+
+pub fn start(app: &AppHandle) {
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("update".into())
+        .spawn(move || {
+            let _ = CLOCK.set(std::thread::current());
+            restore(&app);
+            // 测试时不用等半分钟
+            let (delay, tick) = if test_url().is_some() {
+                (Duration::from_secs(3), Duration::from_secs(2))
+            } else {
+                (FIRST_CHECK_DELAY, TICK)
+            };
+            std::thread::sleep(delay);
+            loop {
+                on_tick(&app);
+                let (settings, offline) = switches(&app);
+                if test_url().is_some() || (settings.auto_check && !offline) {
+                    std::thread::park_timeout(tick);
+                } else {
+                    // 关了自动检查、开着离线模式：没有到点要做的事，不用每分钟醒一次，一直睡到设置改了
+                    std::thread::park();
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::error!("起不了检查更新的线程：{err}");
+    }
+}
+
+fn on_tick(app: &AppHandle) {
+    let (settings, offline) = switches(app);
+    let now = now_ms();
+    let due = state(app).update.flow.lock().check_due(now);
+    if settings.auto_check && !offline && due {
+        // 检查只拿一个小 JSON，在这条线程上等没关系；下载不行，堵住了就取消不了
+        let _ = tauri::async_runtime::block_on(check(app, false));
+    }
+    if settings.auto_check && settings.auto_download && !offline {
+        let recording = webview_env::is_recording(app);
+        let flow = state(app).update.flow.lock().clone();
+        let auto = flow.auto_due(
+            now_ms(),
+            Switches {
+                auto_download: true,
+                offline: false,
+                skipped: flow.version() == Some(settings.skipped_version.as_str()),
+                recording,
+            },
+        );
+        if auto {
+            if let Err(err) = download(app, false) {
+                tracing::warn!("自动下载更新没开始：{err}");
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    test_auto_restart(app);
+}
+
+/// 测试开关 `CHENOCR_TEST_UPDATE_AUTO_INSTALL=1`（只在调试版里、`CHENOCR_TEST_UPDATE_URL` 也设了时有效）：
+/// 查到更新就下载、下完就换，不用点界面，好把"下载 → 验签 → 替换 → 重开"整个自动走一遍。正式版里没有这段代码
+#[cfg(debug_assertions)]
+fn test_auto_restart(app: &AppHandle) {
+    if test_url().is_none() || std::env::var("CHENOCR_TEST_UPDATE_AUTO_INSTALL").as_deref() != Ok("1") {
+        return;
+    }
+    let phase = state(app).update.flow.lock().phase();
+    let result = match phase {
+        Phase::Available => download(app, true),
+        Phase::Ready => tauri::async_runtime::block_on(restart(app, UserRestart::for_test(), false)).map(|_| ()),
+        _ => Ok(()),
+    };
+    if let Err(err) = result {
+        tracing::warn!("测试自动更新失败：{err}");
+    }
+}
+
+/// 启动时接上上次的：上次换成了没有、下好的包还在不在。在更新线程上跑（验签要读完整个包）
+fn restore(app: &AppHandle) {
+    let current = current_version(app);
+    let st = state(app);
+    let applying = st.db.kv_get(KV_APPLYING).ok().flatten().filter(|v| !v.is_empty());
+    if applying.is_some() {
+        let _ = st.db.kv_set(KV_APPLYING, "");
+    }
+    // 上次点了重启更新，起来的还是旧版：没装成功
+    let failed = applying.as_deref().is_some_and(|v| is_newer(v, &current));
+    if let Some(version) = applying.filter(|_| !failed) {
+        tracing::info!(version, "已经换成新版本");
+        // 等主窗口先出来再提示
+        let ui = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            wm::toast(&ui, "success", format!("已更新到 {version}"));
+        });
+    } else if failed {
+        tracing::warn!(current, "上次没换成新版本");
+    }
+
+    // 自己换不了的（开发版、本机编译的测试版、没拖进「应用程序」）用不上下好的包。也别清：
+    // 更新目录是按包标识分的，里面可能是装着的那份正式版下好、等着用户点的
+    if apply::manual_reason().is_some() {
+        return;
+    }
+    let Ok(dir) = work_dir(app) else { return };
+    let turn = st.update.dir.blocking_lock();
+    match download::load_staged(&dir, &current, &pubkey()) {
+        Some((staged, file)) => {
+            download::clear(&dir, Some(&staged.version));
+            tracing::info!(version = %staged.version, "上次下好的更新还在，等用户点重启更新");
+            let error = failed.then(|| "上次没有装成功，再点一次试试".to_string());
+            let target = Target {
+                package: Platform {
+                    url: staged.url,
+                    signature: staged.signature,
+                    size: Some(staged.size),
+                },
+                info: staged.info,
+                source: staged.source,
+            };
+            with(app, |f| f.restore(target, file, error));
+        }
+        // 下了一半就退出的留着，下次接着下；别的都是用不上的
+        None => download::clear(&dir, download::unfinished(&dir, &current).as_deref()),
+    }
+    drop(turn);
+    // 以前的版本把安装包放在系统临时目录里。测试实例不碰
+    if std::env::var_os("CHENOCR_TEST_DATA_DIR").is_none() {
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("DATO-OCR-update"));
+    }
+}
+
+/// 设置改了（更新这一节，或者离线模式）：该停的下载停掉，侧栏那一行按新的开关重算
+pub fn settings_changed(app: &AppHandle) {
+    let (settings, offline) = switches(app);
+    with(app, |f| {
+        if offline {
+            f.go_offline();
+        } else if !(settings.auto_check && settings.auto_download) {
+            f.cancel_auto();
+        }
+    });
+    // 刚打开自动检查、关掉离线模式：定时的线程可能正睡着，叫它起来看一眼
+    if let Some(clock) = CLOCK.get() {
+        clock.unpark();
+    }
+}
+
+// ───────────────────────── 检查 ─────────────────────────
+
+async fn fetch_manifest(client: &reqwest::Client, url: &str) -> AppResult<Manifest> {
+    let res = client
         .get(url)
         .header("Cache-Control", "no-cache")
         .send()
@@ -229,116 +457,293 @@ async fn fetch_manifest(app: &AppHandle, url: &str) -> AppResult<Manifest> {
     serde_json::from_str(&text).map_err(|e| AppError::msg(format!("更新信息格式不对：{e}")))
 }
 
-/// 查一次。`manual` = 用户点了"检查更新"：不弹提示（设置页上直接显示结果）。
-pub async fn check(app: &AppHandle, manual: bool) -> AppResult<UpdateStatus> {
-    if state(app).update.status.lock().checking {
-        return Ok(status(app));
-    }
-    set(app, |s| {
-        s.checking = true;
-        s.error = None;
-    });
-    let channel = state(app).settings.read().update.channel.clone();
-    let mut last_err = None;
-    let mut found = None;
-    for url in endpoints(&channel) {
-        match fetch_manifest(app, &url).await {
-            Ok(m) => {
-                found = Some(m);
-                break;
-            }
+/// 依次读几个渠道的清单，读到第一份为止。一份都没读到就把各自的原因都带回来
+async fn first_manifest(client: &reqwest::Client, urls: &[String]) -> Result<(String, Manifest), Vec<AppError>> {
+    let mut errors = Vec::new();
+    for url in urls {
+        match fetch_manifest(client, url).await {
+            Ok(manifest) => return Ok((url.clone(), manifest)),
             Err(err) => {
                 tracing::info!(url, "检查更新失败：{err}");
-                last_err = Some(err);
+                errors.push(err);
             }
         }
     }
-    let current = current_version(app);
-    let result = match found {
-        None => Err(last_err.unwrap_or_else(|| AppError::msg("没有可用的更新地址"))),
-        Some(m) => {
-            let platform = m.platforms.get(platform_key()).cloned();
-            match platform {
-                Some(p) if is_newer(&m.version, &current) => {
-                    let info = UpdateInfo {
-                        version: m.version.trim_start_matches('v').to_string(),
-                        date: m.pub_date.clone(),
-                        changes: m.changes.clone(),
-                        changes_en: m.changes_en.clone(),
-                        notes: m.notes.clone(),
-                        size: p.size,
-                    };
-                    *state(app).update.pending.lock() = Some((m, p));
-                    Ok(Some(info))
-                }
-                _ => {
-                    *state(app).update.pending.lock() = None;
-                    Ok(None)
-                }
-            }
+    Err(errors)
+}
+
+/// 查一次。`manual` = 用户点了"检查更新"：不弹提示（设置页上直接显示结果）。
+pub async fn check(app: &AppHandle, manual: bool) -> AppResult<UpdateStatus> {
+    let (settings, offline) = switches(app);
+    if offline {
+        return Err(AppError::msg("已开启离线模式，不能检查更新"));
+    }
+    if !with(app, Flow::check_begin) {
+        return Ok(status(app));
+    }
+    let client = net::client(app, net::Purpose::Update);
+    let (source, manifest) = match first_manifest(&client, &endpoints(&settings.channel)).await {
+        Ok(found) => found,
+        Err(errors) => {
+            let message = check_error(&errors);
+            with(app, |f| f.check_failed(message, now_ms()));
+            return Ok(status(app));
         }
     };
-    let now = now_ms();
-    match result {
-        Ok(available) => {
-            set(app, |s| {
-                s.checking = false;
-                s.last_check = Some(now);
-                s.error = None;
-                s.available = available.clone();
-            });
-            if let Some(info) = available {
-                tracing::info!(version = %info.version, "发现新版本");
-                if !manual {
-                    notify_once(app, &info.version);
-                }
-            }
+    let latest = manifest.newer(&current_version(app), platform_key(), &source);
+    // 能不能自己换要看磁盘，在锁外面先算好
+    let manual_reason = latest.as_ref().and_then(|_| apply::manual_reason());
+    let (discard, waiting) = with(app, |f| {
+        if latest.is_some() {
+            f.set_manual_reason(manual_reason);
         }
-        Err(err) => {
-            set(app, |s| {
-                s.checking = false;
-                s.last_check = Some(now);
-                s.error = Some(crate::i18n::text(friendly(&err)));
-            });
+        let discard = f.checked(&source, latest, now_ms());
+        let waiting = (f.phase() == Phase::Available).then(|| (f.version().unwrap_or_default().to_string(), f.is_manual()));
+        (discard, waiting)
+    });
+    if discard {
+        discard_files(app);
+    }
+    if let Some((version, by_hand)) = waiting {
+        tracing::info!(version, "有新版本");
+        let auto = state(app).settings.read().update.auto_download;
+        // 开着自动更新的先不说，下好了再提示一次；自己换不了的除外，那种不会去下
+        if !manual && (!auto || by_hand) {
+            notify_once(
+                app,
+                KV_NOTIFIED,
+                &version,
+                format!("DATO OCR 有新版本 {version}，可以在「设置 → 更新和关于」里查看"),
+            );
         }
     }
     Ok(status(app))
 }
 
-fn friendly(err: &AppError) -> String {
+/// 两个渠道都没查成时说哪个的原因：连不上比"服务器上没有"更说明问题
+fn check_error(errors: &[AppError]) -> String {
+    let missing = |e: &&AppError| matches!(e, AppError::Network(m) if m.contains("HTTP 404"));
+    let err = errors.iter().find(|e| !missing(e)).or_else(|| errors.first());
     match err {
-        AppError::Network(m) if m.contains("HTTP 404") => "更新服务器上还没有发布信息".into(),
-        AppError::Network(_) => "连不上更新服务器，检查一下网络或代理，或者换个更新渠道".into(),
-        other => other.to_string(),
+        None => "没有可用的更新地址".into(),
+        Some(AppError::Network(m)) if m.contains("HTTP 404") => "更新服务器上还没有发布信息".into(),
+        Some(AppError::Network(_)) => {
+            "连不上更新服务器，检查一下网络或代理，或者换个更新渠道".into()
+        }
+        Some(other) => other.to_string(),
     }
 }
 
-/// 自动检查发现新版本：右下角轻提示一次（每个版本只提示一次；用户选了"不显示更新提示"的不提示）。
-fn notify_once(app: &AppHandle, version: &str) {
+/// 右下角轻提示，每个版本只提示一次（用户选了"不显示更新提示"的不提示）。
+/// 主窗口平时关着，只靠侧栏那一行的话很多人看不到
+fn notify_once(app: &AppHandle, key: &str, version: &str, message: String) {
     let st = state(app);
     if st.settings.read().update.skipped_version == version {
         return;
     }
-    if st.db.kv_get("update.notified").ok().flatten().as_deref() == Some(version) {
+    if st.db.kv_get(key).ok().flatten().as_deref() == Some(version) {
         return;
     }
-    let _ = st.db.kv_set("update.notified", version);
-    wm::toast(
+    let _ = st.db.kv_set(key, version);
+    wm::toast_action(app, "info", message, wm::ToastAction::OpenUpdate);
+}
+
+/// "不显示更新提示"：这个版本不再提示，有更新的版本时再提示。正在下的停掉，下好的删掉
+pub fn skip(app: &AppHandle, version: &str) -> AppResult<()> {
+    let skipped = version.to_string();
+    crate::commands::system::update_settings_with(app, move |s| {
+        s.update.skipped_version = skipped;
+    })?;
+    if with(app, |f| f.skip(version)) {
+        discard_files(app);
+    }
+    Ok(())
+}
+
+/// 清掉磁盘上不要的包。等正在收尾的任务停下来再清；轮到它时用户可能又点了下载，
+/// 所以要留哪个版本到那时候才看，不然会把刚下好的删掉
+fn discard_files(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Ok(dir) = work_dir(&app) else { return };
+        let st = state(&app);
+        let _turn = st.update.dir.lock().await;
+        let keep = st.update.flow.lock().using().map(str::to_string);
+        let _ = tauri::async_runtime::spawn_blocking(move || download::clear(&dir, keep.as_deref())).await;
+    });
+}
+
+// ───────────────────────── 下载 ─────────────────────────
+
+/// 开始下载，马上返回。重复点无害：正在下的接着下，下好了的不动
+pub fn download(app: &AppHandle, by_user: bool) -> AppResult<()> {
+    let (settings, offline) = switches(app);
+    if offline {
+        return Err(AppError::msg("已开启离线模式，不能下载更新"));
+    }
+    let st = state(app);
+    let (version, manual) = {
+        let flow = st.update.flow.lock();
+        (
+            flow.version().map(str::to_string),
+            flow.manual_reason().map(str::to_string),
+        )
+    };
+    let Some(version) = version else {
+        return Err(AppError::msg("没有可安装的更新，先检查一下更新"));
+    };
+    if let Some(reason) = manual {
+        return Err(AppError::msg(reason));
+    }
+    if by_user && settings.skipped_version == version {
+        // 说过不提示的版本，又自己来下：当然要显示进度和「重启更新」
+        crate::commands::system::update_settings_with(app, |s| s.update.skipped_version.clear())?;
+    }
+    if let Some(job) = with(app, |f| f.download_begin(by_user)) {
+        tracing::info!(version = %job.target.info.version, by_user, "开始下载更新");
+        // 下载不拿 `webview_env` 的"手上有活"：能续传，不该挡着界面坏了时的自救重启
+        tauri::async_runtime::spawn(run_download(app.clone(), job));
+    }
+    Ok(())
+}
+
+/// 取消下载。下了一半的留着，下次接着下
+pub fn cancel(app: &AppHandle) {
+    if with(app, Flow::cancel) {
+        tracing::info!("用户取消了更新的下载");
+    }
+}
+
+async fn run_download(app: AppHandle, job: Job) {
+    let st = state(&app);
+    let svc = &st.update;
+    let mut cancel = Cancel::new(svc.epoch.subscribe(), job.epoch);
+    let result = {
+        let _turn = svc.dir.lock().await;
+        fetch_any(&app, &job, &mut cancel).await
+    };
+    let version = &job.target.info.version;
+    match result {
+        Ok(file) => {
+            if with(&app, |f| f.download_done(job.epoch, file)) {
+                tracing::info!(version, "更新已下载好并通过验签，等用户点重启更新");
+                notify_ready(&app, version);
+            }
+        }
+        Err(Stop::Cancelled) => tracing::info!(version, "更新的下载停了"),
+        Err(Stop::Unreachable(err) | Stop::Failed(err)) => {
+            tracing::warn!(version, "更新没下载成：{}", err.for_log());
+            with(&app, |f| f.download_failed(job.epoch, err.to_string(), now_ms()));
+        }
+    }
+}
+
+/// 从清单给的地址下；怎么都下不动就看另一个渠道有没有同一个版本，换那边的地址再来一轮
+async fn fetch_any(app: &AppHandle, job: &Job, cancel: &mut Cancel) -> Result<PathBuf, Stop> {
+    let dir = work_dir(app).map_err(Stop::Failed)?;
+    let target = &job.target;
+    let version = target.info.version.as_str();
+    let mut shown = Throttle::default();
+    let mut on_progress = |progress: Option<f32>| {
+        if shown.pass(progress, Instant::now()) {
+            with(app, |f| f.download_progress(job.epoch, progress));
+        }
+    };
+    let elsewhere = async {
+        let client = net::client(app, net::Purpose::Update);
+        let urls = endpoints(&switches(app).0.channel);
+        same_version_elsewhere(&client, &urls, target).await
+    };
+    let (file, package) = download::fetch_first(
+        &net::client(app, net::Purpose::Download),
+        &dir,
+        &Request {
+            version,
+            package: &target.package,
+            pubkey: &pubkey(),
+            waits: &download::WAITS,
+        },
+        elsewhere,
+        cancel,
+        &mut on_progress,
+    )
+    .await?;
+    // 记下来，重开软件后还认得
+    let staged = Staged {
+        version: version.to_string(),
+        file: download::package_name(version),
+        size: std::fs::metadata(&file).map_or(0, |m| m.len()),
+        url: package.url,
+        signature: package.signature,
+        info: target.info.clone(),
+        source: target.source.clone(),
+    };
+    if let Err(err) = download::save_staged(&dir, &staged) {
+        // 记不下来不影响这次用，只是重开后要重下
+        tracing::warn!("记不下已经下好的更新：{err}");
+    }
+    Ok(file)
+}
+
+/// 别的渠道里同一个版本的包（地址一样的不算）
+async fn same_version_elsewhere(client: &reqwest::Client, urls: &[String], target: &Target) -> Vec<Platform> {
+    let mut found = Vec::new();
+    for url in urls.iter().filter(|u| **u != target.source) {
+        let Ok(manifest) = fetch_manifest(client, url).await else {
+            continue;
+        };
+        let same = manifest.version.trim().trim_start_matches('v') == target.info.version;
+        if let Some(package) = manifest.platforms.get(platform_key()).filter(|p| same && p.url != target.package.url) {
+            found.push(package.clone());
+        }
+    }
+    found
+}
+
+/// 进度只在整数百分比变了、离上次又过了一会儿时才报：一个包几千块数据，块块都报会把界面淹了
+#[derive(Default)]
+struct Throttle {
+    last: Option<(Option<u32>, Instant)>,
+}
+
+impl Throttle {
+    fn pass(&mut self, progress: Option<f32>, now: Instant) -> bool {
+        let percent = progress.map(|p| (p * 100.0) as u32);
+        let pass = self.last.is_none_or(|(shown, at)| {
+            shown != percent && (now.duration_since(at) >= PROGRESS_GAP || percent == Some(100))
+        });
+        if pass {
+            self.last = Some((percent, now));
+        }
+        pass
+    }
+}
+
+/// 下好了：主窗口开着、又是用户自己点的，他看得到侧栏变成「重启更新」，不用再弹
+fn notify_ready(app: &AppHandle, version: &str) {
+    let by_user = status(app).by_user;
+    let watching = app
+        .get_webview_window(wm::MAIN)
+        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
+    if by_user && watching {
+        return;
+    }
+    notify_once(
         app,
-        "info",
-        format!("DATO OCR 有新版本 {version}，可以在「设置 → 更新」里查看"),
+        KV_READY_NOTIFIED,
+        version,
+        format!("DATO OCR {version} 已经下载好，在主窗口左侧点「重启更新」就能换上"),
     );
 }
 
-/// "不显示更新提示"：这个版本不再提示，有更新的版本时再提示。
-pub fn skip(app: &AppHandle, version: &str) -> AppResult<()> {
-    let version = version.to_string();
-    crate::commands::system::update_settings_with(app, move |s| {
-        s.update.skipped_version = version;
-    })?;
-    emit(app);
-    Ok(())
+// ───────────────────────── 重启更新 ─────────────────────────
+
+/// 用户点了「重启更新」，见 [`apply::run`]
+pub async fn restart(app: &AppHandle, by: UserRestart, force: bool) -> AppResult<Option<UpdateBlock>> {
+    apply::run(app, by, force).await
 }
+
+// ───────────────────────── 验签 ─────────────────────────
 
 /// 签名可信注释里的文件名要带着这个版本号（`DATO-OCR_0.3.1_x64-setup.exe`）。
 fn signed_for_version(trusted_comment: &str, version: &str) -> bool {
@@ -348,7 +753,8 @@ fn signed_for_version(trusted_comment: &str, version: &str) -> bool {
         .is_some_and(|file| file.contains(&format!("_{version}_")))
 }
 
-pub fn verify(data: &[u8], signature_b64: &str, version: &str) -> AppResult<()> {
+/// 验一个下载好的包：是发版私钥签的、一个字节没改过、签的就是这个版本
+fn verify(file: &Path, pubkey: &str, signature_b64: &str, version: &str) -> AppResult<()> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let decode = |s: &str| -> AppResult<String> {
         let bytes = b64
@@ -356,630 +762,20 @@ pub fn verify(data: &[u8], signature_b64: &str, version: &str) -> AppResult<()> 
             .map_err(|_| AppError::msg("签名格式不对"))?;
         String::from_utf8(bytes).map_err(|_| AppError::msg("签名格式不对"))
     };
-    let pk = minisign_verify::PublicKey::decode(&decode(&pubkey())?)
+    let pk = minisign_verify::PublicKey::decode(&decode(pubkey)?)
         .map_err(|e| AppError::msg(format!("公钥无效：{e}")))?;
     let sig = minisign_verify::Signature::decode(&decode(signature_b64)?)
         .map_err(|e| AppError::msg(format!("签名无效：{e}")))?;
-    pk.verify(data, &sig, true)
-        .map_err(|_| AppError::msg("安装包签名校验失败，已停止更新（文件可能被改过）"))?;
+    let bad = |_| AppError::msg("安装包签名校验失败，已停止更新（文件可能被改过）");
+    let mut verifier = pk.verify_stream(&sig).map_err(bad)?;
+    download::read_chunks(file, |chunk| verifier.update(chunk))?;
+    verifier.finalize().map_err(bad)?;
     if !signed_for_version(sig.trusted_comment(), version) {
         return Err(AppError::msg("安装包和版本号对不上，已停止更新"));
     }
     Ok(())
 }
 
-/// 下载安装包并验签，返回文件内容。`on_progress` 拿到 0–1 的进度（不知道总大小时是 None）。
-pub async fn download_verified(
-    client: &reqwest::Client,
-    platform: &Platform,
-    version: &str,
-    mut on_progress: impl FnMut(Option<f32>),
-) -> AppResult<Vec<u8>> {
-    let res = client.get(&platform.url).send().await?;
-    if !res.status().is_success() {
-        return Err(AppError::Network(format!(
-            "下载安装包失败：HTTP {}",
-            res.status().as_u16()
-        )));
-    }
-    let total = res.content_length().or(platform.size);
-    if total.is_some_and(|t| t > MAX_INSTALLER) {
-        return Err(AppError::msg("安装包大小不对，已停止"));
-    }
-    let mut data: Vec<u8> = Vec::with_capacity(total.unwrap_or(0) as usize);
-    let mut stream = res.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        data.extend_from_slice(&chunk?);
-        if data.len() as u64 > MAX_INSTALLER {
-            return Err(AppError::msg("安装包大小不对，已停止"));
-        }
-        on_progress(total.map(|t| (data.len() as f32 / t as f32).min(1.0)));
-    }
-    verify(&data, &platform.signature, version)?;
-    Ok(data)
-}
-
-/// 下载、验签、运行安装包（Windows 上随后退出，安装完自动重新打开）。
-pub async fn install(app: &AppHandle) -> AppResult<()> {
-    // 下载、安装中：界面出问题要自动重启时等它做完（见 `webview_env`）
-    let _work = crate::webview_env::working(crate::webview_env::Work::Download);
-    let svc = &state(app).update;
-    if svc.installing.swap(true, Ordering::SeqCst) {
-        return Ok(());
-    }
-    let result = install_inner(app).await;
-    state(app).update.installing.store(false, Ordering::SeqCst);
-    if let Err(err) = &result {
-        set(app, |s| {
-            s.stage = None;
-            s.progress = None;
-            s.error = Some(crate::i18n::text(err));
-        });
-    }
-    result
-}
-
-async fn install_inner(app: &AppHandle) -> AppResult<()> {
-    let (manifest, platform) = state(app)
-        .update
-        .pending
-        .lock()
-        .clone()
-        .ok_or_else(|| AppError::msg("没有可安装的更新，先检查一下更新"))?;
-    let version = manifest.version.trim_start_matches('v').to_string();
-    set(app, |s| {
-        s.error = None;
-        s.stage = Some("downloading".into());
-        s.progress = Some(0.0);
-    });
-
-    let client = net::client(app, net::Purpose::Download);
-    let mut last_emit = Instant::now();
-    let data = download_verified(&client, &platform, &version, |progress| {
-        if last_emit.elapsed() > Duration::from_millis(150) {
-            last_emit = Instant::now();
-            set(app, |s| s.progress = progress);
-        }
-    })
-    .await?;
-    set(app, |s| {
-        s.stage = Some("verifying".into());
-        s.progress = Some(1.0);
-    });
-
-    let dir = std::env::temp_dir().join("DATO-OCR-update");
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join(if cfg!(target_os = "macos") {
-        format!("DATO-OCR_{version}_macos.app.tar.gz")
-    } else if crate::paths::portable_dir().is_some() {
-        format!("DATO-OCR_{version}_portable.zip")
-    } else {
-        format!("DATO-OCR_{version}_setup.exe")
-    });
-    std::fs::write(&file, &data)?;
-    tracing::info!(version, path = %file.display(), "更新包已下载并校验");
-
-    if test_no_install() {
-        set(app, |s| s.stage = Some("ready".into()));
-        return Ok(());
-    }
-    set(app, |s| s.stage = Some("installing".into()));
-    launch_installer(app, &file, &version)
-}
-
-#[cfg(windows)]
-fn launch_installer(app: &AppHandle, file: &std::path::Path, version: &str) -> AppResult<()> {
-    if let Some(dir) = crate::paths::portable_dir() {
-        return portable::update(app, file, &dir, version);
-    }
-    // 和 Tauri 官方更新插件一样的参数：/P 只显示进度，/UPDATE 走更新流程，/R 装完重新打开
-    std::process::Command::new(file)
-        .args(["/P", "/UPDATE", "/R"])
-        .spawn()
-        .map_err(|e| AppError::msg(format!("打不开安装包：{e}")))?;
-    // 安装包要替换正在运行的程序文件，这边得马上退出
-    crate::quit(app);
-    Ok(())
-}
-
-/// 绿色版更新：zip 解到临时目录 → 自己退出 → 隐藏的 PowerShell 等进程退出后把新文件盖到程序目录
-/// （data 目录不在包里，不会被动）→ 重新打开。程序目录写不进去（比如放在 Program Files）就提示手动下载
-#[cfg(windows)]
-mod portable {
-    use std::os::windows::process::CommandExt;
-    use std::path::Path;
-    use std::process::Command;
-
-    use tauri::AppHandle;
-
-    use crate::error::{AppError, AppResult};
-    use crate::paths::PORTABLE_MARKER;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    /// PowerShell 单引号字符串：里面的单引号写两遍
-    fn ps_quote(p: &Path) -> String {
-        format!("'{}'", p.display().to_string().replace('\'', "''"))
-    }
-
-    pub fn update(app: &AppHandle, zip: &Path, dir: &Path, version: &str) -> AppResult<()> {
-        let probe = dir.join(".update-write-test");
-        std::fs::write(&probe, b"ok").map_err(|e| {
-            AppError::msg(format!(
-                "程序所在的文件夹 {} 写不进去（{e}），请手动下载新版绿色版解压覆盖",
-                dir.display()
-            ))
-        })?;
-        let _ = std::fs::remove_file(probe);
-
-        let work = zip.with_file_name(format!("DATO-OCR_{version}_portable"));
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work)?;
-        // Windows 10 起自带的 tar（bsdtar）认得 zip
-        let tar = std::env::var_os("SystemRoot")
-            .map(|r| Path::new(&r).join("System32").join("tar.exe"))
-            .filter(|p| p.exists())
-            .ok_or_else(|| AppError::msg("系统里找不到 tar.exe，没法解开更新包"))?;
-        let out = Command::new(tar)
-            .arg("-xf")
-            .arg(zip)
-            .arg("-C")
-            .arg(&work)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| AppError::msg(format!("解不开更新包：{e}")))?;
-        if !out.status.success() {
-            return Err(AppError::msg(format!(
-                "解不开更新包：{}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        // 包里是一个 DATO-OCR 文件夹；也兼容文件直接放在根上的
-        let src = if work.join(PORTABLE_MARKER).is_file() {
-            work.clone()
-        } else {
-            std::fs::read_dir(&work)?
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p.join(PORTABLE_MARKER).is_file())
-                .ok_or_else(|| AppError::msg("更新包里没有绿色版的程序"))?
-        };
-        let new_exe = std::fs::read_dir(&src)?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
-            .ok_or_else(|| AppError::msg("更新包里没有程序文件"))?;
-        // 用户给程序改过名：新程序也用原来的名字，开机自启、快捷方式都还指得到
-        let exe = std::env::current_exe()?;
-        let target_exe = dir.join(exe.file_name().unwrap_or_default());
-        if new_exe.file_name() != target_exe.file_name() {
-            std::fs::rename(&new_exe, src.join(target_exe.file_name().unwrap_or_default()))?;
-        }
-        let script = format!(
-            "$ErrorActionPreference='Stop'; \
-             try {{ Wait-Process -Id {pid} -Timeout 60 }} catch {{}}; \
-             for ($i=0; $i -lt 20; $i++) {{ try {{ Copy-Item -Path (Join-Path {src} '*') -Destination {dst} -Recurse -Force; break }} catch {{ Start-Sleep -Milliseconds 500 }} }}; \
-             Start-Process -FilePath {exe}; \
-             Remove-Item -LiteralPath {work} -Recurse -Force -ErrorAction SilentlyContinue; \
-             Remove-Item -LiteralPath {zip} -Force -ErrorAction SilentlyContinue",
-            pid = std::process::id(),
-            src = ps_quote(&src),
-            dst = ps_quote(dir),
-            exe = ps_quote(&target_exe),
-            work = ps_quote(&work),
-            zip = ps_quote(zip),
-        );
-        Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| AppError::msg(format!("启动不了更新：{e}")))?;
-        tracing::info!(version, dir = %dir.display(), "绿色版新文件已解开，退出后覆盖");
-        crate::quit(app);
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn launch_installer(app: &AppHandle, file: &std::path::Path, version: &str) -> AppResult<()> {
-    let target = mac::running_bundle()?;
-    let work = file.with_file_name(format!("DATO-OCR_{version}_unpacked"));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
-    let new_app = mac::extract(file, &work)?;
-    mac::check_bundle(&new_app, &app.config().identifier, version)?;
-    mac::replace(&target, &new_app)?;
-    let _ = std::fs::remove_dir_all(&work);
-    let _ = std::fs::remove_file(file);
-    tracing::info!(version, path = %target.display(), "新版本已替换好，退出后重新打开");
-    mac::relaunch_after_exit(&target)?;
-    crate::quit(app);
-    Ok(())
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn launch_installer(_app: &AppHandle, file: &std::path::Path, _version: &str) -> AppResult<()> {
-    Err(AppError::msg(format!(
-        "这个系统上还不能自动安装，安装包已下载到 {}",
-        file.display()
-    )))
-}
-
-/// macOS 的更新包是整个 `DATO OCR.app` 打成的 `.app.tar.gz`（和 Tauri updater 一样）：
-/// 解开 → 核对包标识、版本号、签名 → 在同一个文件夹里换掉正在运行的那个 .app → 等自己退出后重新打开。
-///
-/// 系统授权（屏幕录制、辅助功能）记在签名的"指定要求"上，发版时 `scripts/mac-sign.mjs` 把它固定成包标识，
-/// 换了 .app 授权也还在。程序自己下载的文件不带隔离标记，新版打开时也不会被 Gatekeeper 拦。
-#[cfg(target_os = "macos")]
-mod mac {
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-
-    use crate::error::{AppError, AppResult};
-
-    /// 正在运行的 .app（`…/DATO OCR.app/Contents/MacOS/chenocr` 往上三层）
-    pub fn running_bundle() -> AppResult<PathBuf> {
-        let exe = std::env::current_exe()?;
-        bundle_of(&exe.canonicalize().unwrap_or(exe))
-    }
-
-    pub fn bundle_of(exe: &Path) -> AppResult<PathBuf> {
-        let bundle = exe
-            .ancestors()
-            .nth(3)
-            .filter(|p| p.extension().is_some_and(|e| e == "app"))
-            .ok_or_else(|| AppError::msg("开发版不能自动更新，请从发行版页面下载"))?;
-        // 没拖进「应用程序」就直接打开的，系统会把它挪到一个只读的临时位置运行（App Translocation）
-        if bundle.to_string_lossy().contains("/AppTranslocation/") {
-            return Err(AppError::msg(
-                "先把 DATO OCR 拖进「应用程序」文件夹、从那里打开，再检查更新",
-            ));
-        }
-        Ok(bundle.to_path_buf())
-    }
-
-    fn run(cmd: &mut Command, what: &str) -> AppResult<String> {
-        let out = cmd
-            .output()
-            .map_err(|e| AppError::msg(format!("{what}失败：{e}")))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(AppError::msg(format!("{what}失败：{}", err.trim())));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
-
-    /// 解开更新包，返回里面唯一的那个 .app
-    pub fn extract(archive: &Path, dir: &Path) -> AppResult<PathBuf> {
-        run(
-            Command::new("/usr/bin/tar")
-                .arg("-xzf")
-                .arg(archive)
-                .arg("-C")
-                .arg(dir),
-            "解开更新包",
-        )?;
-        let apps: Vec<PathBuf> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "app") && p.is_dir())
-            .collect();
-        match apps.as_slice() {
-            [one] => Ok(one.clone()),
-            _ => Err(AppError::msg("更新包里的内容不对，已停止更新")),
-        }
-    }
-
-    fn plist_value(app: &Path, key: &str) -> AppResult<String> {
-        run(
-            Command::new("/usr/bin/plutil")
-                .args(["-extract", key, "raw", "-o", "-"])
-                .arg(app.join("Contents/Info.plist")),
-            "读取新版本信息",
-        )
-    }
-
-    /// 解出来的必须是同一个应用、正是要装的版本、签名完整
-    pub fn check_bundle(app: &Path, identifier: &str, version: &str) -> AppResult<()> {
-        if plist_value(app, "CFBundleIdentifier")? != identifier {
-            return Err(AppError::msg("更新包不是 DATO OCR，已停止更新"));
-        }
-        if plist_value(app, "CFBundleShortVersionString")? != version {
-            return Err(AppError::msg("更新包和版本号对不上，已停止更新"));
-        }
-        run(
-            Command::new("/usr/bin/codesign")
-                .args(["--verify", "--deep", "--strict"])
-                .arg(app),
-            "检查新版本的签名",
-        )?;
-        Ok(())
-    }
-
-    /// 在 `target` 所在的文件夹里换成 `new_app`。先完整复制到旁边，再两次改名，
-    /// 中途失败就把原来的放回去，不会留下一个装了一半的应用。
-    pub fn replace(target: &Path, new_app: &Path) -> AppResult<()> {
-        let parent = target
-            .parent()
-            .ok_or_else(|| AppError::msg("找不到应用所在的文件夹"))?;
-        let name = target
-            .file_name()
-            .ok_or_else(|| AppError::msg("找不到应用所在的文件夹"))?
-            .to_string_lossy()
-            .to_string();
-        let staged = parent.join(format!(".{name}.update"));
-        let old = parent.join(format!(".{name}.old"));
-        let _ = std::fs::remove_dir_all(&staged);
-        let _ = std::fs::remove_dir_all(&old);
-        if std::fs::create_dir(&staged).is_err() {
-            return Err(AppError::msg(format!(
-                "没有权限写入 {}，请从发行版页面下载新版本手动安装",
-                parent.display()
-            )));
-        }
-        let _ = std::fs::remove_dir(&staged);
-        // ditto 原样复制（符号链接、扩展属性、签名都保留）
-        if let Err(err) = run(
-            Command::new("/usr/bin/ditto").arg(new_app).arg(&staged),
-            "复制新版本",
-        ) {
-            let _ = std::fs::remove_dir_all(&staged);
-            return Err(err);
-        }
-        let _ = Command::new("/usr/bin/xattr")
-            .args(["-dr", "com.apple.quarantine"])
-            .arg(&staged)
-            .output();
-        std::fs::rename(target, &old).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&staged);
-            AppError::msg(format!("替换旧版本失败：{e}"))
-        })?;
-        if let Err(e) = std::fs::rename(&staged, target) {
-            let _ = std::fs::rename(&old, target);
-            let _ = std::fs::remove_dir_all(&staged);
-            return Err(AppError::msg(format!("替换旧版本失败：{e}")));
-        }
-        // 正在运行的程序文件删掉了也不影响它跑完
-        let _ = std::fs::remove_dir_all(&old);
-        Ok(())
-    }
-
-    /// 等这个进程退出后再 `open` 新的 .app：早了的话单实例会把它转回给还没退出的旧进程
-    pub fn relaunch_after_exit(target: &Path) -> AppResult<()> {
-        Command::new("/bin/sh")
-            .args([
-                "-c",
-                r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open "$2""#,
-                "sh",
-            ])
-            .arg(std::process::id().to_string())
-            .arg(target)
-            .spawn()
-            .map_err(|e| AppError::msg(format!("没能重新打开 DATO OCR：{e}")))?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_compare() {
-        assert!(is_newer("0.3.0", "0.2.0"));
-        assert!(is_newer("v1.0.0", "0.9.9"));
-        assert!(is_newer("0.2.1", "0.2.0"));
-        assert!(!is_newer("0.2.0", "0.2.0"));
-        assert!(!is_newer("0.1.9", "0.2.0"));
-        assert!(!is_newer("0.3.0-beta.1", "0.3.0"));
-        assert!(!is_newer("garbage", "0.2.0"));
-    }
-
-    #[test]
-    fn manifest_parses_tauri_format_with_changes() {
-        let json = r#"{
-          "version": "0.3.0",
-          "notes": "多端同步",
-          "pub_date": "2026-10-06T00:00:00Z",
-          "changes": { "added": ["多设备同步剪贴板"], "fixed": ["取色保存失败"] },
-          "platforms": { "windows-x86_64": { "signature": "c2ln", "url": "https://x/a.exe", "size": 123 } }
-        }"#;
-        let m: Manifest = serde_json::from_str(json).unwrap();
-        assert_eq!(m.version, "0.3.0");
-        assert_eq!(m.changes.added, vec!["多设备同步剪贴板"]);
-        assert!(m.changes.improved.is_empty());
-        assert_eq!(m.platforms["windows-x86_64"].size, Some(123));
-    }
-
-    #[test]
-    fn channel_order_and_fallback() {
-        let cn = endpoints("cn");
-        assert!(cn[0].contains("gitee.com"));
-        assert!(cn[1].contains("github"));
-        let global = endpoints("global");
-        assert!(global[0].contains("github"));
-        assert!(global[1].contains("gitee.com"));
-    }
-
-    #[test]
-    fn signed_file_name_must_carry_version() {
-        assert!(signed_for_version(
-            "timestamp:1791270708\tfile:DATO-COR_0.3.0_x64-setup.exe",
-            "0.3.0"
-        ));
-        assert!(!signed_for_version(
-            "timestamp:1791270708\tfile:DATO-COR_0.2.0_x64-setup.exe",
-            "0.3.0"
-        ));
-        assert!(!signed_for_version("timestamp:1791270708", "0.3.0"));
-    }
-
-    /// 用发版私钥签过的一个小文件（文件名 `DATO-COR_9.9.9_x64-setup.exe`，品牌改名前签的；
-    /// 内容和文件名都在签名里，不能跟着改名）：
-    /// 证明内置公钥和发版私钥是一对、验签和版本号检查都走得通。
-    const FIXTURE: &[u8] = b"DATO COR updater test fixture\n";
-    const FIXTURE_SIG: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRK3F5ZUpBMEtwdVNEaEhyblhwYkRuZkhRUXNDWGhDQUxXTjJqcVVRNXl3aUVIU0NBWndldlZtOEp5S3NrNTVnV0pDZXdSaERNZmFkanZEdkR5OFh2bHNpcS9YWmgvQndzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkxMjcwODE1CWZpbGU6REFUTy1DT1JfOS45LjlfeDY0LXNldHVwLmV4ZQpRYUltcmIvU3NXUllqR0EwTEZMY0EwTlJ6NHc3enJlR2pkYW5ObTN0Z2VRZjgwNFI5OUhFLzEzaldNVmhIVTlvZ3BBeUNlcVluaURLdFJmMEU3NHlCQT09Cg==";
-
-    #[test]
-    fn real_signature_verifies() {
-        verify(FIXTURE, FIXTURE_SIG, "9.9.9").unwrap();
-        // 内容改一个字节、或者拿它冒充别的版本，都不行
-        assert!(verify(b"DATO COR updater test fixturE\n", FIXTURE_SIG, "9.9.9").is_err());
-        assert!(verify(FIXTURE, FIXTURE_SIG, "9.9.10").is_err());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn download_checks_signature() {
-        use axum::routing::get;
-        let app = axum::Router::new()
-            .route("/good.exe", get(|| async { FIXTURE.to_vec() }))
-            .route(
-                "/bad.exe",
-                get(|| async { b"DATO COR updater test fixturE\n".to_vec() }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let platform = |path: &str| Platform {
-            url: format!("http://127.0.0.1:{port}{path}"),
-            signature: FIXTURE_SIG.into(),
-            size: None,
-        };
-        let mut last = None;
-        let data = download_verified(&client, &platform("/good.exe"), "9.9.9", |p| last = p)
-            .await
-            .unwrap();
-        assert_eq!(data, FIXTURE);
-        assert_eq!(last, Some(1.0));
-        let err = download_verified(&client, &platform("/bad.exe"), "9.9.9", |_| {})
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("签名校验失败"), "{err}");
-        let err = download_verified(&client, &platform("/missing.exe"), "9.9.9", |_| {})
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("404"), "{err}");
-    }
-
-    #[test]
-    fn rejects_bad_signatures() {
-        assert!(verify(b"data", "not-base64!!", "0.3.0").is_err());
-        // 格式对但不是这把钥匙签的：用一个随便的 minisign 签名
-        let foreign = base64::engine::general_purpose::STANDARD.encode(
-            "untrusted comment: x\nRUQ+qyeJA0KpuR3a0WbHDYhfWd2aVOhAwq9ZbNt+K8L9Z5DK7Xw4gKbLbuGiY+M+DcJ4G6r1pLzlzJwKHYhaN9cS7WNd1Ql9Ewo=\ntrusted comment: timestamp:1\tfile:DATO-COR_0.3.0_x64-setup.exe\nAAAA\n",
-        );
-        assert!(verify(b"data", &foreign, "0.3.0").is_err());
-    }
-
-    #[test]
-    fn mac_update_file_name_carries_version() {
-        assert!(signed_for_version(
-            "timestamp:1\tfile:DATO-OCR_0.3.4_macos-arm64.app.tar.gz",
-            "0.3.4"
-        ));
-    }
-
-    #[cfg(target_os = "macos")]
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("dato-update-test-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn mac_bundle_of_exe() {
-        use std::path::Path;
-        let b = mac::bundle_of(Path::new(
-            "/Applications/DATO OCR.app/Contents/MacOS/chenocr",
-        ))
-        .unwrap();
-        assert_eq!(b, Path::new("/Applications/DATO OCR.app"));
-        // 开发版不在 .app 里
-        assert!(mac::bundle_of(Path::new("/x/target/debug/chenocr")).is_err());
-        let err = mac::bundle_of(Path::new(
-            "/private/var/folders/x/AppTranslocation/ABC/d/DATO OCR.app/Contents/MacOS/chenocr",
-        ))
-        .unwrap_err();
-        assert!(err.to_string().contains("应用程序"), "{err}");
-    }
-
-    /// 打包 → 解开 → 换掉旧的：内容换成新的，旁边不留临时文件夹
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn mac_extract_and_replace() {
-        let root = scratch("replace");
-        let fake_app = |dir: &std::path::Path, marker: &str| {
-            let app = dir.join("DATO OCR.app");
-            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
-            std::fs::write(app.join("Contents/MacOS/chenocr"), marker).unwrap();
-            app
-        };
-        let installed = fake_app(&root.join("Applications"), "old");
-        let src = root.join("src");
-        fake_app(&src, "new");
-        let archive = root.join("DATO-OCR_9.9.9_macos-arm64.app.tar.gz");
-        let ok = std::process::Command::new("/usr/bin/tar")
-            .env("COPYFILE_DISABLE", "1")
-            .arg("-czf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&src)
-            .arg("DATO OCR.app")
-            .status()
-            .unwrap();
-        assert!(ok.success());
-
-        let work = root.join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        let new_app = mac::extract(&archive, &work).unwrap();
-        mac::replace(&installed, &new_app).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(installed.join("Contents/MacOS/chenocr")).unwrap(),
-            "new"
-        );
-        let left: Vec<_> = std::fs::read_dir(root.join("Applications"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-            .collect();
-        assert_eq!(left, vec!["DATO OCR.app"]);
-
-        // 包里不是正好一个 .app 的不认
-        let empty = root.join("empty");
-        std::fs::create_dir_all(empty.join("x")).unwrap();
-        let bad = root.join("bad.tar.gz");
-        std::process::Command::new("/usr/bin/tar")
-            .arg("-czf")
-            .arg(&bad)
-            .arg("-C")
-            .arg(&empty)
-            .arg("x")
-            .status()
-            .unwrap();
-        let work2 = root.join("work2");
-        std::fs::create_dir_all(&work2).unwrap();
-        assert!(mac::extract(&bad, &work2).is_err());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// 文件夹没有写权限时不动原来的应用，报一个能看懂的错
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn mac_replace_without_permission_keeps_old() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = scratch("perm");
-        let apps = root.join("Applications");
-        let installed = apps.join("DATO OCR.app");
-        std::fs::create_dir_all(&installed).unwrap();
-        let new_app = root.join("new/DATO OCR.app");
-        std::fs::create_dir_all(&new_app).unwrap();
-        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let err = mac::replace(&installed, &new_app).unwrap_err();
-        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(err.to_string().contains("没有权限"), "{err}");
-        assert!(installed.exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+#[path = "update/update_tests.rs"]
+mod tests;

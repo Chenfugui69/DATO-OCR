@@ -20,7 +20,7 @@ fn target() -> Result<Target, String> {
         .ok_or("cannot find the DATO OCR data folder")?
         .join("mcp.json");
     let raw = std::fs::read_to_string(&file).map_err(|_| {
-        "DATO OCR is not running, or Settings → AI Tools → \"Allow AI tools to connect\" is off"
+        "DATO OCR is not running, or Settings → AI → AI Tools (MCP) → \"Allow AI tools to connect\" is off"
             .to_string()
     })?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;

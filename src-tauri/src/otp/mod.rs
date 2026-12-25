@@ -10,6 +10,7 @@
 
 pub mod mail;
 mod mail_text;
+pub mod recent;
 mod sms_text;
 
 use std::path::Path;
@@ -50,7 +51,12 @@ pub fn first_sight(code: &str) -> bool {
 }
 
 pub fn start(app: &AppHandle) {
-    mail::reconfigure(app);
+    // 另起一条线程：要先取邮箱密码，macOS 上会停在钥匙串的授权框上等用户点。这里是启动时、主线程上，
+    // 在这儿等的话框没点之前托盘、快捷键、窗口全都没反应
+    let mail_app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("otp-mail-start".into())
+        .spawn(move || mail::reconfigure(&mail_app));
 
     // 收到的验证码（别的设备同步来的）到期也要删，所以哪个平台都开
     let sweeper = app.clone();
@@ -59,6 +65,10 @@ pub fn start(app: &AppHandle) {
         .spawn(move || loop {
             std::thread::sleep(EXPIRE_CHECK);
             remove_expired(&sweeper);
+            // 扫到了、一直没点「添加」的两步验证密钥也按时从内存里丢掉
+            crate::totp::sweep_drafts();
+            // 输入框旁边的提示：手里的验证码过期了、刚给了「辅助功能」权限，要重新看开不开
+            crate::code_hint::tick(&sweeper);
         });
 
     if !platform::sms_supported() {
@@ -76,7 +86,8 @@ pub fn start(app: &AppHandle) {
         .spawn(move || {
             for msg in rx {
                 if let Some(code) = extract(&msg.text) {
-                    tracing::info!(from = ?msg.sender, "短信里认出验证码");
+                    // 发件人号码、短信内容、验证码都不进日志
+                    tracing::info!("短信里认出验证码");
                     // 短信只有 iPhone 收得到，转发到 Mac 的也是从 iPhone 来的
                     let source = crate::i18n::text("信息");
                     let from = Found {
@@ -108,6 +119,8 @@ fn deliver(app: &AppHandle, code: &str, from: &Found) {
         tracing::debug!("这个验证码刚处理过，不再提示");
         return;
     }
+    // 光标可能正在验证码框里等着：先给输入框旁边的提示，再去写剪贴板、存历史。历史关着也照样提示
+    crate::code_hint::received(app, code, from.source, from.origin);
     let st = state(app);
     let id = if st.settings.read().clipboard.enabled {
         crate::clipboard::store_otp(
@@ -128,13 +141,34 @@ fn deliver(app: &AppHandle, code: &str, from: &Found) {
         html: None,
         rtf: None,
     };
-    if let Err(err) = crate::clipboard::write_own(app, &payload, id) {
+    // 带上「别记」的标记：我们自己的历史按设置记（打码、到时删），别的剪贴板工具、系统的云剪贴板不该留着它
+    if let Err(err) = crate::clipboard::write_code(app, &payload, id) {
         tracing::warn!("验证码写入剪贴板失败：{err}");
         return;
     }
-    wm::toast(app, "success", format!("验证码 {code} 已复制"));
+    let mask = st.settings.read().clipboard.otp_mask;
+    wm::toast(app, "success", copied_text(code, None, mask));
     if let Some(id) = id {
         crate::sync::on_local(app, id);
+    }
+}
+
+/// 右下角那句话。历史里打码的，这里也不写数字：旁边有人、正在共享屏幕时一样看得见
+pub fn copied_text(code: &str, from: Option<&str>, mask: bool) -> String {
+    match (from, mask) {
+        (None, true) => "验证码已复制".into(),
+        (None, false) => format!("验证码 {code} 已复制"),
+        (Some(from), true) => format!("验证码已复制（来自 {from}）"),
+        (Some(from), false) => format!("验证码 {code} 已复制（来自 {from}）"),
+    }
+}
+
+/// 别的设备来的、没写进剪贴板（用户关了「自动写入剪贴板」）
+pub fn received_text(code: &str, from: &str, mask: bool) -> String {
+    if mask {
+        format!("收到验证码（来自 {from}）")
+    } else {
+        format!("收到验证码 {code}（来自 {from}）")
     }
 }
 
@@ -153,5 +187,21 @@ fn remove_expired(app: &AppHandle) {
         }
         Ok(_) => {}
         Err(err) => tracing::warn!("查到期的验证码失败：{err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 打码开着时，右下角那句话里不能有数字
+    #[test]
+    fn masked_messages_never_show_the_code() {
+        for from in [None, Some("MacBook")] {
+            assert!(!copied_text("482913", from, true).contains("482913"));
+            assert!(copied_text("482913", from, false).contains("482913"));
+        }
+        assert!(!received_text("482913", "MacBook", true).contains("482913"));
+        assert!(received_text("482913", "MacBook", false).contains("482913"));
     }
 }

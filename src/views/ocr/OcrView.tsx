@@ -14,12 +14,14 @@ import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
 import { useEvent } from '@/lib/events';
+import { ocrEngineLabel } from '@/lib/format';
 import { capture, ocr } from '@/lib/ipc';
-import { assetUrl, modKey } from '@/lib/platform';
+import { accelLabel, assetUrl, modKey } from '@/lib/platform';
 import { useSettings, useSettingsStore } from '@/lib/settings';
 import type { OcrJob } from '@/lib/types';
 import { Button, EmptyState, Skeleton, Spinner, Switch } from '@/ui/controls';
 import { DropdownMenu, notify } from '@/ui/overlays';
+import { ScrollArea } from '@/ui/ScrollArea';
 import { TitleBar } from '@/ui/TitleBar';
 import { AiChat } from '@/views/ai/AiChat';
 import { TranslateBox } from '@/views/translate/TranslateBox';
@@ -33,6 +35,8 @@ const AI_MIN = 300;
 const AI_MAX = 900;
 /** 列之间拖动条的宽度 */
 const GUTTER = 8;
+/** 三列两边的留白，和 ocr.css 里 .ocr-body 的左右内边距是同一个数 */
+const BODY_PAD = 16;
 /** AI 列滑出去用多久；最大化时（窗口不变宽）几列让出地方的过渡用多久 */
 const AI_OUT_MS = 180;
 const AI_GRID_MS = 280;
@@ -298,7 +302,7 @@ export default function OcrView() {
   const autoCopy = settings?.ocr.autoCopy ?? true;
   const result = job?.result;
   const info = result
-    ? `${result.engine} · ${(result.elapsedMs / 1000).toFixed(1)}s${job?.copied ? ` · ${t('ocr.autoCopied')}` : ''}`
+    ? `${ocrEngineLabel(result.engine)} · ${(result.elapsedMs / 1000).toFixed(1)}s${job?.copied ? ` · ${t('ocr.autoCopied')}` : ''}`
     : job?.status === 'running'
       ? t('ocr.running')
       : '';
@@ -311,7 +315,11 @@ export default function OcrView() {
       />
       {!job ? (
         <div className="ocr-empty">
-          <EmptyState icon={ScanText} title={t('ocr.noJob')} description={t('ocr.noJobDesc')} />
+          <EmptyState
+            icon={ScanText}
+            title={t('ocr.noJob')}
+            description={settings?.hotkeys.ocr ? t('ocr.noJobDesc', { key: accelLabel(settings.hotkeys.ocr) }) : t('ocr.noJobDescNoKey')}
+          />
         </div>
       ) : (
         <div
@@ -364,7 +372,7 @@ export default function OcrView() {
             className={clsx('ocr-side', showTranslate && job.status === 'done' && 'ocr-side--split')}
             style={showTranslate && job.status === 'done' ? { gridTemplateRows: `minmax(0, ${textSplit}fr) ${GUTTER}px minmax(0, ${1 - textSplit}fr)` } : undefined}
           >
-            <div ref={listRef} className="ocr-text">
+            <ScrollArea ref={listRef} edges="both" watch className="ocr-text">
               {structured ? (
                 <StructuredResult
                   state={structured}
@@ -408,7 +416,7 @@ export default function OcrView() {
                   ))}
                 </div>
               )}
-            </div>
+            </ScrollArea>
             {showTranslate && job.status === 'done' && (
               <>
                 <div
@@ -428,7 +436,7 @@ export default function OcrView() {
                   }}
                 />
                 <div className="ocr-translate">
-                  <TranslateBox text={fullText} />
+                  <TranslateBox text={fullText} fadeEdges />
                 </div>
               </>
             )}
@@ -442,7 +450,7 @@ export default function OcrView() {
                   // 拖的是 AI 列的左边：往左拖变宽，图片和文字两列按比例让出空间
                   const body = e.currentTarget.parentElement?.getBoundingClientRect();
                   if (!body) return;
-                  const right = body.right - 12;
+                  const right = body.right - BODY_PAD;
                   const max = Math.min(AI_MAX, body.width - 360);
                   let last = aiWidthRef.current;
                   dragSplitter(
@@ -456,14 +464,15 @@ export default function OcrView() {
                 }}
               />
               <div className="ocr-translate ocr-ai" data-phase={ai} style={gridAnim ? { minWidth: aiWidth } : undefined}>
-                <AiChat context={{ text: fullText, images: [], source: 'ocr' }} resetKey={job.id} />
+                <AiChat compact origin="ocr" context={{ text: fullText, images: [], source: 'ocr' }} resetKey={job.id} />
               </div>
             </>
           )}
         </div>
       )}
-      <footer className="ocr-foot cn-hairline-top">
-        <Button variant="primary" icon={Copy} disabled={!fullText} onClick={copyAll}>
+      <footer className="ocr-foot">
+        {/* 表格 / 公式的结果自己带一个蓝色的"复制"：这时这里让成普通按钮，一屏只留一块主色 */}
+        <Button variant={structured?.status === 'done' ? 'secondary' : 'primary'} icon={Copy} disabled={!fullText} onClick={copyAll}>
           {t('ocr.copyAll')}
         </Button>
         <Button
@@ -483,7 +492,8 @@ export default function OcrView() {
         <DropdownMenu
           align="start"
           items={[
-            { label: t('ocr.rerunRapid'), onSelect: () => rerun('rapid', false) },
+            // 包里没带 RapidOCR（macOS 版）时选它其实跑的是系统识字，和下面那一项重复
+            ...(engines.data?.rapid ? [{ label: t('ocr.rerunRapid'), onSelect: () => rerun('rapid', false) }] : []),
             ...(engines.data?.paddle ? [{ label: t('ocr.rerunPaddle'), onSelect: () => rerun('paddle', false) }] : []),
             { label: t('ocr.rerunSystem'), onSelect: () => rerun('system', false) },
             { separator: true },
@@ -493,7 +503,7 @@ export default function OcrView() {
         >
           <Button disabled={!job || job.status === 'running'}>
             {t('ocr.rerun')}
-            <ChevronDown size={12} strokeWidth={1.5} />
+            <ChevronDown size={14} strokeWidth={2} className="ocr-foot__chev" />
           </Button>
         </DropdownMenu>
         <DropdownMenu
@@ -505,22 +515,23 @@ export default function OcrView() {
         >
           <Button disabled={!job || job.status === 'running' || structured?.status === 'running'}>
             {t('ocr.structured.menu')}
-            <ChevronDown size={12} strokeWidth={1.5} />
+            <ChevronDown size={14} strokeWidth={2} className="ocr-foot__chev" />
           </Button>
         </DropdownMenu>
-        <span style={{ flex: 1 }} />
-        <label className="ocr-toggle">
-          <Switch
-            checked={autoCopy}
-            onChange={(v) => void useSettingsStore.getState().update((d) => void (d.ocr.autoCopy = v)).catch(notify.error)}
-            label={t('ocr.autoCopy')}
-          />
-          {t('ocr.autoCopy')}
-        </label>
-        <label className="ocr-toggle">
-          <Switch checked={keepBreaks} onChange={setKeepBreaks} label={t('ocr.keepBreaks')} />
-          {t('ocr.keepBreaks')}
-        </label>
+        <div className="ocr-foot__toggles">
+          <label className="ocr-toggle">
+            <Switch
+              checked={autoCopy}
+              onChange={(v) => void useSettingsStore.getState().update((d) => void (d.ocr.autoCopy = v)).catch(notify.error)}
+              label={t('ocr.autoCopy')}
+            />
+            {t('ocr.autoCopy')}
+          </label>
+          <label className="ocr-toggle">
+            <Switch checked={keepBreaks} onChange={setKeepBreaks} label={t('ocr.keepBreaks')} />
+            {t('ocr.keepBreaks')}
+          </label>
+        </div>
       </footer>
     </div>
   );

@@ -36,9 +36,11 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { forwardRef, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { keyLabel } from '@/lib/platform';
+import { PRESET_BLUE } from '@/lib/presetColors';
 import { Tooltip } from '@/ui/overlays';
 
 import {
@@ -49,10 +51,12 @@ import {
   HIGHLIGHT_COLORS,
   HIGHLIGHT_WIDTHS,
   LINE_WIDTHS,
+  MASK_COLORS,
   PEN_WIDTHS,
   PRESET_COLORS,
   type ArrowStyle,
   type Dash,
+  type MaskMode,
   type MeasureUnit,
   type Numbering,
   type TextStyle,
@@ -68,9 +72,9 @@ export type ActionId =
   | 'qr'
   | 'table'
   | 'formula'
-  | 'redact'
   | 'ai'
   | 'longshot'
+  | 'collage'
   | 'record'
   | 'pin'
   | 'save'
@@ -107,6 +111,15 @@ const LongshotIcon: ActionIcon = ({ size = 18, strokeWidth = 1.5 }) => (
   </svg>
 );
 
+/** 多选框拼图：两个错开的方框，右上角一个加号（"再框一块"） */
+const CollageIcon: ActionIcon = ({ size = 18, strokeWidth = 1.5 }) => (
+  <svg {...svgProps(size, strokeWidth)}>
+    <rect x="3" y="3" width="10" height="8" rx="1.5" />
+    <rect x="11" y="14" width="10" height="7" rx="1.5" />
+    <path d="M18 4v6M15 7h6" />
+  </svg>
+);
+
 /** GIF：方框里用线条写的 G、I、F */
 export const GifIcon: ActionIcon = ({ size = 18, strokeWidth = 1.5 }) => (
   <svg {...svgProps(size, strokeWidth)}>
@@ -115,7 +128,7 @@ export const GifIcon: ActionIcon = ({ size = 18, strokeWidth = 1.5 }) => (
   </svg>
 );
 
-/** 自动打码：取景框的四个角，中间一块马赛克（和手动马赛克的方格区分开：这个是"找出来再打"） */
+/** 自动打码：取景框的四个角，中间一块马赛克（和框选、涂抹区分开：这个是"找出来再打"） */
 const RedactIcon: ActionIcon = ({ size = 18, strokeWidth = 1.5 }) => (
   <svg {...svgProps(size, strokeWidth)}>
     <path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3" />
@@ -180,9 +193,9 @@ export const ACTION_ICONS: Record<ActionId, ActionIcon> = {
   qr: ScanQrCode,
   table: Table2,
   formula: Sigma,
-  redact: RedactIcon,
   ai: Sparkles,
   longshot: LongshotIcon,
+  collage: CollageIcon,
   record: RecordIcon,
   pin: Pin,
   save: Download,
@@ -192,16 +205,17 @@ export const ACTION_ICONS: Record<ActionId, ActionIcon> = {
   undo: Undo2,
 };
 
+/** 截图、编辑窗口自己认的键。识字、长截图走的是全局快捷键，用户能改，由调用方给（见 ToolbarProps.hotkeys） */
 const ACTION_KEYS: Record<ActionId, string> = {
   undo: 'Ctrl+Z',
-  ocr: 'F3',
+  ocr: '',
   translate: 'Ctrl+T',
   qr: '',
   table: '',
   formula: '',
-  redact: '',
   ai: '',
-  longshot: 'F2',
+  longshot: '',
+  collage: 'B',
   record: 'Ctrl+G',
   pin: 'Ctrl+P',
   save: 'Ctrl+S',
@@ -240,7 +254,7 @@ function ToolButton({
   members?: string[];
   /** 截图里识别到了这个组能处理的东西（二维码、表格）：按钮上亮一个小点提示 */
   hint?: boolean;
-  /** 正在做（自动打码在识字）：图标换成转圈，按钮算按下，再点一下由调用方取消 */
+  /** 正在做（自动打码在识字）：图标换成转圈，点了还是原来的作用 */
   busy?: boolean;
   onClick: () => void;
   /** 右键（识别组在直接识别时：右键展开整个组） */
@@ -254,10 +268,10 @@ function ToolButton({
         data-group-id={groupId}
         data-members={members?.join(' ')}
         data-hint={hint || undefined}
-        className={clsx('an-btn', (active || busy) && 'an-btn--active', primary && 'an-btn--primary', danger && 'an-btn--danger', groupId && 'an-btn--group', busy && 'an-btn--busy')}
+        className={clsx('an-btn', active && 'an-btn--active', primary && 'an-btn--primary', danger && 'an-btn--danger', groupId && 'an-btn--group')}
         disabled={disabled}
         aria-label={label}
-        aria-pressed={active || busy}
+        aria-pressed={active}
         aria-busy={busy || undefined}
         onClick={onClick}
         onContextMenu={
@@ -276,7 +290,7 @@ function ToolButton({
   );
 }
 
-const Sep = () => <span className="an-sep" />;
+export const Sep = () => <span className="an-sep" />;
 
 export interface ToolbarProps {
   /** 绘制工具的顺序（设置里可调），不给就是默认顺序；可以有按钮组（`group:组名`） */
@@ -290,8 +304,12 @@ export interface ToolbarProps {
   onAction: (a: ActionId) => void;
   disabledTools?: Partial<Record<Tool, boolean>>;
   disabledActions?: Partial<Record<ActionId, boolean>>;
-  /** 正在做的动作：值是这时按钮的提示（比如"正在找敏感信息，点一下取消"），按钮转圈、再点由 onAction 取消 */
-  busyActions?: Partial<Record<ActionId, string>>;
+  /** 正开着的动作（拼图点一下进、再点退出）：按钮算按下，在按钮组里时组按钮换成它的图标 */
+  activeAction?: ActionId | null;
+  /** 自动打码正在识字：马赛克按钮（或者装着它的组）转圈 */
+  redacting?: boolean;
+  /** 能对现在这个选区起作用的全局快捷键（显示用的写法）。没有的就不写，别提示一个按了没反应的键 */
+  hotkeys?: Partial<Record<ActionId, string>>;
   /** 设置里藏起来的按钮 */
   hidden?: string[];
   /** 按钮组（顺序里写作 `group:组名`） */
@@ -307,6 +325,8 @@ export interface ToolbarProps {
   groupDirect?: Record<string, { action: ActionId; label: string }>;
   className?: string;
   style?: React.CSSProperties;
+  /** 最宽能有多宽（截图：这块屏的宽度）。放得下时不起作用；放不下就收窄间距和按钮，「取消」「完成」一定留在屏幕里 */
+  maxWidth?: number;
   /** 给了就能拖：最左边多一个拖动把手，按住把手（或工具条上按钮之间的空处）拖动时调它 */
   onDragStart?: (e: React.PointerEvent<HTMLDivElement>) => void;
 }
@@ -351,7 +371,9 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
     onAction,
     disabledTools,
     disabledActions,
-    busyActions,
+    activeAction,
+    redacting,
+    hotkeys,
     hidden,
     groups,
     openGroup,
@@ -361,11 +383,26 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
     groupDirect,
     className,
     style,
+    maxWidth,
     onDragStart,
   },
   ref,
 ) {
   const { t } = useTranslation();
+  const bar = useRef<HTMLDivElement>(null);
+  useImperativeHandle(ref, () => bar.current!);
+  // 每次重画完先按原样量一次，才知道放不放得下（按钮、顺序、屏幕都可能变了）。
+  // 子组件的副作用先跑：外面量工具条大小、摆位置时，已经是收窄之后的了，不会闪一下
+  useLayoutEffect(() => {
+    const el = bar.current;
+    if (!el || maxWidth === undefined) return;
+    delete el.dataset.tight;
+    el.style.maxWidth = '';
+    if (el.offsetWidth <= maxWidth) return;
+    // 左右各留 4，不贴死在屏幕边上
+    el.dataset.tight = '';
+    el.style.maxWidth = `${maxWidth - 8}px`;
+  });
   const groupOf = (entry: string) => (entry.startsWith(GROUP_PREFIX) ? groups?.find((g) => GROUP_PREFIX + g.id === entry) : undefined);
   // 组里的按钮全藏了，组也不显示
   const shown = (id: string) => {
@@ -377,20 +414,20 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
   const actions = (allActions as string[][]).map((g) => g.filter(shown)).filter((g) => g.length > 0);
   const groupButton = (entry: string) => {
     const g = groupOf(entry)!;
-    // 组里的工具正在用：组按钮显示那个工具、算按下
-    const current = tool && g.items.includes(tool) ? tool : null;
+    // 组里的工具正在用、动作正开着：组按钮显示那一个、算按下
+    const current = tool && g.items.includes(tool) ? tool : activeAction && g.items.includes(activeAction) ? activeAction : null;
     const toggle = () => onGroup?.(openGroup === g.id ? null : g.id);
     const direct = current ? undefined : groupDirect?.[g.id];
     return (
       <ToolButton
         key={entry}
-        icon={current ? TOOL_ICONS[current] : (groupIcons?.[g.id] ?? groupIcon(g))}
+        icon={current ? itemIcon(current) : (groupIcons?.[g.id] ?? groupIcon(g))}
         label={direct ? direct.label : groupLabel(g, t)}
         active={openGroup === g.id || !!current}
         groupId={g.id}
         members={g.items}
         hint={groupHints?.[g.id]}
-        busy={g.items.some((i) => !!busyActions?.[i as ActionId])}
+        busy={redacting && g.items.includes('mosaic')}
         onClick={
           direct
             ? () => {
@@ -405,7 +442,7 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
   };
   return (
     <div
-      ref={ref}
+      ref={bar}
       className={clsx('an-toolbar cn-glass', className)}
       style={style}
       onPointerDown={(e) => {
@@ -431,6 +468,7 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
             shortcut={TOOL_KEYS[id]}
             active={tool === id}
             disabled={disabledTools?.[id]}
+            busy={redacting && id === 'mosaic'}
             toolId={id}
             onClick={() => onTool(tool === id ? null : id)}
           />
@@ -443,7 +481,7 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
         </>
       )}
       {actions.map((group, gi) => (
-        <span key={gi} style={{ display: 'contents' }}>
+        <span key={gi} className="an-cluster">
           <Sep />
           {group.map((entry) => {
             if (entry.startsWith(GROUP_PREFIX)) return groupButton(entry);
@@ -454,12 +492,12 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
               <ToolButton
                 key={id}
                 icon={ACTION_ICONS[id]}
-                label={busyActions?.[id] ?? t(`actions.${id}`)}
-                shortcut={ACTION_KEYS[id]}
+                label={t(`actions.${id}`)}
+                shortcut={hotkeys?.[id] || ACTION_KEYS[id]}
+                active={activeAction === id || undefined}
                 primary={id === 'done'}
                 danger={id === 'cancel'}
                 disabled={disabledActions?.[id]}
-                busy={!!busyActions?.[id]}
                 onClick={() => onAction(id)}
               />
             );
@@ -475,24 +513,25 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
 /**
  * 二级工具条要对准的位置：主工具条上 `tool` 那个按钮的水平中心（相对工具条左边，CSS 像素）。
  * 以前二级条贴着主工具条右边放，点左边的画笔，选项却出在最右边，看不出是谁的。
+ * `barWidth`：工具条会换行的（编辑窗口）给上，宽度变了按钮的位置也跟着变
  */
-export function useToolAnchor(barRef: RefObject<HTMLElement | null>, tool: Tool | null): number | null {
+export function useToolAnchor(barRef: RefObject<HTMLElement | null>, tool: Tool | null, barWidth = 0): number | null {
   const [x, setX] = useState<number | null>(null);
   useLayoutEffect(() => {
     // 工具在按钮组里的话对准组按钮
     const btn = tool ? barRef.current?.querySelector<HTMLElement>(`[data-tool="${tool}"], [data-members~="${tool}"]`) : null;
     setX(btn ? btn.offsetLeft + btn.offsetWidth / 2 : null);
-  }, [barRef, tool]);
+  }, [barRef, tool, barWidth]);
   return x;
 }
 
 /** 组按钮的水平中心（相对工具条左边） */
-export function useGroupAnchor(barRef: RefObject<HTMLElement | null>, group: string | null): number | null {
+export function useGroupAnchor(barRef: RefObject<HTMLElement | null>, group: string | null, barWidth = 0): number | null {
   const [x, setX] = useState<number | null>(null);
   useLayoutEffect(() => {
     const btn = group ? barRef.current?.querySelector<HTMLElement>(`[data-group-id="${group}"]`) : null;
     setX(btn ? btn.offsetLeft + btn.offsetWidth / 2 : null);
-  }, [barRef, group]);
+  }, [barRef, group, barWidth]);
   return x;
 }
 
@@ -505,8 +544,10 @@ export const GroupBar = forwardRef<
     hidden?: string[];
     disabledActions?: Partial<Record<ActionId, boolean>>;
     disabledTools?: Partial<Record<Tool, boolean>>;
-    /** 正在做的动作（见 ToolbarProps.busyActions） */
-    busyActions?: Partial<Record<ActionId, string>>;
+    /** 见 ToolbarProps.activeAction */
+    activeAction?: ActionId | null;
+    /** 见 ToolbarProps.redacting */
+    redacting?: boolean;
     /** 截图里识别到了的（二维码、表格）：那个按钮亮起来 */
     hints?: string[];
     onTool: (t: Tool | null) => void;
@@ -514,7 +555,7 @@ export const GroupBar = forwardRef<
     onClose: () => void;
     style?: React.CSSProperties;
   }
->(function GroupBar({ group, tool, hidden, disabledActions, disabledTools, busyActions, hints, onTool, onAction, onClose, style }, ref) {
+>(function GroupBar({ group, tool, hidden, disabledActions, disabledTools, activeAction, redacting, hints, onTool, onAction, onClose, style }, ref) {
   const { t } = useTranslation();
   return (
     <div ref={ref} className="an-groupbar cn-glass" style={style} onPointerDown={(e) => e.stopPropagation()}>
@@ -522,15 +563,15 @@ export const GroupBar = forwardRef<
         .filter((id) => !hidden?.includes(id))
         .map((id) => {
           const isTool = (TOOLS as string[]).includes(id);
-          const busy = !isTool && busyActions?.[id as ActionId];
+          const busy = redacting && id === 'mosaic';
           const I = itemIcon(id);
-          const label = busy || (isTool ? t(`tools.${id}`) : t(`actions.${id}`));
+          const label = isTool ? t(`tools.${id}`) : t(`actions.${id}`);
           const disabled = isTool ? disabledTools?.[id as Tool] : disabledActions?.[id as ActionId];
           return (
             <button
               key={id}
               type="button"
-              className={clsx('an-groupbar__item', isTool && tool === id && 'an-groupbar__item--active', hints?.includes(id) && 'an-groupbar__item--hint')}
+              className={clsx('an-groupbar__item', (isTool ? tool === id : activeAction === id) && 'an-groupbar__item--active', hints?.includes(id) && 'an-groupbar__item--hint')}
               disabled={disabled}
               data-tool={isTool ? id : undefined}
               onClick={() => {
@@ -548,9 +589,10 @@ export const GroupBar = forwardRef<
   );
 });
 
-function SizeDots({ sizes, value, onChange, label }: { sizes: number[]; value: number; onChange: (v: number) => void; label: string }) {
+/** `tip`：悬停时的说明（画笔、涂抹能用滚轮微调，光看三个点看不出来） */
+function SizeDots({ sizes, value, onChange, label, tip }: { sizes: number[]; value: number; onChange: (v: number) => void; label: string; tip?: string }) {
   const max = Math.max(...sizes);
-  return (
+  const dots = (
     <div className="an-group" role="radiogroup" aria-label={label}>
       {sizes.map((s) => (
         <button
@@ -565,6 +607,12 @@ function SizeDots({ sizes, value, onChange, label }: { sizes: number[]; value: n
         </button>
       ))}
     </div>
+  );
+  if (!tip) return dots;
+  return (
+    <Tooltip content={tip} side="top">
+      {dots}
+    </Tooltip>
   );
 }
 
@@ -590,11 +638,18 @@ function Opacity({ value, onChange, label }: { value: number; onChange: (v: numb
   );
 }
 
-function Choice({ active, onClick, children, label }: { active: boolean; onClick: () => void; children: ReactNode; label: string }) {
-  return (
+/** `tip`：悬停时的说明，光看名字看不出来的才给 */
+export function Choice({ active, onClick, children, label, tip }: { active: boolean; onClick: () => void; children: ReactNode; label: string; tip?: string }) {
+  const button = (
     <button type="button" className={clsx('an-choice', active && 'an-choice--active')} aria-pressed={active} aria-label={label} onClick={onClick}>
       {children}
     </button>
+  );
+  if (!tip) return button;
+  return (
+    <Tooltip content={tip} side="top">
+      {button}
+    </Tooltip>
   );
 }
 
@@ -623,7 +678,7 @@ function Colors({ value, onChange, palette = PRESET_COLORS }: { value: string; o
 const MEASURE_WIDTHS = [1, 2, 4];
 const WATERMARK_SIZES = [14, 18, 28];
 const WATERMARK_ANGLES = [0, -30, -45];
-const WATERMARK_COLORS = ['#808080', '#FFFFFF', '#000000', '#FF3B30', '#007AFF'];
+const WATERMARK_COLORS = ['#808080', '#FFFFFF', '#000000', '#FF3B30', PRESET_BLUE];
 
 /** 水印的选项：开关、文字、字号、角度、透明度、颜色。选了这个工具就默认打开 */
 function WatermarkOptions({ o, onChange }: { o: ToolOptions['watermark']; onChange: (patch: Partial<ToolOptions['watermark']>) => void }) {
@@ -773,11 +828,16 @@ export const SubToolbar = forwardRef<
     onChange: (o: ToolOptions) => void;
     /** 模板工具：把当前的标注存成模板，返回是否存成了 */
     onSaveTemplate?: () => boolean;
+    /** 自动打码：正在找时 `onRun` 是取消 */
+    redact?: { busy: boolean; disabled: boolean; onRun: () => void };
+    /** 画笔、涂抹怎么用滚轮调粗细：直接滚，还是要按着 ⌥ / Alt（图能滚动时，滚轮留给滚图） */
+    sizeWheel?: 'plain' | 'alt';
     style?: React.CSSProperties;
     className?: string;
   }
->(function SubToolbar({ tool, options, onChange, onSaveTemplate, style, className }, ref) {
+>(function SubToolbar({ tool, options, onChange, onSaveTemplate, redact, sizeWheel = 'plain', style, className }, ref) {
   const { t } = useTranslation();
+  const wheelTip = (label: string) => `${label} · ${sizeWheel === 'alt' ? t('tools.sizeAltWheel', { key: keyLabel('Alt') }) : t('tools.sizeWheel')}`;
   const set = <K extends Tool>(k: K, patch: Partial<ToolOptions[K]>) => onChange({ ...options, [k]: { ...options[k], ...patch } });
 
   let body: ReactNode = null;
@@ -849,7 +909,13 @@ export const SubToolbar = forwardRef<
       const o = options.pen;
       body = (
         <>
-          <SizeDots label={t('tools.lineWidth')} sizes={PEN_WIDTHS} value={o.lineWidth} onChange={(v) => set('pen', { lineWidth: v })} />
+          <SizeDots
+            label={t('tools.lineWidth')}
+            tip={wheelTip(t('tools.lineWidth'))}
+            sizes={PEN_WIDTHS}
+            value={o.lineWidth}
+            onChange={(v) => set('pen', { lineWidth: v })}
+          />
           <Sep />
           <Colors value={o.color} onChange={(c) => set('pen', { color: c })} />
         </>
@@ -964,32 +1030,65 @@ export const SubToolbar = forwardRef<
       break;
     case 'mosaic': {
       const o = options.mosaic;
+      const modes: [MaskMode, string, string][] = [
+        ['blur', t('tools.maskSoft'), t('tools.maskSoftTip')],
+        ['pixelate', t('tools.maskCells'), t('tools.maskCellsTip')],
+        ['solid', t('tools.maskSolid'), t('tools.maskSolidTip')],
+      ];
       body = (
         <>
           <div className="an-group">
-            <Choice label={t('tools.mosaicBrush')} active={o.shape === 'brush'} onClick={() => set('mosaic', { shape: 'brush' })}>
-              <Brush size={14} strokeWidth={1.5} />
-            </Choice>
             <Choice label={t('tools.mosaicRect')} active={o.shape === 'rect'} onClick={() => set('mosaic', { shape: 'rect' })}>
-              <SquareDashed size={14} strokeWidth={1.5} />
+              <span className="an-choice__row">
+                <SquareDashed size={14} strokeWidth={1.5} />
+                {t('tools.mosaicRect')}
+              </span>
             </Choice>
+            <Choice label={t('tools.mosaicBrush')} active={o.shape === 'brush'} onClick={() => set('mosaic', { shape: 'brush' })}>
+              <span className="an-choice__row">
+                <Brush size={14} strokeWidth={1.5} />
+                {t('tools.mosaicBrush')}
+              </span>
+            </Choice>
+            {/* 自动打码是动作不是选项：点了就去识字，正在找时再点一下取消 */}
+            {redact && (
+              <Tooltip content={t('tools.mosaicAutoHint')} side="top">
+                <button type="button" className="an-choice" disabled={redact.disabled} aria-busy={redact.busy || undefined} onClick={redact.onRun}>
+                  <span className="an-choice__row">
+                    {redact.busy ? <LoaderCircle className="an-spin" size={14} strokeWidth={1.5} /> : <RedactIcon size={14} strokeWidth={2} />}
+                    {redact.busy ? t('tools.mosaicAutoBusy') : t('tools.mosaicAuto')}
+                  </span>
+                </button>
+              </Tooltip>
+            )}
           </div>
-          <Sep />
-          <SizeDots
-            label={o.shape === 'rect' ? t('tools.cellSize') : t('tools.brushSize')}
-            sizes={BRUSH_SIZES}
-            value={o.brushSize}
-            onChange={(v) => set('mosaic', { brushSize: v })}
-          />
           <Sep />
           <div className="an-group">
-            <Choice label={t('tools.pixelate')} active={o.mode === 'pixelate'} onClick={() => set('mosaic', { mode: 'pixelate' })}>
-              <span className="an-choice__text">{t('tools.pixelate')}</span>
-            </Choice>
-            <Choice label={t('tools.blur')} active={o.mode === 'blur'} onClick={() => set('mosaic', { mode: 'blur' })}>
-              <span className="an-choice__text">{t('tools.blur')}</span>
-            </Choice>
+            {modes.map(([mode, label, tip]) => (
+              <Choice key={mode} label={label} tip={tip} active={o.mode === mode} onClick={() => set('mosaic', { mode })}>
+                <span className="an-choice__text">{label}</span>
+              </Choice>
+            ))}
           </div>
+          {/* 画出来的和底下的内容没关系，深浅、格子大小不影响安全，所以不给调；粗细只在涂抹时有用 */}
+          {o.shape === 'brush' && (
+            <>
+              <Sep />
+              <SizeDots
+                label={t('tools.brushSize')}
+                tip={wheelTip(t('tools.brushSize'))}
+                sizes={BRUSH_SIZES}
+                value={o.brushSize}
+                onChange={(v) => set('mosaic', { brushSize: v })}
+              />
+            </>
+          )}
+          {o.mode === 'solid' && (
+            <>
+              <Sep />
+              <Colors value={o.color} palette={MASK_COLORS} onChange={(c) => set('mosaic', { color: c })} />
+            </>
+          )}
         </>
       );
       break;

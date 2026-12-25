@@ -1,5 +1,7 @@
 //! 设置、外观、热键、密钥、应用信息。
 
+use std::time::{Duration, Instant};
+
 use serde::Serialize;
 use tauri::AppHandle;
 use tauri_plugin_autostart::ManagerExt;
@@ -86,6 +88,9 @@ pub async fn settings_set(app: AppHandle, mut settings: Settings) -> AppResult<S
     {
         crate::otp::mail::reconfigure(&app);
     }
+    if before.codes != next.codes {
+        crate::code_hint::reconfigure(&app);
+    }
     if before.mcp != next.mcp {
         let ui = app.clone();
         std::thread::spawn(move || crate::mcp::reconfigure(&ui));
@@ -101,13 +106,25 @@ pub async fn settings_set(app: AppHandle, mut settings: Settings) -> AppResult<S
         let ui = app.clone();
         app.run_on_main_thread(move || translate::selection::apply_popup_material(&ui))?;
     }
-    if before.appearance != next.appearance {
+    // 主题、材质和软件图标分开比：只换图标时不能重设所有窗口的材质，不然毛玻璃会重建、闪一下
+    if before.appearance.theme != next.appearance.theme
+        || before.appearance.glass_effect != next.appearance.glass_effect
+    {
         let ui = app.clone();
         let theme = next.appearance.theme.clone();
         app.run_on_main_thread(move || {
             crate::platform::apply_theme(&ui, &theme);
             wm::refresh_visuals(&ui);
         })?;
+    }
+    if before.appearance.app_icon != next.appearance.app_icon {
+        crate::brand_icon::apply(&app);
+    }
+    if before.update != next.update
+        || before.general.offline_mode != next.general.offline_mode
+        || before.general.language != next.general.language
+    {
+        crate::update::settings_changed(&app);
     }
     Ok(next)
 }
@@ -270,8 +287,7 @@ pub struct SecretsStatus {
 pub async fn secrets_status(app: AppHandle) -> AppResult<SecretsStatus> {
     let st = state(&app);
     let get = |k: &str| -> Option<String> {
-        st.db
-            .with(|c| secrets::get(c, k))
+        secrets::get(&st.db, k)
             .ok()
             .flatten()
             .map(|s| secrets::masked(&s))
@@ -289,9 +305,7 @@ pub async fn secret_set(app: AppHandle, key: String, value: Option<String>) -> A
         "openai" => SECRET_OPENAI,
         _ => return Err(AppError::msg("未知密钥")),
     };
-    state(&app)
-        .db
-        .with(|c| secrets::set(c, key, value.as_deref()))
+    secrets::set(&state(&app).db, key, value.as_deref())
 }
 
 #[derive(Serialize)]
@@ -311,6 +325,10 @@ pub struct AppInfo {
 /// 换数据位置：记下来，然后重启，新进程在打开数据库之前把数据搬过去。`dir` 为空 = 搬回默认位置
 #[tauri::command]
 pub async fn data_dir_change(app: AppHandle, dir: Option<String>) -> AppResult<String> {
+    // 搬数据要重启：正在录屏、编辑窗口开着的时候不能不打招呼就退出。先查，挡住了就什么都不记
+    if let Some(what) = crate::webview_env::move_blocker(&app) {
+        return Err(AppError::msg(format!("{what}，先处理完再换数据位置")));
+    }
     if let Some(d) = dir.as_deref() {
         check_data_dir(d)?;
     }
@@ -393,24 +411,101 @@ pub async fn app_info(app: AppHandle) -> AppResult<AppInfo> {
     .await
 }
 
+/// 正在打开、系统还没返回的文件夹：哪一个、什么时候点的
+static OPENING: parking_lot::Mutex<Vec<(String, Instant)>> = parking_lot::Mutex::new(Vec::new());
+/// 上一次打开这么久还没返回，就当它不会回来了，允许再点一次（不然这个按钮要等重启才能再用）
+const OPENING_GIVE_UP: Duration = Duration::from_secs(30);
+
+/// 占上"正在打开"。同一个文件夹上一次还没返回就占不上：资源管理器没反应时用户会接着点，
+/// 每点一次就多一条卡住的线程
+fn claim_opening(list: &mut Vec<(String, Instant)>, which: &str, now: Instant) -> bool {
+    list.retain(|(_, at)| now.saturating_duration_since(*at) < OPENING_GIVE_UP);
+    if list.iter().any(|(w, _)| w == which) {
+        return false;
+    }
+    list.push((which.to_string(), now));
+    true
+}
+
+/// 打开完了（成没成都算）就放开。`at`：占的时候的时刻，超时后别人重新占上的不动
+struct OpeningGuard(String, Instant);
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        OPENING.lock().retain(|(w, at)| (w, at) != (&self.0, &self.1));
+    }
+}
+
 #[tauri::command]
 pub async fn open_data_folder(app: AppHandle, which: String) -> AppResult<()> {
-    let st = state(&app);
-    let path = match which.as_str() {
-        "logs" => st.paths.logs(),
-        "save" => {
-            let settings = st.settings.read().capture.clone();
-            let dir = crate::capture::save_directory(&settings);
-            std::fs::create_dir_all(&dir)?;
-            // 录制栏上点的：之后退出录制别把焦点抢回截图前的窗口，不然访达窗口被压下去像是关掉了
-            st.capture.focus_moved_elsewhere();
-            dir
+    let now = Instant::now();
+    if !claim_opening(&mut OPENING.lock(), &which, now) {
+        tracing::info!(%which, "上一次打开这个文件夹还没返回，忽略这次点击");
+        return Ok(());
+    }
+    let _opening = OpeningGuard(which.clone(), now);
+    let from = app.clone();
+    let path = blocking(move || {
+        let st = state(&from);
+        Ok(match which.as_str() {
+            "logs" => st.paths.logs(),
+            "save" => {
+                let settings = st.settings.read().capture.clone();
+                let dir = crate::capture::save_directory(&settings);
+                std::fs::create_dir_all(&dir)?;
+                // 录制栏上点的：之后退出录制别把焦点抢回截图前的窗口，不然访达窗口被压下去像是关掉了
+                st.capture.focus_moved_elsewhere();
+                dir
+            }
+            _ => st.paths.root().to_path_buf(),
+        })
+    })
+    .await?;
+    shell_open(app, move |app| {
+        app.opener()
+            .open_path(path.to_string_lossy(), None::<&str>)
+    })
+    .await
+}
+
+/// 系统打开文件夹 / 链接这么久还没返回就记一条日志
+const SHELL_SLOW: Duration = Duration::from_secs(3);
+
+/// 打开文件夹、链接。系统的打开是同步调用（Windows 上要等资源管理器 / 外壳扩展回话，慢的时候好几秒），
+/// 占着异步线程的话，别的命令（报能点的区域、停止录制）都得排队。
+///
+/// 用一条单独的线程、做完就退出，不用 `blocking` 的线程池：Windows 上 opener 会在调用它的线程上
+/// `CoInitialize` 而且不还原，那条线程从此是单线程套间、又没有消息循环，留在池子里接着给识字、录屏这些
+/// 用 COM 的活用，等跨套间的调用时可能一直等不到
+pub(crate) async fn shell_open(
+    app: AppHandle,
+    open: impl FnOnce(&AppHandle) -> Result<(), tauri_plugin_opener::Error> + Send + 'static,
+) -> AppResult<()> {
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("shell-open".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let opened = open(&app).map_err(|e| AppError::msg(e.to_string()));
+            let ms = started.elapsed().as_millis() as u64;
+            if ms > 1000 {
+                tracing::warn!(ms, "系统打开文件夹 / 链接很慢");
+            }
+            let _ = tx.send(opened);
+        })?;
+    // 真不返回的话上面那句"很慢"永远打不出来：等到一半先记一条，不然日志里什么都没有
+    let opened = match tokio::time::timeout(SHELL_SLOW, &mut rx).await {
+        Ok(opened) => opened,
+        Err(_) => {
+            tracing::warn!(
+                ms = SHELL_SLOW.as_millis() as u64,
+                "系统打开文件夹 / 链接还没有返回，接着等"
+            );
+            rx.await
         }
-        _ => st.paths.root().to_path_buf(),
     };
-    app.opener()
-        .open_path(path.to_string_lossy(), None::<&str>)
-        .map_err(|e| AppError::msg(e.to_string()))
+    opened
+        .map_err(|e| AppError::msg(format!("后台任务失败：{e}")))?
 }
 
 #[tauri::command]
@@ -418,9 +513,7 @@ pub async fn open_url(app: AppHandle, url: String) -> AppResult<()> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(AppError::msg("只能打开网页链接"));
     }
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|e| AppError::msg(e.to_string()))
+    shell_open(app, move |app| app.opener().open_url(url, None::<&str>)).await
 }
 
 #[tauri::command]
@@ -537,9 +630,17 @@ pub async fn window_set_bounds(
     let s = window.scale_factor()?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let w = window.clone();
+    // 划词面板的背板跟着窗口一起伸缩（四周让出了透明边），得等窗口改完再摆，先摆好的会被窗口带着变大
+    let bounds_first = window.label() == crate::translate::selection::WINDOW;
     window.run_on_main_thread(move || {
-        crate::platform::set_backdrop_rect(&w, Some(b.physical(s)), 0);
-        let _ = tx.send(crate::platform::set_bounds_logical(&w, x, y, width, height));
+        if !bounds_first {
+            crate::platform::set_backdrop_rect(&w, Some(b.physical(s)), 0);
+        }
+        let done = crate::platform::set_bounds_logical(&w, x, y, width, height);
+        if bounds_first {
+            crate::platform::set_backdrop_rect(&w, Some(b.physical(s)), 0);
+        }
+        let _ = tx.send(done);
     })?;
     rx.await
         .map_err(|_| crate::error::AppError::msg("窗口操作被取消"))?
@@ -764,6 +865,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_folder_clicks_are_ignored_until_the_first_returns() {
+        let t = Instant::now();
+        let mut list = Vec::new();
+        assert!(claim_opening(&mut list, "save", t));
+        // 还没返回：同一个文件夹不再开，别的不受影响
+        assert!(!claim_opening(&mut list, "save", t + Duration::from_secs(5)));
+        assert!(claim_opening(&mut list, "logs", t + Duration::from_secs(5)));
+        // 一直不返回：过了时限允许再试
+        assert!(claim_opening(&mut list, "save", t + OPENING_GIVE_UP));
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
     fn import_keeps_local_items() {
         let mut local = Settings::default();
         local.general.onboarded = true;
@@ -776,6 +890,22 @@ mod tests {
         assert_eq!(next.map(|s| s.general.onboarded), Some(true));
         assert_eq!(next.map(|s| s.sync.device_name.as_str()), Some("本机"));
         assert_eq!(next.and_then(|s| s.capture.save_directory.as_deref()), Some("/local/dir"));
+    }
+
+    /// 0.3.5 导出来的文件导得进来；现在导出的再导回来，一项不差
+    #[test]
+    fn exports_from_the_old_and_the_current_version_import() {
+        let local = Settings::default().sanitized();
+        let old = parse_imported(include_str!("../testdata/settings-0.3.5.json"), &local).ok().unwrap();
+        // 应用时走的是保存设置那条路，先校正一遍
+        let old = old.sanitized();
+        assert_eq!(old.hotkeys.capture, "Super+Shift+X");
+        assert_eq!(old.ai.providers.len(), 3);
+        assert_eq!(old.storage.max_total_gb, 0, "旧文件里没有上限，不能变成 10 GB");
+        assert!(old.capture.toolbar_actions.iter().any(|a| a == "collage"));
+
+        let text = serde_json::to_string_pretty(&old).unwrap();
+        assert_eq!(parse_imported(&text, &old).ok().unwrap().sanitized(), old);
     }
 
     #[test]

@@ -238,7 +238,7 @@ impl MouseFx {
     pub fn draw_over(&self, img: &mut RgbaImage, now: Instant) {
         let s = self.scale;
         let Some((x, y)) = self.last else { return };
-        let accent = self.click.unwrap_or([22, 119, 255, 255]);
+        let accent = self.click.unwrap_or([11, 92, 255, 255]);
         if self.buttons && self.held != 0 {
             let (cx, cy) = (x + 22.0 * s, y + 26.0 * s);
             let (hw, hh, r) = (7.0 * s, 10.0 * s, 6.0 * s);
@@ -386,7 +386,7 @@ impl Decor {
         };
         Some(Self {
             kind,
-            color: parse_color(&rec.effects.progress_color, [22, 119, 255, 255]),
+            color: parse_color(&rec.effects.progress_color, [11, 92, 255, 255]),
         })
     }
 }

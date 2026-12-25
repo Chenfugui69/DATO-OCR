@@ -1,5 +1,6 @@
 // 标注数据模型（规格 02 §5.1）。坐标、线宽、字号全部是**图像物理像素**。
 
+import { PRESET_BLUE, PRESET_YELLOW } from '@/lib/presetColors';
 import type { Point, Rect } from '@/views/capture/geometry';
 
 export type Tool =
@@ -31,6 +32,8 @@ export type Numbering = 'arabic' | 'chinese' | 'letter' | 'roman';
 export type TextStyle = 'plain' | 'fill' | 'outline';
 /** 荧光笔的形状：涂抹、矩形、聚光灯（压暗框外） */
 export type HighlightShape = 'brush' | 'rect' | 'spotlight' | 'magnifier';
+/** 打码的样子：柔和、方格、纯色。前两个名字沿用以前的（存着的模板里就是这么写的，旧模板直接按新样子画） */
+export type MaskMode = 'blur' | 'pixelate' | 'solid';
 
 export type Annotation =
   | { kind: 'rect'; id: string; rect: Rect; color: string; lineWidth: number; filled: boolean; fillOpacity?: number; dash?: Dash }
@@ -54,9 +57,10 @@ export type Annotation =
   | { kind: 'angle'; id: string; vertex: Point; a: Point; b: Point; color: string; lineWidth: number }
   /** 序号：实心圆里一个编号，`size` 是圆的直径 */
   | { kind: 'counter'; id: string; at: Point; n: number; numbering: Numbering; color: string; size: number }
-  | { kind: 'mosaic'; id: string; points: Point[]; brushSize: number; mode: 'pixelate' | 'blur' }
-  /** 矩形马赛克：框住一块整体打码 */
-  | { kind: 'mosaicRect'; id: string; rect: Rect; cell: number; mode: 'pixelate' | 'blur' }
+  /** 打码（涂抹）。`color` 只有纯色用；几种样子怎么画、为什么推不回去见 veil.ts */
+  | { kind: 'mosaic'; id: string; points: Point[]; brushSize: number; mode: MaskMode; color?: string }
+  /** 打码（框选）：框住的一整块。`cell` 是以前的格子大小，现在不用了，旧模板里还有 */
+  | { kind: 'mosaicRect'; id: string; rect: Rect; cell?: number; mode: MaskMode; color?: string }
   | { kind: 'text'; id: string; at: Point; content: string; color: string; fontSize: number; bold: boolean; style?: TextStyle }
   /**
    * 文字块：铺一层底色盖住原来的字，再在框里自动换行写新字。截图原位翻译用（`group: 'translation'`），
@@ -72,7 +76,8 @@ export interface ToolOptions {
   pen: { lineWidth: number; color: string };
   highlight: { shape: HighlightShape; lineWidth: number; color: string; dim: number };
   counter: { size: number; numbering: Numbering; color: string };
-  mosaic: { brushSize: number; mode: 'pixelate' | 'blur'; shape: 'brush' | 'rect' };
+  /** brushSize 只有涂抹用，color 只有纯色用 */
+  mosaic: { shape: 'rect' | 'brush'; mode: MaskMode; brushSize: number; color: string };
   text: { fontSize: number; bold: boolean; style: TextStyle; color: string };
   measure: { shape: MeasureShape; lineWidth: number; unit: MeasureUnit; color: string };
   /** 水印：整张图平铺。enabled 关着就不画；每次截图开始时关掉 */
@@ -91,13 +96,13 @@ export interface Watermark {
   color: string;
 }
 
-/** 苹果系统色板，不用微信那套（规格 02 §3.7.3） */
-export const PRESET_COLORS = ['#FF3B30', '#FF9500', '#FFCC00', '#34C759', '#007AFF', '#5856D6', '#FFFFFF', '#000000'];
+/** 苹果系统色板，不用微信那套（规格 02 §3.7.3）；蓝用界面的主色 */
+export const PRESET_COLORS = ['#FF3B30', '#FF9500', PRESET_YELLOW, '#34C759', PRESET_BLUE, '#5856D6', '#FFFFFF', '#000000'];
 
 export const LINE_WIDTHS = [2, 4, 6];
 export const PEN_WIDTHS = [2, 4, 8];
 export const BRUSH_SIZES = [12, 24, 40];
-/** 滚轮调画笔 / 马赛克粗细的范围（CSS 像素） */
+/** 滚轮调画笔 / 涂抹打码粗细的范围（CSS 像素） */
 export const PEN_RANGE: [number, number] = [1, 40];
 export const BRUSH_RANGE: [number, number] = [6, 96];
 export const FONT_SIZES = [14, 18, 24];
@@ -105,6 +110,9 @@ export const FONT_SIZES = [14, 18, 24];
 export const HIGHLIGHT_WIDTHS = [10, 16, 24];
 /** 序号圆的直径 */
 export const COUNTER_SIZES = [20, 26, 34];
+/** 纯色打码的颜色：第一个是默认的 */
+export const MASK_COLORS = ['#101114', '#FFFFFF', '#9A9DA5'];
+export const MASK_COLOR = MASK_COLORS[0]!;
 /** 荧光笔的半透明度 */
 export const HIGHLIGHT_ALPHA = 0.38;
 /** 荧光笔色板：常见的几种荧光色 */
@@ -120,7 +128,7 @@ export function defaultToolOptions(): ToolOptions {
     pen: { lineWidth: 4, color: '#FF3B30' },
     highlight: { shape: 'brush', lineWidth: 16, color: '#FFE500', dim: 0.55 },
     counter: { size: 26, numbering: 'arabic', color: '#FF3B30' },
-    mosaic: { brushSize: 24, mode: 'pixelate', shape: 'brush' },
+    mosaic: { shape: 'rect', mode: 'blur', brushSize: 24, color: MASK_COLOR },
     text: { fontSize: 18, bold: false, style: 'plain', color: '#FF3B30' },
     measure: { shape: 'distance', lineWidth: 2, unit: 'px', color: '#FF3B30' },
     watermark: { enabled: false, text: 'DATO OCR {date}', fontSize: 18, opacity: 0.18, angle: -30, color: '#808080' },

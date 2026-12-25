@@ -306,7 +306,7 @@ export function charWeight(ch: string): number {
 }
 
 export interface RectOptions {
-  /** 左右各往外扩多少（以行高为单位），默认 0.25：估算有偏差，多盖一点 */
+  /** 左右各往外扩多少（以行高为单位），默认 0.4：横向位置是按字宽估的，中英混排时能差出半个数字，多盖一点 */
   padX?: number;
   /** 上下各往外扩多少（以行高为单位），默认 0.1 */
   padY?: number;
@@ -317,7 +317,7 @@ export interface RectOptions {
 /** 命中的那一段在框里的位置：有逐字框用逐字框，没有就按字宽比例估 */
 export function matchRect(block: TextBlock, start: number, end: number, opts: RectOptions = {}): Rect {
   const h = block.height;
-  const padX = Math.max(opts.minPad ?? 2, h * (opts.padX ?? 0.25));
+  const padX = Math.max(opts.minPad ?? 2, h * (opts.padX ?? 0.4));
   const padY = Math.max(opts.minPad ?? 2, h * (opts.padY ?? 0.1));
   const boxes = block.chars?.slice(start, end).filter((r): r is Rect => !!r && r.width >= 0 && r.height >= 0);
   if (block.chars && boxes && boxes.length) {

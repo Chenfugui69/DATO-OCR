@@ -12,7 +12,7 @@ import { useEvent } from '@/lib/events';
 import { system } from '@/lib/ipc';
 import type { ToastPayload } from '@/lib/types';
 import { toastStay } from '@/lib/toast';
-import { Button } from '@/ui/controls';
+import { Button, Icon } from '@/ui/controls';
 
 interface Item extends ToastPayload {
   id: number;
@@ -86,34 +86,38 @@ export default function ToastView() {
 
   return (
     <div className="toast-stack" ref={stackRef}>
-      {items.map((item) => {
-        const Icon = icons[item.kind];
-        return (
-          <div
-            key={item.id}
-            className={clsx('cn-toast cn-glass', `cn-toast--${item.kind}`)}
-            data-leaving={item.leaving || undefined}
-            data-action={item.action ?? undefined}
-            // 鼠标停在带按钮的提示上时别让它自己消失（读字、找按钮），移开后再留一会儿
-            onMouseEnter={item.action ? () => window.clearTimeout(timers.current.get(item.id)) : undefined}
-            onMouseLeave={item.action && !item.leaving ? () => schedule(item.id, LINGER_MS) : undefined}
-          >
-            <Icon size={16} strokeWidth={1.5} />
-            <span className="toast-stack__text">{item.message}</span>
-            {item.action && (
-              <Button size="sm" className="toast-stack__action" onClick={() => run(item)}>
-                {t(`toastAction.${item.action}`)}
-              </Button>
-            )}
-          </div>
-        );
-      })}
+      {items.map((item) => (
+        <div
+          key={item.id}
+          className={clsx('cn-toast', `cn-toast--${item.kind}`)}
+          data-leaving={item.leaving || undefined}
+          data-action={item.action ?? undefined}
+          // 鼠标停在带按钮的提示上时别让它自己消失（读字、找按钮），移开后再留一会儿
+          onMouseEnter={item.action ? () => window.clearTimeout(timers.current.get(item.id)) : undefined}
+          onMouseLeave={item.action && !item.leaving ? () => schedule(item.id, LINGER_MS) : undefined}
+        >
+          <Icon icon={icons[item.kind]} size={16} />
+          <span className="toast-stack__text">{item.message}</span>
+          {item.action && (
+            <Button size="sm" className="toast-stack__action" onClick={() => run(item)}>
+              {t(`toastAction.${item.action}`)}
+            </Button>
+          )}
+        </div>
+      ))}
       <style>{`
         html[data-view='toast'], html[data-view='toast'] body { background: transparent !important; }
         .toast-stack { position: fixed; right: 8px; bottom: 8px; left: 8px; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
-        .toast-stack .cn-toast { box-shadow: var(--cn-shadow-md), 0 0 0 0.5px var(--cn-separator); }
-        .toast-stack__text { flex: 1; min-width: 0; }
-        .toast-stack__action { flex: none; margin-right: calc(var(--cn-space-2) * -1); }
+        /* 窗口四周只留了 8：大阴影会被窗口边切出一条直线，用轻的那档。再描一圈很淡的亮边，压在深色画面上也看得出轮廓 */
+        .toast-stack .cn-toast { box-shadow: var(--cn-shadow-thumb), 0 0 0 0.5px color-mix(in srgb, var(--cn-label-on-inverse) 24%, transparent); }
+        /* 报错里常带路径、网址，中间没有空格也要能折行，不然会伸到按钮底下 */
+        .toast-stack__text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+        /* 带按钮的那条：外框上下收紧，高度和不带按钮的一样；收掉的 4 补在字上，写了好几行时字不会贴着边 */
+        .toast-stack .cn-toast[data-action] { padding: 6px 6px 6px 14px; }
+        .toast-stack .cn-toast[data-action] .toast-stack__text { padding: 4px 0; }
+        .toast-stack .toast-stack__action { flex: none; margin-left: 4px; border-radius: var(--cn-radius-full);
+          background: color-mix(in srgb, var(--cn-label-on-inverse) 16%, transparent); color: var(--cn-label-on-inverse); }
+        .toast-stack .toast-stack__action:hover:not(:disabled) { background: color-mix(in srgb, var(--cn-label-on-inverse) 26%, transparent); }
       `}</style>
     </div>
   );

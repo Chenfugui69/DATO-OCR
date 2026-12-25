@@ -1,15 +1,19 @@
-/* 组件样式（规格 06 §4）。全部基于 Radix 无样式基元，自己套苹果皮。 */
+/* 通用控件的样式（docs/改版-留白设计规范.md），全部基于 Radix 无样式基元。
+ *
+ * 剪贴板面板那几个窗口也用这里的按钮、输入框、菜单、弹窗、悬停提示和空状态，但要保持改版前的样子：
+ * 这几种控件的尺寸、配色都走 tokens.css 里"控件的尺寸和配色"那一节的令牌（那边给这几个窗口留了旧值），
+ * 要改数值就去改令牌，别在这里写死。开关、下拉、分段、滑块这些面板里没用到，直接写在这里。 */
 
 /* ── 按钮 ── */
 .cn-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--cn-space-1);
-  height: 28px;
-  padding: 0 14px;
-  border-radius: var(--cn-radius-md);
-  font: 500 13px/1 var(--cn-font-sans);
+  gap: var(--cn-btn-gap);
+  height: var(--cn-btn-height);
+  padding: 0 var(--cn-btn-pad);
+  border-radius: var(--cn-btn-radius);
+  font: 500 var(--cn-btn-size) / 1 var(--cn-font-sans);
   white-space: nowrap;
   position: relative;
   transition:
@@ -26,33 +30,44 @@
   cursor: not-allowed;
 }
 .cn-btn:focus-visible {
-  outline: 1.5px solid var(--cn-accent);
+  outline: var(--cn-focus-width) solid var(--cn-accent);
   box-shadow: 0 0 0 3px var(--cn-accent-subtle);
 }
-.cn-btn--sm {
-  height: 24px;
-  padding: 0 10px;
-  font-size: 12px;
-  border-radius: var(--cn-radius-sm);
-}
-.cn-btn--lg {
-  height: 34px;
-  padding: 0 18px;
-  font-size: 14px;
-}
+/* 主按钮：全圆角、实底主色，一屏里最多一个 */
 .cn-btn--primary {
-  background: var(--cn-accent);
+  height: var(--cn-btn-height-primary);
+  padding: 0 var(--cn-btn-pad-primary);
+  border-radius: var(--cn-btn-radius-primary);
+  font-weight: var(--cn-btn-weight-primary);
+  background: var(--cn-accent-solid);
   color: var(--cn-label-on-accent);
 }
 .cn-btn--primary:hover:not(:disabled) {
-  background: var(--cn-accent-hover);
+  background: var(--cn-accent-solid-hover);
+}
+.cn-btn--primary:active:not(:disabled) {
+  background: var(--cn-accent-solid-active);
+}
+.cn-btn--sm {
+  height: var(--cn-btn-height-sm);
+  padding: 0 var(--cn-btn-pad-sm);
+  font-size: var(--cn-btn-size-sm);
+  border-radius: var(--cn-btn-radius-sm);
+}
+.cn-btn--sm.cn-btn--primary {
+  padding: 0 var(--cn-btn-pad-sm-primary);
+  border-radius: var(--cn-btn-radius-sm-primary);
+}
+.cn-btn--lg {
+  height: 40px;
+  padding: 0 20px;
 }
 .cn-btn--secondary {
-  background: var(--cn-fill-tertiary);
+  background: var(--cn-control);
   color: var(--cn-label);
 }
 .cn-btn--secondary:hover:not(:disabled) {
-  background: var(--cn-fill-secondary);
+  background: var(--cn-control-hover);
 }
 .cn-btn--ghost {
   color: var(--cn-label);
@@ -60,19 +75,13 @@
 .cn-btn--ghost:hover:not(:disabled) {
   background: var(--cn-bg-hover);
 }
-.cn-btn--outline {
-  color: var(--cn-label);
-  box-shadow: inset 0 0 0 0.5px var(--cn-separator);
-}
-.cn-btn--outline:hover:not(:disabled) {
-  background: var(--cn-bg-hover);
-}
 .cn-btn--danger {
-  background: var(--cn-red);
+  background: var(--cn-red-solid);
   color: #fff;
 }
 .cn-btn--danger:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: var(--cn-red-solid-hover);
+  filter: var(--cn-btn-danger-hover);
 }
 .cn-btn__label--hidden {
   visibility: hidden;
@@ -87,9 +96,10 @@
 .cn-icon-btn {
   display: inline-grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--cn-radius-md);
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--cn-radius-control);
   color: var(--cn-label-secondary);
   transition:
     background-color var(--cn-duration-fast) var(--cn-ease-out),
@@ -111,42 +121,43 @@
 .cn-icon-btn[data-active='true'] {
   color: var(--cn-accent);
 }
+/* 点得到的地方不小于 28×28 */
 .cn-icon-btn--sm {
-  width: 24px;
-  height: 24px;
-  border-radius: var(--cn-radius-sm);
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
 }
 .cn-icon-btn--lg {
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
 }
 
-/* ── 开关：38×22，开 = 绿色（不是主色蓝），滑块移动时轻微拉长（果冻感） ── */
+/* ── 开关：40×24，滑块 18，开着是主色。滑块移动时轻微拉长 ── */
 .cn-switch {
   position: relative;
-  width: 38px;
-  height: 22px;
+  width: 40px;
+  height: 24px;
   flex: none;
   border-radius: var(--cn-radius-full);
-  background: var(--cn-fill);
+  background: var(--cn-switch-off);
   transition: background-color 200ms var(--cn-ease-in-out);
 }
 .cn-switch[data-state='checked'] {
-  background: var(--cn-green);
+  background: var(--cn-switch-on);
 }
+/* 打不开的选项（没有摄像头这种）：整个变淡，原因写在旁边的说明里 */
 .cn-switch:disabled {
-  opacity: 0.4;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 .cn-switch__thumb {
   position: absolute;
-  top: 2px;
-  left: 2px;
+  top: 3px;
+  left: 3px;
   width: 18px;
   height: 18px;
   border-radius: var(--cn-radius-full);
   background: #fff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
   transition:
     transform 200ms var(--cn-ease-in-out),
     width 120ms var(--cn-ease-out);
@@ -165,14 +176,17 @@
 .cn-field {
   display: flex;
   align-items: center;
-  gap: var(--cn-space-1);
-  height: 28px;
-  padding: 0 var(--cn-space-2);
-  border-radius: var(--cn-radius-md);
-  background: var(--cn-fill-quaternary);
+  gap: var(--cn-field-gap);
+  height: var(--cn-field-height);
+  padding: 0 var(--cn-field-pad);
+  border-radius: var(--cn-field-radius);
+  background: var(--cn-field-bg);
   transition:
     background-color var(--cn-duration-fast),
     box-shadow var(--cn-duration-fast);
+}
+.cn-field--search {
+  border-radius: var(--cn-field-radius-search);
 }
 .cn-field:focus-within {
   background: var(--cn-bg-base);
@@ -193,15 +207,16 @@
 }
 .cn-field input::placeholder,
 .cn-textarea::placeholder {
-  color: var(--cn-label-tertiary);
+  color: var(--cn-field-placeholder);
 }
 .cn-field__icon {
-  color: var(--cn-label-tertiary);
+  color: var(--cn-field-placeholder);
   flex: none;
   display: grid;
   place-items: center;
 }
 .cn-field__clear {
+  position: relative;
   display: grid;
   place-items: center;
   width: 16px;
@@ -211,12 +226,18 @@
   color: var(--cn-bg-base);
   flex: none;
 }
+/* 圆圈只有 16，点得到的范围放大到 28 */
+.cn-field__clear::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
 .cn-textarea {
   width: 100%;
-  padding: var(--cn-space-2);
+  padding: var(--cn-textarea-pad);
   border: none;
-  border-radius: var(--cn-radius-md);
-  background: var(--cn-fill-quaternary);
+  border-radius: var(--cn-field-radius);
+  background: var(--cn-field-bg);
   font: var(--cn-text-body);
   resize: vertical;
   transition: box-shadow var(--cn-duration-fast), background-color var(--cn-duration-fast);
@@ -224,36 +245,46 @@
 .cn-textarea:focus-visible {
   outline: none;
 }
+/* 右下角拖大小的把手：不用浏览器自带的两道斜纹，换成和划词面板一样贴着圆角的一小段弧。
+   嵌在地址里的图读不到令牌，颜色只能写死，取一个浅色深色底上都看得清的灰。
+   剪贴板面板那几个窗口不动 */
+:root:not([data-view='clipboard'], [data-view='preview'], [data-view='clip-peek'], [data-view='clip-ghost']) textarea::-webkit-resizer {
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238b8e96' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M12 5.5A6.5 6.5 0 0 1 5.5 12'/%3E%3C/svg%3E") right bottom / 16px 16px no-repeat;
+}
 .cn-textarea:focus {
   background: var(--cn-bg-base);
   box-shadow: 0 0 0 3px var(--cn-accent-subtle), inset 0 0 0 1px var(--cn-accent);
 }
 
-/* ── 分段控件 ── */
+/* ── 分段控件：控件底里浮起一块 ── */
 .cn-segmented {
   display: inline-flex;
-  padding: 2px;
+  max-width: 100%;
+  padding: 3px;
   gap: 2px;
-  border-radius: var(--cn-radius-md);
-  background: var(--cn-fill-tertiary);
+  border-radius: var(--cn-radius-control);
+  background: var(--cn-control);
 }
 .cn-segmented button {
-  height: 22px;
-  padding: 0 10px;
-  border-radius: 6px;
-  font: 500 12px/1 var(--cn-font-sans);
-  color: var(--cn-label);
-  transition: background-color var(--cn-duration-fast), box-shadow var(--cn-duration-fast);
+  height: 28px;
+  min-width: 0;
+  padding: 0 12px;
+  border-radius: 7px;
+  font: 500 13px/1 var(--cn-font-sans);
+  color: var(--cn-label-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition:
+    background-color var(--cn-duration-fast),
+    color var(--cn-duration-fast);
 }
 .cn-segmented button:hover:not([data-active='true']) {
-  background: var(--cn-bg-hover);
+  color: var(--cn-label);
 }
 .cn-segmented button[data-active='true'] {
-  background: var(--cn-bg-elevated);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
-}
-[data-theme='dark'] .cn-segmented button[data-active='true'] {
-  background: #636366;
+  background: var(--cn-segment);
+  color: var(--cn-label);
 }
 
 /* ── 下拉选择 ── */
@@ -261,74 +292,88 @@
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--cn-space-2);
-  min-width: 120px;
-  height: 26px;
-  padding: 0 var(--cn-space-2) 0 10px;
-  border-radius: var(--cn-radius-sm);
+  gap: 6px;
+  max-width: 100%;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--cn-radius-control);
   white-space: nowrap;
-  background: var(--cn-bg-elevated);
-  box-shadow: 0 0.5px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--cn-separator);
+  background: var(--cn-control);
   font: var(--cn-text-body);
-  transition: box-shadow var(--cn-duration-fast);
+  color: var(--cn-label);
+  transition: background-color var(--cn-duration-fast);
 }
-.cn-select-trigger:hover {
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14), 0 0 0 0.5px var(--cn-separator);
+/* 选项名太长（模型名、声音名）时省略，不把箭头挤出去 */
+.cn-select-trigger > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-[data-theme='dark'] .cn-select-trigger {
-  background: var(--cn-fill-secondary);
+.cn-select-trigger:hover:not(:disabled) {
+  background: var(--cn-control-hover);
+}
+.cn-select-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 .cn-select-trigger svg {
+  display: block;
+  flex: none;
   color: var(--cn-label-secondary);
+}
+/* 语言、声音这种长列表：不超出窗口，里面滚动 */
+.cn-select-menu {
+  max-height: min(400px, var(--radix-select-content-available-height));
 }
 
 .cn-popover,
 .cn-menu {
   min-width: 180px;
-  padding: 5px;
-  border-radius: var(--cn-radius-lg);
-  background: var(--cn-glass-bg-thick);
-  backdrop-filter: blur(32px) saturate(180%);
-  box-shadow: var(--cn-shadow-xl), 0 0 0 0.5px var(--cn-separator);
+  padding: var(--cn-menu-pad);
+  border-radius: var(--cn-menu-radius);
+  background: var(--cn-menu-bg);
+  backdrop-filter: var(--cn-menu-filter);
+  box-shadow: var(--cn-menu-shadow);
   z-index: 1000;
   animation: cn-pop-in 140ms var(--cn-ease-out);
   transform-origin: var(--radix-dropdown-menu-content-transform-origin, var(--radix-context-menu-content-transform-origin, top));
 }
-[data-glass='off'] .cn-popover,
-[data-glass='off'] .cn-menu {
-  background: var(--cn-bg-elevated);
-  backdrop-filter: none;
-}
 .cn-menu__item {
   display: flex;
   align-items: center;
-  gap: var(--cn-space-2);
-  height: 26px;
-  padding: 0 var(--cn-space-2);
-  border-radius: 5px;
+  gap: var(--cn-menu-item-gap);
+  height: var(--cn-menu-item-height);
+  padding: 0 var(--cn-menu-item-pad);
+  border-radius: var(--cn-menu-item-radius);
   font: var(--cn-text-body);
   color: var(--cn-label);
   outline: none;
   cursor: pointer;
 }
 .cn-menu__item[data-highlighted] {
-  background: var(--cn-accent);
-  color: var(--cn-label-on-accent);
+  background: var(--cn-menu-active-bg);
+  color: var(--cn-menu-active-fg);
 }
 .cn-menu__item[data-highlighted] .cn-menu__shortcut,
 .cn-menu__item[data-highlighted] svg {
-  color: var(--cn-label-on-accent);
+  color: var(--cn-menu-active-sub);
 }
 .cn-menu__item[data-disabled] {
   opacity: 0.4;
   pointer-events: none;
 }
-.cn-menu__item--danger {
-  color: var(--cn-red);
-}
 .cn-menu__item svg {
   color: var(--cn-label-secondary);
   flex: none;
+}
+.cn-menu__item--danger {
+  color: var(--cn-red);
+}
+.cn-menu__item--danger svg {
+  color: var(--cn-menu-danger-icon);
+}
+.cn-menu__item--danger[data-highlighted],
+.cn-menu__item--danger[data-highlighted] svg {
+  color: var(--cn-menu-active-danger);
 }
 .cn-menu__text {
   flex: 1;
@@ -357,13 +402,13 @@
   font: var(--cn-text-callout);
 }
 .cn-menu__sep {
-  height: 0.5px;
-  margin: 5px var(--cn-space-2);
-  background: var(--cn-separator);
+  height: var(--cn-menu-sep-height);
+  margin: var(--cn-menu-sep-margin);
+  background: var(--cn-menu-sep-color);
 }
 .cn-menu__label {
-  padding: 4px var(--cn-space-2) 2px;
-  font: 600 11px/14px var(--cn-font-sans);
+  padding: 4px var(--cn-menu-item-pad) 2px;
+  font: var(--cn-menu-label);
   color: var(--cn-label-secondary);
 }
 
@@ -382,13 +427,13 @@
   flex: 1;
   height: 4px;
   border-radius: var(--cn-radius-full);
-  background: var(--cn-fill);
+  background: var(--cn-switch-off);
 }
 .cn-slider__range {
   position: absolute;
   height: 100%;
   border-radius: inherit;
-  background: var(--cn-accent);
+  background: var(--cn-accent-solid);
 }
 .cn-slider__thumb {
   display: block;
@@ -396,41 +441,37 @@
   height: 18px;
   border-radius: var(--cn-radius-full);
   background: #fff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  box-shadow: 0 1px 5px rgba(16, 17, 20, 0.24);
   cursor: grab;
 }
 .cn-slider__thumb:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px var(--cn-accent-ring), 0 1px 4px rgba(0, 0, 0, 0.24);
+  box-shadow: 0 0 0 3px var(--cn-accent-ring), 0 1px 5px rgba(16, 17, 20, 0.24);
 }
 
 /* ── Tooltip ── */
 .cn-tooltip {
-  padding: 5px 8px;
-  border-radius: var(--cn-radius-sm);
-  background: var(--cn-glass-bg-thick);
-  backdrop-filter: blur(20px) saturate(180%);
-  box-shadow: var(--cn-shadow-md), 0 0 0 0.5px var(--cn-separator);
+  padding: var(--cn-tooltip-pad);
+  border-radius: var(--cn-tooltip-radius);
+  background: var(--cn-tooltip-bg);
+  backdrop-filter: var(--cn-tooltip-filter);
+  box-shadow: var(--cn-tooltip-shadow);
   font: var(--cn-text-callout);
-  color: var(--cn-label);
+  color: var(--cn-tooltip-fg);
   z-index: 2000;
   animation: cn-fade-in 120ms var(--cn-ease-out);
   user-select: none;
 }
-[data-glass='off'] .cn-tooltip {
-  background: var(--cn-bg-elevated);
-  backdrop-filter: none;
-}
 .cn-tooltip__kbd {
   margin-left: 6px;
-  color: var(--cn-label-secondary);
+  color: var(--cn-tooltip-sub);
 }
 
 /* ── 对话框 ── */
 .cn-dialog-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.18);
+  background: var(--cn-scrim);
   z-index: 1500;
   animation: cn-fade-in 160ms var(--cn-ease-out);
 }
@@ -438,12 +479,12 @@
   position: fixed;
   left: 50%;
   top: 50%;
-  width: min(380px, calc(100vw - 48px));
+  width: min(var(--cn-dialog-width), calc(100vw - 48px));
   transform: translate(-50%, -50%);
-  padding: var(--cn-space-5);
-  border-radius: var(--cn-radius-2xl);
+  padding: var(--cn-dialog-pad);
+  border-radius: var(--cn-dialog-radius);
   background: var(--cn-bg-elevated);
-  box-shadow: var(--cn-shadow-xl), 0 0 0 0.5px var(--cn-separator);
+  box-shadow: var(--cn-dialog-shadow);
   z-index: 1501;
   animation: cn-dialog-in 220ms var(--cn-ease-sheet);
 }
@@ -458,14 +499,22 @@
   font: var(--cn-text-title-2);
 }
 .cn-dialog__body {
-  margin: 0 0 var(--cn-space-5);
+  margin: 0 0 var(--cn-dialog-gap);
   font: var(--cn-text-body);
   color: var(--cn-label-secondary);
+  /* 有好几件事要说的（重启会丢什么），一行一条 */
+  white-space: pre-line;
+}
+.cn-dialog__form {
+  margin: var(--cn-dialog-form-top) 0 var(--cn-dialog-gap);
 }
 .cn-dialog__actions {
   display: flex;
   justify-content: flex-end;
   gap: var(--cn-space-2);
+}
+.cn-dialog__actions .cn-btn {
+  min-width: var(--cn-dialog-btn-min);
 }
 
 /* ── 8 辐条加载圈（苹果那种，不是圆环） ── */
@@ -506,7 +555,7 @@
   color: var(--cn-label-secondary);
 }
 .cn-empty__icon {
-  color: var(--cn-label-quaternary);
+  color: var(--cn-empty-icon);
   margin-bottom: var(--cn-space-1);
 }
 .cn-empty__title {
@@ -517,6 +566,10 @@
   max-width: 320px;
   font: var(--cn-text-body);
 }
+/* 折成两行时两行差不多长，别让第二行只剩一个字。剪贴板那几个窗口保持原样 */
+:root:not([data-view='clipboard'], [data-view='preview'], [data-view='clip-peek'], [data-view='clip-ghost']) .cn-empty__desc {
+  text-wrap: balance;
+}
 .cn-empty .cn-btn {
   margin-top: var(--cn-space-2);
 }
@@ -526,18 +579,17 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 20px;
-  height: 20px;
-  padding: 0 5px;
-  border-radius: 5px;
-  background: var(--cn-fill-tertiary);
-  box-shadow: inset 0 -0.5px 0 var(--cn-separator);
-  font: 500 11px/1 var(--cn-font-sans);
-  color: var(--cn-label-secondary);
+  min-width: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 7px;
+  background: var(--cn-control);
+  font: 500 12px/1 var(--cn-font-sans);
+  color: var(--cn-label);
 }
 .cn-kbd-group {
   display: inline-flex;
-  gap: 3px;
+  gap: 4px;
 }
 
 /* ── 快捷键录入 ── */
@@ -545,15 +597,25 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 4px;
   min-width: 128px;
-  height: 26px;
-  padding: 0 var(--cn-space-2);
-  border-radius: var(--cn-radius-sm);
-  background: var(--cn-fill-quaternary);
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--cn-radius-control);
+  background: var(--cn-control);
   font: var(--cn-text-callout);
   color: var(--cn-label-secondary);
   transition: box-shadow var(--cn-duration-fast), background-color var(--cn-duration-fast);
+}
+.cn-hotkey:hover:not([data-recording='true']) {
+  background: var(--cn-control-hover);
+}
+/* 录入框自己就是控件底，里面的键不再套一层底 */
+.cn-hotkey .cn-kbd {
+  min-width: 0;
+  padding: 0 2px;
+  background: none;
+  font-size: 13px;
 }
 .cn-hotkey[data-recording='true'] {
   background: var(--cn-bg-base);
@@ -564,7 +626,7 @@
   box-shadow: inset 0 0 0 1px var(--cn-red);
 }
 
-/* ── 自绘标题栏（Windows 样式的窗口按钮，规格 06 §4.6） ── */
+/* ── 自绘标题栏（Windows 样式的窗口按钮） ── */
 .cn-titlebar {
   position: relative;
   display: flex;
@@ -575,13 +637,31 @@
 }
 /* macOS：系统的红黄绿灯叠在窗口左上角，标题从它右边开始 */
 [data-platform='mac'] .cn-titlebar {
-  padding-left: 78px;
+  padding-left: var(--cn-lights-inset);
 }
 [data-platform='mac'] .cn-titlebar__extra {
   margin-right: var(--cn-space-3);
 }
+/* 标题左边的按钮。按钮的图形离按钮边还有一圈空，往左收一点，图形才和标题原来的起点差不多对齐：
+   Windows 从 8 开始，macOS 从 84 开始（离红黄绿灯 8，图形本身离 16） */
+.cn-titlebar__leading {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: var(--cn-space-1);
+  margin: 0 var(--cn-space-2) 0 -8px;
+}
+[data-platform='mac'] .cn-titlebar__leading {
+  margin-left: -6px;
+}
+/* 标题太长、窗口太窄时省略，不去挤右边的按钮 */
 .cn-titlebar__title {
-  font: var(--cn-text-title-3);
+  min-width: 0;
+  margin-right: var(--cn-space-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 600 14px/20px var(--cn-font-sans);
   color: var(--cn-label);
   pointer-events: none;
 }
@@ -592,11 +672,13 @@
 .cn-titlebar__extra {
   display: flex;
   align-items: center;
+  flex: none;
   gap: var(--cn-space-1);
   margin-right: var(--cn-space-2);
 }
 .cn-caption {
   display: flex;
+  flex: none;
   align-self: stretch;
 }
 .cn-caption button {
@@ -635,6 +717,34 @@
   z-index: 3000;
   pointer-events: none;
 }
+/* 右下角正好是「完成」「保存」「发送」这些按钮的窗口：盖住就点不到了（报错要停好几秒），放到标题栏下面 */
+:root:is([data-view='editor'], [data-view='recedit'], [data-view='ai']) .cn-toaster {
+  top: 56px;
+  right: 0;
+  bottom: auto;
+  left: 0;
+  align-items: center;
+}
+/* 识字窗口：上面正是刚认出来的第一行字，放到底下那排开关的上面 */
+:root[data-view='ocr'] .cn-toaster {
+  bottom: 72px;
+}
+/* 划词面板：在「问 AI」那条上面；开着对话时让过更高的输入框 */
+:root[data-view='translate'] .cn-toaster {
+  /* 窗口比面板大一圈（四周留给阴影），离面板的边多远按面板算（TranslatePopup 设的） */
+  right: calc(var(--pop-out-x, 0px) + 12px);
+  bottom: calc(var(--pop-out-b, 0px) + 60px);
+  left: calc(var(--pop-out-x, 0px) + 12px);
+  align-items: center;
+}
+:root[data-view='translate']:has(.pop-drawer:not([hidden]), .pop-pane--ai:not([hidden])) .cn-toaster {
+  bottom: calc(var(--pop-out-b, 0px) + 88px);
+}
+/* 输入翻译：窗口四周有 24 的透明边（SpotlightView 的 PAD），收进面板里 */
+:root[data-view='spotlight'] .cn-toaster {
+  right: 36px;
+  bottom: 36px;
+}
 .cn-toast {
   display: flex;
   align-items: center;
@@ -643,7 +753,7 @@
   max-width: 420px;
   min-height: 40px;
   padding: var(--cn-space-2) var(--cn-space-4) var(--cn-space-2) var(--cn-space-3);
-  border-radius: var(--cn-radius-lg);
+  border-radius: 10px;
   font: var(--cn-text-body);
   pointer-events: auto;
   animation: cn-toast-in 240ms var(--cn-ease-sheet);
@@ -654,6 +764,7 @@
 .cn-toast svg {
   flex: none;
 }
+/* 带 cn-glass 的是改版前的玻璃提示条，现在只有剪贴板面板还在用（保持原样） */
 .cn-toast--success svg {
   color: var(--cn-green);
 }
@@ -662,6 +773,21 @@
 }
 .cn-toast--info svg {
   color: var(--cn-accent);
+}
+/* 新的提示条：反色胶囊。圆角写 20 而不是全圆：一行时正好是半圆，报错写了两三行时不会变成一个大椭圆 */
+.cn-toast:not(.cn-glass) {
+  min-width: 0;
+  padding: 10px 18px 10px 14px;
+  border-radius: 20px;
+  background: var(--cn-bg-inverse);
+  color: var(--cn-label-on-inverse);
+  box-shadow: var(--cn-shadow-float);
+}
+.cn-toast:not(.cn-glass) svg {
+  color: var(--cn-accent-on-inverse);
+}
+.cn-toast--error:not(.cn-glass) svg {
+  color: var(--cn-red-on-inverse);
 }
 @keyframes cn-toast-in {
   from {
@@ -674,6 +800,59 @@
     opacity: 0;
     transform: translateX(12px);
   }
+}
+
+/* ── 滚动区上下沿的淡出（ScrollArea.tsx） ──
+   盖一条从底色到透明的渐变，不用 mask。只能用在纯色底上，底色不是页面底色时改 --cn-scroll-bg */
+.cn-scroll {
+  --cn-scroll-bg: var(--cn-bg-base);
+  --cn-scroll-fade: 28px;
+  position: relative;
+  /* 里面用到的层级都关在里面，不和外面的比 */
+  isolation: isolate;
+  flex: 1;
+  /* 里面的内容再宽（表格）也不能把外面那一列撑开 */
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.cn-scroll__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* 用 Tab 走到的控件别停在渐变底下 */
+  scroll-padding-block: var(--cn-scroll-fade);
+}
+.cn-scroll::before,
+.cn-scroll[data-edges='both']::after {
+  content: '';
+  position: absolute;
+  z-index: 10;
+  left: 0;
+  /* 让开滚动条：固定 10px 宽（base.css）。开了 watch 的由 ScrollArea 按实际量，不能滚的时候是 0 */
+  right: var(--cn-scroll-bar, 10px);
+  height: var(--cn-scroll-fade);
+  pointer-events: none;
+  background: linear-gradient(
+    var(--cn-scroll-dir, to bottom),
+    var(--cn-scroll-bg),
+    color-mix(in srgb, var(--cn-scroll-bg) 82%, transparent) 35%,
+    color-mix(in srgb, var(--cn-scroll-bg) 36%, transparent) 70%,
+    transparent
+  );
+  transition: opacity 120ms;
+}
+.cn-scroll::before {
+  top: 0;
+}
+.cn-scroll[data-edges='both']::after {
+  --cn-scroll-dir: to top;
+  bottom: 0;
+}
+.cn-scroll[data-at-top]::before,
+.cn-scroll[data-at-end]::after {
+  opacity: 0;
 }
 
 /* ── 骨架屏（加载中不转圈） ── */
@@ -701,22 +880,22 @@
 .cn-badge {
   display: inline-flex;
   align-items: center;
-  height: 18px;
-  padding: 0 6px;
-  border-radius: var(--cn-radius-xs);
-  background: var(--cn-fill-tertiary);
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--cn-radius-sm);
+  background: var(--cn-control);
   font: var(--cn-text-caption);
   color: var(--cn-label-secondary);
 }
 .cn-badge--accent {
   background: var(--cn-accent-subtle);
-  color: var(--cn-accent);
+  color: var(--cn-accent-on-subtle);
 }
 
 /* ── 取色器 ── */
 .cn-color {
-  width: 236px;
-  padding: 10px;
+  width: 240px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -728,7 +907,6 @@
   border-radius: 8px;
   cursor: crosshair;
   touch-action: none;
-  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.2);
 }
 .cn-color__hue {
   position: relative;
@@ -762,13 +940,13 @@
   width: 28px;
   height: 28px;
   border: none;
-  border-radius: var(--cn-radius-sm);
-  background: var(--cn-fill-tertiary);
+  border-radius: 8px;
+  background: var(--cn-control);
   color: var(--cn-label);
   cursor: pointer;
 }
 .cn-color__pick:hover {
-  background: var(--cn-fill-secondary);
+  background: var(--cn-control-hover);
 }
 .cn-color__preview {
   width: 28px;
@@ -783,9 +961,9 @@
   height: 28px;
   padding: 0 8px;
   border: none;
-  border-radius: var(--cn-radius-sm);
+  border-radius: 8px;
   outline: none;
-  background: var(--cn-fill-tertiary);
+  background: var(--cn-control);
   color: var(--cn-label);
   font-size: 13px;
 }

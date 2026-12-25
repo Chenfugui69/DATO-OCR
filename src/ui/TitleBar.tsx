@@ -39,11 +39,14 @@ function CloseGlyph() {
 }
 
 export function TitleBar({
+  leading,
   title,
   extra,
   maximizable = true,
   onClose,
 }: {
+  /** 标题左边的按钮（macOS 上在红黄绿灯右边） */
+  leading?: ReactNode;
   title?: ReactNode;
   extra?: ReactNode;
   maximizable?: boolean;
@@ -77,6 +80,7 @@ export function TitleBar({
   const win = getCurrentWindow();
   return (
     <header className="cn-titlebar" data-tauri-drag-region>
+      {leading && <div className="cn-titlebar__leading">{leading}</div>}
       {title && (
         <div className="cn-titlebar__title" data-tauri-drag-region>
           {title}

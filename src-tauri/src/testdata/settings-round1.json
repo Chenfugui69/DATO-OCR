@@ -1,0 +1,464 @@
+{
+  "version": 1,
+  "general": {
+    "language": "ja-JP",
+    "autoStart": true,
+    "closeToTray": false,
+    "offlineMode": true,
+    "onboarded": true
+  },
+  "appearance": {
+    "theme": "dark",
+    "glassEffect": "off"
+  },
+  "hotkeys": {
+    "capture": "Super+Shift+X",
+    "longshot": "",
+    "ocr": "Alt+O",
+    "clipboard": "Alt+C",
+    "translate": "Alt+T",
+    "instant": "F8",
+    "ai": "Ctrl+Shift+A",
+    "pinClipboard": "Alt+P",
+    "inputTranslate": "",
+    "pasteNext": "Alt+N",
+    "inputTranslateDefaultV2": true
+  },
+  "capture": {
+    "maskOpacity": 0.6,
+    "ocrMaskOpacity": 0.5,
+    "ocrInstant": false,
+    "instantAction": "save",
+    "instantCursor": false,
+    "accurateGrab": false,
+    "gifFps": 20,
+    "gifCursor": false,
+    "frame": {
+      "color": "#FF0000",
+      "width": 2.5,
+      "style": "dashed",
+      "radius": 9,
+      "handles": "dot"
+    },
+    "ocrFrame": {
+      "color": "#00FF00",
+      "width": 1.5,
+      "style": "dotted",
+      "radius": 3,
+      "handles": "halfBar"
+    },
+    "showMagnifier": false,
+    "colorFormat": "hsl",
+    "detectWindows": false,
+    "detectChildWindows": false,
+    "elementLevel": "element",
+    "autoScanCodes": false,
+    "inplaceOriginal": "toggle",
+    "recordHandles": "dot",
+    "snapThreshold": 0,
+    "rightClick": "exit",
+    "toolbarTools": [
+      "eraser",
+      "group:pens",
+      "rect",
+      "ellipse",
+      "arrow",
+      "counter",
+      "mosaic",
+      "text",
+      "measure",
+      "watermark",
+      "template"
+    ],
+    "toolbarActions": [
+      "record",
+      "group:mine",
+      "group:recognize",
+      "redact",
+      "translate"
+    ],
+    "toolbarOrder": [
+      "pin",
+      "save",
+      "done",
+      "cancel",
+      "undo",
+      "upload"
+    ],
+    "toolbarHidden": [
+      "watermark",
+      "redact",
+      "upload",
+      "table",
+      "undo"
+    ],
+    "toolbarGroups": [
+      {
+        "id": "recognize",
+        "name": "认",
+        "items": [
+          "formula",
+          "qr",
+          "table"
+        ]
+      },
+      {
+        "id": "mine",
+        "name": "我的",
+        "items": [
+          "ai",
+          "ocr",
+          "longshot"
+        ]
+      },
+      {
+        "id": "pens",
+        "name": "",
+        "items": [
+          "pen",
+          "highlight"
+        ]
+      }
+    ],
+    "toolbarStyle": "glass",
+    "finishAction": "save",
+    "saveToLibrary": false,
+    "saveDirectory": "/Users/x/图",
+    "fileNameTemplate": "图_{HH}",
+    "imageFormat": "jpg",
+    "jpgQuality": 70,
+    "redactKinds": [
+      "email",
+      "phone"
+    ],
+    "upload": {
+      "endpoint": "https://img.example/api",
+      "fileField": "smfile",
+      "form": [
+        {
+          "key": "a",
+          "value": "{token}"
+        }
+      ],
+      "headers": [
+        {
+          "key": "Authorization",
+          "value": "Bearer {token}"
+        }
+      ],
+      "urlPath": "data.links.url"
+    },
+    "ocrFrameCorners": true,
+    "toolbarGroupsV1": true
+  },
+  "longshot": {
+    "scrollDebounceMs": 300,
+    "maxHeight": 9000,
+    "detectFixedHeader": false,
+    "autoScroll": true,
+    "autoScrollSpeed": "fast"
+  },
+  "ocr": {
+    "engine": "paddle",
+    "idleTimeoutMinutes": 0,
+    "keepLineBreaks": true,
+    "autoCopy": false
+  },
+  "translate": {
+    "targetLanguage": "ja",
+    "providers": [
+      {
+        "id": "custom-1",
+        "enabled": true
+      },
+      {
+        "id": "volcengine",
+        "enabled": true
+      },
+      {
+        "id": "tencentcloud",
+        "enabled": true
+      },
+      {
+        "id": "azure",
+        "enabled": true
+      },
+      {
+        "id": "niutrans",
+        "enabled": true
+      },
+      {
+        "id": "caiyun",
+        "enabled": true
+      },
+      {
+        "id": "baidu",
+        "enabled": true
+      },
+      {
+        "id": "openai",
+        "enabled": true
+      },
+      {
+        "id": "deepl",
+        "enabled": true
+      },
+      {
+        "id": "transmart",
+        "enabled": false
+      },
+      {
+        "id": "google",
+        "enabled": false
+      },
+      {
+        "id": "bing",
+        "enabled": false
+      },
+      {
+        "id": "youdao",
+        "enabled": false
+      }
+    ],
+    "showAllProviders": false,
+    "regionProvider": "bing",
+    "regionCompare": false,
+    "customBaseUrl": "https://t.example",
+    "customModel": "mm",
+    "custom": [
+      {
+        "id": "custom-1",
+        "name": "自建",
+        "kind": "ai",
+        "url": "https://t.example/v1",
+        "model": "m",
+        "prompt": "译",
+        "headers": "",
+        "body": "",
+        "path": ""
+      }
+    ],
+    "selection": {
+      "showButton": false,
+      "buttonPosition": "topLeft",
+      "buttonFollow": "text",
+      "buttonStyle": "solid",
+      "glass": {
+        "dispersion": 10,
+        "blur": 20,
+        "refraction": 10,
+        "magnify": 10,
+        "veil": 50,
+        "tint": 20,
+        "highlight": 10
+      },
+      "solid": {
+        "background": "#222222",
+        "icon": "#ffffff",
+        "border": "#333333",
+        "borderWidth": 1.5,
+        "shadow": 20
+      },
+      "plainDot": {
+        "color": "#ff0000",
+        "border": false,
+        "size": 14
+      },
+      "skipSystemLanguage": true,
+      "skipLanguages": [
+        "zh"
+      ],
+      "buttonSize": 36,
+      "modifier": "alt"
+    },
+    "popup": {
+      "width": 520,
+      "height": 600,
+      "fontSize": 18,
+      "opacity": 0.8,
+      "radius": 8,
+      "showSource": true,
+      "aiLayout": "side",
+      "drawerHeight": 500,
+      "blur": false
+    },
+    "speech": {
+      "rate": 0.8,
+      "pitch": 1.2,
+      "voices": {
+        "en": "Samantha"
+      }
+    },
+    "saveHistory": false,
+    "historyDays": 7,
+    "glossaryEnabled": false
+  },
+  "clipboard": {
+    "enabled": false,
+    "panelStyle": "side",
+    "panelBlur": false,
+    "panelDocked": true,
+    "panelOverDock": true,
+    "panelAnimation": false,
+    "peekSize": "large",
+    "scrollFeel": "page",
+    "singleClickPaste": true,
+    "maxTextMb": 9,
+    "maxImageMb": 80,
+    "privacyMode": "record",
+    "privacyExpireMins": 0,
+    "useBlacklist": true,
+    "blacklist": [
+      "1password.exe"
+    ],
+    "retentionDays": 7,
+    "retentionMaxItems": 500,
+    "smsCodes": true,
+    "otpMask": false,
+    "otpExpireSecs": 0,
+    "mailCodes": {
+      "enabled": true,
+      "provider": "custom",
+      "address": "a@b.c",
+      "host": "imap.b.c",
+      "port": 993,
+      "security": "starttls"
+    },
+    "smartAi": true,
+    "smartModel": "p1/b",
+    "orbColor": "sunset"
+  },
+  "sync": {
+    "deviceName": "我的电脑",
+    "lanEnabled": true,
+    "lanPort": 50000,
+    "webEnabled": false,
+    "webdavEnabled": true,
+    "webdavUrl": "https://dav.example/",
+    "webdavUser": "me",
+    "webdavFolder": "MY",
+    "webdavInterval": 60,
+    "sendImages": false,
+    "maxImageMb": 30,
+    "autoWrite": false
+  },
+  "update": {
+    "autoCheck": false,
+    "channel": "global",
+    "skippedVersion": "0.3.4"
+  },
+  "network": {
+    "proxyMode": "custom",
+    "proxyUrl": "http://127.0.0.1:7890"
+  },
+  "ai": {
+    "providers": [
+      {
+        "id": "p1",
+        "name": "自建",
+        "kind": "openai",
+        "baseUrl": "https://a.example/v1",
+        "models": [
+          "gpt-x",
+          "b"
+        ],
+        "enabled": true
+      },
+      {
+        "id": "p2",
+        "name": "Claude",
+        "kind": "anthropic",
+        "baseUrl": "https://api.anthropic.com",
+        "models": [
+          "claude-x"
+        ],
+        "enabled": false
+      },
+      {
+        "id": "p3",
+        "name": "AG",
+        "kind": "antigravity",
+        "baseUrl": "",
+        "models": [
+          "m"
+        ],
+        "enabled": true
+      }
+    ],
+    "defaultModel": "p1/gpt-x",
+    "visionModel": "p2/claude-x",
+    "systemPrompt": "自己写的",
+    "temperature": 1.3,
+    "maxTokens": 4096,
+    "thinking": "high",
+    "quickPrompts": [
+      {
+        "id": "my",
+        "label": "我的",
+        "prompt": "改：{text}"
+      }
+    ],
+    "panel": {
+      "fontSize": 18,
+      "width": 800,
+      "height": 900,
+      "layout": "plain"
+    },
+    "saveHistory": false,
+    "historyDays": 30
+  },
+  "mcp": {
+    "enabled": true,
+    "port": 47999,
+    "allowWrite": false
+  },
+  "record": {
+    "resolution": "original",
+    "quality": 90,
+    "codec": "hevc",
+    "separateAudioTracks": true,
+    "gifResolution": "480p",
+    "gifLoop": false,
+    "fps": 60,
+    "systemAudio": true,
+    "microphone": true,
+    "camera": true,
+    "cameraPosition": "top-left",
+    "cameraSize": "large",
+    "maxSeconds": 900,
+    "editBeforeSave": true,
+    "format": "gif",
+    "trailColor": "#abcdef",
+    "clickColor": "#00ff00",
+    "mouseHighlight": true,
+    "mouseButtons": true,
+    "mouseScroll": true,
+    "keystrokes": true,
+    "progress": "time",
+    "countdown": 3,
+    "cameraAt": [
+      0.1,
+      0.9
+    ],
+    "cameraShape": "rounded",
+    "cameraPx": 200,
+    "effects": {
+      "trailMs": 900,
+      "keyboardPx": 60,
+      "keyboardBg": "#111111cc",
+      "keyboardFg": "#eeeeee",
+      "highlightRadius": 60,
+      "highlightColor": "#ff000080",
+      "progressColor": "#123456"
+    },
+    "autoHideToolbar": true,
+    "notifyDone": false
+  },
+  "storage": {
+    "autoCleanDays": 15,
+    "autoCleanTargets": [
+      "screenshots"
+    ],
+    "maxTotalGb": 0
+  }
+}

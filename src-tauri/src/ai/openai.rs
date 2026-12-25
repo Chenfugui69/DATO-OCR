@@ -5,8 +5,8 @@
 use serde_json::{json, Value};
 
 use super::{
-    api_error, dedup_bodies, fixed_sampling, send_first_ok, Params, Piece, Prepared, Sse,
-    NOTICE_NO_THINKING,
+    api_error, dedup_bodies, fixed_sampling, send_first_ok, stream_error, Params, Piece, Prepared,
+    Sse, NOTICE_NO_THINKING,
 };
 use crate::error::{AppError, AppResult};
 
@@ -48,7 +48,7 @@ fn message(m: &Prepared) -> Value {
     let mut parts: Vec<Value> = m
         .images
         .iter()
-        .map(|b64| json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } }))
+        .map(|i| json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", i.mime, i.b64) } }))
         .collect();
     parts.push(json!({ "type": "text", "text": m.text }));
     json!({ "role": m.role, "content": parts })
@@ -123,8 +123,8 @@ pub async fn stream(
             let Ok(event) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
-            if let Some(msg) = event["error"]["message"].as_str() {
-                return Err(AppError::msg(msg.to_string()));
+            if event["error"]["message"].is_string() {
+                return Err(stream_error(&event["error"]));
             }
             let delta = &event["choices"][0]["delta"];
             // 思考过程：DeepSeek / 通义 / 硅基流动叫 reasoning_content，OpenRouter / Ollama 叫 reasoning
@@ -166,6 +166,23 @@ mod tests {
         assert!(b[2].get("reasoning_effort").is_none());
         assert!(b.iter().all(|x| x.get("temperature").is_none()));
         assert_eq!(b[2]["messages"][0]["role"], "system");
+    }
+
+    /// 图片的类型照实写：大照片是按 JPEG 编的，写成 PNG 有的服务不收
+    #[test]
+    fn pictures_carry_their_own_type() {
+        let m = Prepared {
+            role: "user".into(),
+            text: "看图".into(),
+            images: vec![
+                crate::ai::Encoded { mime: "image/png", b64: "QQ==".into() },
+                crate::ai::Encoded { mime: "image/jpeg", b64: "Qg==".into() },
+            ],
+        };
+        let v = message(&m);
+        assert_eq!(v["content"][0]["image_url"]["url"], "data:image/png;base64,QQ==");
+        assert_eq!(v["content"][1]["image_url"]["url"], "data:image/jpeg;base64,Qg==");
+        assert_eq!(v["content"][2]["text"], "看图");
     }
 
     #[test]

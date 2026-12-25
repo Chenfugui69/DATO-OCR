@@ -4,12 +4,13 @@
 //! %APPDATA%\DATO OCR\
 //! ├── chenocr.db          主数据库（文件名是内部代号，没跟着品牌改）
 //! ├── settings.json       配置（不含密钥）
+//! ├── totp.bak            两步验证的本机副本，里面仍是本机密文（见 totp/backup.rs）
 //! ├── clipboard/YYYY/MM/  剪贴板图片与缩略图
 //! ├── screenshots/YYYY/MM/ 截图库
 //! ├── ocr/YYYY/MM/        识字原图
 //! ├── app-icons/          来源应用图标缓存
 //! ├── logs/               日志，按天滚动
-//! └── temp/               启动时清空
+//! └── temp/               启动时清空（录完没来得及存的录像除外，见 record_rescue.rs）
 //! ```
 //!
 //! 数据库里只存**相对路径**（相对 root），换数据目录时不用改库。
@@ -90,17 +91,22 @@ fn has_data(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|d| d.flatten().any(|e| e.file_name() != LOCATION_FILE))
 }
 
-/// 把 `from` 里的东西（temp、位置文件除外）复制到 `to`。上一个进程刚退出时文件可能还占着，重试几次
+/// 把 `from` 里的东西（位置文件除外）复制到 `to`；temp 里只带走录完还没存好的录像，旧目录搬完就删了。
+/// 上一个进程刚退出时文件可能还占着，重试几次
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == LOCATION_FILE || name == "temp" {
+        if name == LOCATION_FILE {
             continue;
         }
         let src = entry.path();
         let dst = to.join(&name);
+        if name == "temp" {
+            crate::record_rescue::carry(&src, &dst)?;
+            continue;
+        }
         if entry.file_type()?.is_dir() {
             copy_tree(&src, &dst)?;
         } else {
@@ -320,6 +326,12 @@ impl AppPaths {
         &self.root
     }
 
+    /// 用户选的数据位置这次用不了（移动硬盘没接上），临时用着默认位置：返回本来该用的那个。
+    /// 只在刚启动时问：运行中用户又选了新位置，要重启才搬，那时两边也对不上
+    pub fn missing_root(&self) -> Option<PathBuf> {
+        read_location(&self.default_root).root.filter(|r| *r != self.root)
+    }
+
     pub fn db_file(&self) -> PathBuf {
         self.root.join("chenocr.db")
     }
@@ -392,12 +404,7 @@ impl AppPaths {
     }
 
     pub fn reset_temp(&self) -> AppResult<()> {
-        let temp = self.temp();
-        if temp.exists() {
-            std::fs::remove_dir_all(&temp)?;
-        }
-        std::fs::create_dir_all(&temp)?;
-        Ok(())
+        Ok(crate::record_rescue::clear_temp(&self.temp())?)
     }
 
     pub fn temp_file(&self, ext: &str) -> PathBuf {
@@ -532,10 +539,20 @@ mod tests {
 
         // 搬回默认位置：位置文件也删掉
         paths.root = target.clone();
+        assert_eq!(paths.missing_root(), None);
+        // 那块盘没接上、临时用着默认位置：认得出来，好告诉用户以前的东西在哪
+        assert_eq!(AppPaths { root: default_root.clone(), ..paths.clone() }.missing_root(), Some(target.clone()));
+        // 录完还没存好的录像跟着搬，别的临时文件不搬
+        std::fs::create_dir_all(target.join("temp")).unwrap();
+        std::fs::write(target.join("temp/rec-1-1.mp4"), "video").unwrap();
+        std::fs::write(target.join("temp/a.bmp"), "x").unwrap();
+        crate::record_rescue::mark(&target.join("temp/rec-1-1.mp4"));
         request_move(&paths, None).unwrap();
         let (back, relocated) = located_root(&default_root);
         assert_eq!(back, default_root);
         assert!(relocated.unwrap().is_ok());
+        assert_eq!(std::fs::read_to_string(back.join("temp/rec-1-1.mp4")).unwrap(), "video");
+        assert!(back.join("temp/rec-1-1.mp4.done").exists() && !back.join("temp/a.bmp").exists());
         assert!(back.join("chenocr.db").exists());
         assert!(!back.join(LOCATION_FILE).exists());
         assert!(!target.exists());

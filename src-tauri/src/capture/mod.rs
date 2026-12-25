@@ -13,9 +13,11 @@
 pub mod overlay;
 pub mod record_prep;
 pub mod region_translate;
+pub mod regions;
+pub mod session_watch;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,8 +31,9 @@ use crate::error::{AppError, AppResult};
 use crate::platform::{
     self, ClipboardPayload, MonitorId, MonitorInfo, PhysicalRect, WindowHandle, WindowInfo,
 };
-use crate::settings::CaptureSettings;
+use crate::settings::{CaptureSettings, CollageSettings};
 use crate::state::state;
+use crate::totp::guard::{self, SessionMarks};
 use crate::{ai, events, imaging, library, longshot, ocr, pin, wm};
 
 /// 每个窗口最多记这么多子控件（有的程序几千个，再多对框选没帮助，只拖慢）
@@ -45,7 +48,7 @@ const STUCK_BUSY_AFTER: Duration = Duration::from_secs(15);
 
 /// 录制 / 长截图的线程超过这么久没动（每一拍、每一圈都会报心跳），就是抓屏卡住不返回了：
 /// 强制收掉，不然"截图中"一直占着、之后的热键全被挡掉。比摄像头、录音设备的就绪等待（最多 8 秒）
-/// 和编码收尾排队都长得多
+/// 和编码收尾排队都长得多。平时 `session_watch` 每秒查一次，热键入口也查（`recover_if_stuck`）
 const WORKER_STALLED_AFTER: Duration = Duration::from_secs(20);
 
 /// 会话还在、遮罩却一块都不在屏幕上超过这么久，就是上一次没收干净（遮罩页面被系统回收、前端异常之类）
@@ -78,6 +81,8 @@ pub struct Session {
     /// 截图 / 录制中途用户自己打开了别的窗口（比如录制栏的"打开文件夹"）：结束时别把焦点还给
     /// 截图前的窗口，不然刚打开的访达窗口被压到后面，看着像被关掉了
     focus_moved: AtomicBool,
+    /// 屏幕上的两步验证二维码在哪：框到它们的图不能进截图库、剪贴板历史（见 totp/guard.rs）
+    pub secrets: SessionMarks,
 }
 
 impl Session {
@@ -106,8 +111,14 @@ impl Session {
 #[derive(Default)]
 pub struct CaptureState {
     current: Mutex<Option<Arc<Session>>>,
-    /// 录制中又开的一次截图（录 DATO 自己的操作）：录制那个会话先放在这里，截图结束再放回 `current`
+    /// 录制中又开的一次截图（录 DATO 自己的操作）：录制那个会话先放在这里，截图结束再放回 `current`。
+    /// 要和 `current` 一起拿时一律先拿这把（`start`、`end_session`、`session_ids`），反过来会互相等死
     outer: Mutex<Option<Arc<Session>>>,
+    /// 录制中正在开一次截图：从按下热键到会话换好。抓屏要几十到几百毫秒，这期间 `outer` 还是空的，
+    /// 再按一下热键也会以为没开过（见 `trigger`）
+    nesting: AtomicBool,
+    /// 正在处理"完成"（裁剪、叠标注、建贴图）：选区的画面还在用，按热键查页面在不在时别把会话收掉
+    finishing: AtomicU32,
     /// 截图/长截图进行中。热键再按一次直接忽略（规格 02 §3.9.1）
     busy: AtomicBool,
     /// `busy` 从什么时候开始占着（自愈判断用）
@@ -147,9 +158,25 @@ impl CaptureState {
         self.outer.lock().is_some()
     }
 
+    /// 正在处理"完成"
+    pub fn is_finishing(&self) -> bool {
+        self.finishing.load(Ordering::SeqCst) > 0
+    }
+
+    /// 还没收掉的会话：现在这次，和它底下压着的录制那次（录制中开了截图时）
+    fn session_ids(&self) -> Vec<u64> {
+        let outer = self.outer.lock();
+        let current = self.current.lock();
+        current
+            .iter()
+            .chain(outer.iter())
+            .map(|s| s.id)
+            .collect()
+    }
+
     /// 用户在截图 / 录制中途打开了别的窗口：这次（连同录制中开的截图外面那次录制）结束时不抢焦点
     pub fn focus_moved_elsewhere(&self) {
-        // 一把一把地拿，别同时握着两把锁（`end_session` 里是先 outer 后 current）
+        // 一把一把地拿，用不着同时握着两把锁
         let current = self.current.lock().clone();
         let outer = self.outer.lock().clone();
         for s in [current, outer].into_iter().flatten() {
@@ -219,6 +246,35 @@ fn restore_main(app: &AppHandle, focus: bool) {
     }
 }
 
+/// 主窗口让开、每块屏抓一张、再把它放回来，不进截图流程、没有遮罩（两步验证页的「扫屏幕上的二维码」：
+/// 二维码多半就在主窗口后面的浏览器里）。会等收起动画走完，不能在主线程上调。
+/// 最多等 `GRAB_TIMEOUT`：系统的抓屏服务卡住时，主窗口不能跟着一直不回来
+pub fn grab_without_main(app: &AppHandle) -> AppResult<Vec<(MonitorInfo, RgbaImage)>> {
+    if state(app).capture.is_busy() {
+        return Err(AppError::msg("正在截图，截完再试"));
+    }
+    let accurate = state(app).settings.read().capture.accurate_grab;
+    stash_main(app);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("totp-grab".into())
+        .spawn(move || {
+            let _ = tx.send(platform::capture_all(accurate));
+        });
+    let shots = match spawned {
+        Ok(_) => rx.recv_timeout(GRAB_TIMEOUT).unwrap_or_else(|_| {
+            tracing::error!("扫屏幕上的二维码：系统抓屏迟迟没有返回，放弃");
+            Err(AppError::Capture(
+                "系统抓屏没有响应，请稍后再试；一直这样的话重启一下 DATO OCR".into(),
+            ))
+        }),
+        Err(err) => Err(err.into()),
+    };
+    let ui = app.clone();
+    app.run_on_main_thread(move || restore_main(&ui, true))?;
+    shots
+}
+
 pub fn image_id(session: u64, monitor: MonitorId) -> String {
     format!("cap-{session}-{}", monitor.0)
 }
@@ -227,21 +283,46 @@ pub fn image_id(session: u64, monitor: MonitorId) -> String {
 pub fn trigger(app: &AppHandle, intent: CaptureIntent) {
     let st = state(app);
     recover_if_stuck(app);
+    // 录制准备中按截图热键：收掉录制框。不经页面 —— 遮罩这时是穿透的，页面卡住、出错时这是用户最先会
+    // 去按的键，得一定管用
+    // 正在录的一律按录制处理（下面）：准备状态没清干净时走到这里会把录制整段丢掉
+    if record_prep::is_active() && !crate::gif_record::is_active() {
+        tracing::info!("录制准备中按了截图热键，收掉录制框");
+        // 用户正在别的程序里（打开文件夹看录好的）：别把焦点抢回截图前的窗口
+        record_prep::close(app, overlay::is_foreground(app));
+        return;
+    }
     if st.capture.busy.load(Ordering::SeqCst) {
         // 录制中按截图热键：照常开一次截图，录制不停 —— 用 DATO 截图的过程也录进去。
         // 录制的控制条先让位，截完再回来（见 `end_session`）
-        if crate::gif_record::is_active() && !st.capture.is_nested() {
-            let app = app.clone();
-            std::thread::spawn(move || {
-                if let Err(err) = start(&app, intent, false, true) {
-                    tracing::error!("录制中截图没开起来：{err}");
-                    wm::toast(&app, "error", format!("截图失败：{err}"));
+        if crate::gif_record::is_active() {
+            // 上一下热键的截图还没开好：这一下不理。也不能落到下面转给页面 —— 页面还是录制的界面
+            if st.capture.nesting.load(Ordering::SeqCst) {
+                tracing::debug!("录制中的截图正在开，忽略这次热键");
+                return;
+            }
+            if !st.capture.is_nested() {
+                if st.capture.nesting.swap(true, Ordering::SeqCst) {
+                    return;
                 }
-            });
-            return;
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let _opening = NestingGuard(&app);
+                    if let Err(err) = start(&app, intent, false, true) {
+                        tracing::error!("录制中截图没开起来：{err}");
+                        wm::toast(&app, "error", format!("截图失败：{err}"));
+                    }
+                });
+                return;
+            }
         }
         if st.capture.current().is_some() {
             let _ = app.emit(events::CAPTURE_HOTKEY, intent);
+            // 页面卡死的话这一下没人理，整块屏还一直被它盖着：顺便看看它在不在
+            // （长截图不靠页面收，见 `web_watch` 平时那一轮）
+            if !st.longshot.is_active() {
+                crate::web_watch::check_overlays(app);
+            }
         }
         return;
     }
@@ -253,8 +334,78 @@ pub fn trigger(app: &AppHandle, intent: CaptureIntent) {
     });
 }
 
+/// 录制中的截图开好了、没开成、放弃了都算完：放开 `nesting`
+struct NestingGuard<'a>(&'a AppHandle);
+
+impl Drop for NestingGuard<'_> {
+    fn drop(&mut self) {
+        state(self.0).capture.nesting.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 录制中开的截图抓完屏、真要换会话了，还能不能换。抓屏的这一会儿什么都可能变：另一次截图先换上了
+/// （再换就把录制的会话挤没了，停下后录制框永远收不掉）、录制停了、录制的会话已经不在了
+fn can_nest(outer_taken: bool, current: Option<u64>, recording: Option<u64>) -> bool {
+    !outer_taken && recording.is_some() && current == recording
+}
+
+/// 截图遮罩真的盖着屏幕、收着键盘。录制、录制准备、长截图的遮罩是鼠标穿透的，不算；录制中开的截图算。
+/// 遮罩在不在屏幕上要现看：会话没收干净的话（见 `recover_if_stuck`）不能一直当它盖着
+pub fn covers_screen(app: &AppHandle) -> bool {
+    let st = state(app);
+    let through = record_prep::is_active() || crate::gif_record::is_active();
+    if st.capture.current().is_none()
+        || st.longshot.is_active()
+        || (through && !st.capture.is_nested())
+    {
+        return false;
+    }
+    let mut visible = false;
+    overlay::for_each(app, |w| visible = visible || w.is_visible().unwrap_or(false));
+    visible
+}
+
+/// 我们自己的窗口 `label` 拿到了键盘（`lib.rs` 的窗口事件，主线程上）：截图遮罩正盖着它的话，键盘还给遮罩。
+///
+/// 截图时才冒出来的窗口（上一张图的识字窗口刚建好、刚录完的剪辑窗口）在遮罩底下，用户看不见，键盘却归了它，
+/// 按 Esc 退不出截图；macOS 上把那个窗口收掉，系统也不会把键盘还给遮罩（2026-12 用两个面板试过）。
+/// macOS 的遮罩盖住所有窗口；Windows 上面板浮在遮罩上面，看得见、用得了，只管被盖住的那几个。
+/// 贴图不算：从截图里点「贴图」时遮罩要等它画好才收，键盘本来就该归它
+pub fn keep_keyboard(app: &AppHandle, label: &str) {
+    let framed = wm::is_framed(label);
+    let covered = framed || cfg!(target_os = "macos");
+    if !covered
+        || label.starts_with(overlay::LABEL_PREFIX)
+        || label.starts_with(pin::LABEL_PREFIX)
+        || !covers_screen(app)
+    {
+        return;
+    }
+    let Some(session) = state(app).capture.current() else {
+        return;
+    };
+    let under_cursor = platform::cursor_position()
+        .and_then(|(x, y)| session.monitors.iter().find(|m| m.info.bounds.contains_point(x, y)))
+        .map(|m| m.info.id);
+    // 还没上屏的那块不能给：要键盘会顺带把它提前亮出来
+    let shown = session.shown.lock().clone();
+    let up = |id: &MonitorId| shown.contains(&id.0);
+    let Some(monitor) = under_cursor
+        .filter(up)
+        .or_else(|| session.focus_monitor().filter(up))
+    else {
+        return;
+    };
+    // 截完别把焦点还给截图前的程序：刚开出来的这个窗口会被压到后面，用户以为没开出来
+    if framed {
+        state(app).capture.focus_moved_elsewhere();
+    }
+    tracing::info!(session = session.id, label, "截图时别的窗口拿走了键盘，还给遮罩");
+    overlay::refocus(app, monitor);
+}
+
 /// 截图没能开始。缺系统权限时光弹个提示不够：提示又小又短，而从主窗口点的截图，主窗口这时
-/// 已经藏起来了，用户看到的就是"点了没反应"。把主窗口叫回来，停在设置页的"系统权限"上。
+/// 已经藏起来了，用户看到的就是"点了没反应"。把主窗口叫回来，停在设置页的系统权限那一组上。
 fn report_start_failure(app: &AppHandle, err: &AppError) {
     tracing::error!("启动截图失败：{err}");
     let ui_app = app.clone();
@@ -364,6 +515,7 @@ fn start(app: &AppHandle, intent: CaptureIntent, instant: bool, nested: bool) ->
             info.scale_factor,
             source_app,
             false,
+            None,
         );
     }
     let capture_ms = started.elapsed().as_millis() as u64;
@@ -395,11 +547,22 @@ fn start(app: &AppHandle, intent: CaptureIntent, instant: bool, nested: bool) ->
         started,
         shown: Mutex::new(HashSet::new()),
         focus_moved: AtomicBool::new(false),
+        secrets: SessionMarks::default(),
     });
     {
+        let mut outer = st.capture.outer.lock();
         let mut current = st.capture.current.lock();
         if nested {
-            *st.capture.outer.lock() = current.take();
+            let now = current.as_ref().map(|s| s.id);
+            if !can_nest(outer.is_some(), now, crate::gif_record::running_session()) {
+                tracing::info!(session = id, ?now, "抓屏期间录制停了或者已经开了一次截图，放弃这一次");
+                drop(current);
+                drop(outer);
+                // 刚放进去的整屏图没人用了，一块屏就是几十 MB
+                st.images.remove_prefix(&format!("cap-{id}-"));
+                return Ok(());
+            }
+            *outer = current.take();
             crate::gif_record::suspend_ui();
         }
         *current = Some(session.clone());
@@ -409,12 +572,11 @@ fn start(app: &AppHandle, intent: CaptureIntent, instant: bool, nested: bool) ->
     let ui_app = app.clone();
     let ui_session = session.clone();
     app.run_on_main_thread(move || {
-        if nested {
-            // 录制时遮罩是鼠标穿透的，截图要收鼠标
-            overlay::for_each(&ui_app, |w| {
-                let _ = w.set_ignore_cursor_events(false);
-            });
-        }
+        // 截图要收鼠标，每次开始都把穿透关掉。录制时遮罩本来是穿透的；平时也可能残留：按热键收录制框是
+        // 当场做的，录制准备的后台线程刚发出去的"改成穿透"还排在事件循环里，会在藏起来之后才执行
+        overlay::for_each(&ui_app, |w| {
+            let _ = w.set_ignore_cursor_events(false);
+        });
         let infos: Vec<MonitorInfo> = ui_session.monitors.iter().map(|m| m.info.clone()).collect();
         if let Err(err) = overlay::arrange(&ui_app, &infos) {
             tracing::error!("摆放遮罩失败：{err}");
@@ -475,6 +637,10 @@ fn start(app: &AppHandle, intent: CaptureIntent, instant: bool, nested: bool) ->
             wm::toast(&wd_app, "error", "截图界面没准备好，已重新加载，请再截一次");
         }
         for monitor in missing {
+            // 录制中开的截图没出来，这块屏又正录着：页面一重新加载，录制的工具条也跟着没了
+            if crate::gif_record::monitor_id() == Some(monitor) {
+                page_lost(&wd_app);
+            }
             if let Some(window) = wd_app.get_webview_window(&overlay::label_for(monitor)) {
                 crate::web_watch::restart(&window);
             }
@@ -551,6 +717,24 @@ pub fn test_simulate(app: &AppHandle, what: &str) {
     }
 }
 
+/// 录制 / 长截图的线程卡在抓屏里（普通截图的抓屏有 `GRAB_TIMEOUT`，它们的循环里没有）：不等它了，
+/// 收回会话。录制已经录到的部分会存下来，存好了由那边提示；长截图丢掉。收了返回 true
+fn abandon_stalled_workers(app: &AppHandle) -> bool {
+    if let Some(stalled) = crate::gif_record::take_if_stalled(app, WORKER_STALLED_AFTER) {
+        record_changed(app);
+        end_session(app, stalled.session_id, false);
+        sweep_after_record(app, stalled.began);
+        return true;
+    }
+    if state(app).longshot.stalled(WORKER_STALLED_AFTER) {
+        tracing::error!("长截图的采集线程很久没动了（抓屏可能卡住），长截图丢掉、状态收回");
+        longshot::abort(app);
+        wm::toast(app, "error", "系统抓屏没有响应，已经收起长截图，请重新来一次");
+        return true;
+    }
+    false
+}
+
 /// 上一次截图没收干净时把它收回来，免得之后每次热键都被"已在截图中"挡掉、截图彻底失灵。
 /// 两种情况：
 /// - "截图中"占着，却既没有会话、也过了抓屏能用的时间（抓屏线程异常退出之类）；
@@ -559,15 +743,8 @@ pub fn test_simulate(app: &AppHandle, what: &str) {
 /// 长截图、录制、录制准备期间遮罩本来就可能不在前面，不动。热键 / 托盘入口调，在 UI 线程上。
 fn recover_if_stuck(app: &AppHandle) {
     let st = state(app);
-    // 录制 / 长截图的线程卡在抓屏里（普通截图的抓屏有 GRAB_TIMEOUT，它们的循环里没有）：
-    // 当作丢掉、收回会话。收会话要排到 UI 线程上，这次热键多半还是被挡掉，下一次就好了
-    if let Some(id) = crate::gif_record::abandon_if_stalled(WORKER_STALLED_AFTER) {
-        end_session(app, id, false);
-        return;
-    }
-    if st.longshot.stalled(WORKER_STALLED_AFTER) {
-        tracing::error!("长截图的采集线程很久没动了（抓屏可能卡住），长截图丢掉、状态收回");
-        longshot::abort(app);
+    // 收会话要排到 UI 线程上，这次热键多半还是被挡掉，下一次就好了
+    if abandon_stalled_workers(app) {
         return;
     }
     if !st.capture.is_busy() || st.longshot.is_active() || crate::gif_record::is_active() {
@@ -721,56 +898,102 @@ pub fn overlay_ready(app: &AppHandle, session_id: u64, monitor: MonitorId) -> Ap
     Ok(())
 }
 
+/// 收掉一个会话之后遮罩归谁
+#[derive(Debug, PartialEq, Eq)]
+enum Closed<S> {
+    /// 没有这个会话，早就收掉了
+    Missing,
+    /// 收的是压在底下的录制会话：遮罩还归现在这次截图用
+    Beneath,
+    /// 收的是录制中开的截图，录制还在录：会话、遮罩还给录制
+    BackToRecording(S),
+    /// 没有别人要用遮罩了，收起来。压在底下的那个（录制刚停、还没来得及收）一起收掉
+    All(S, Option<S>),
+}
+
+/// 从两个位置里找出会话 `id` 收掉。两把锁由调用方一起拿着：分两次看的话，中间正好换会话
+/// （录制中开截图）就两边都找不到，那个会话再也收不掉
+fn close<S: Clone>(
+    outer: &mut Option<S>,
+    current: &mut Option<S>,
+    id: u64,
+    recording: bool,
+    id_of: impl Fn(&S) -> u64,
+) -> Closed<S> {
+    if outer.take_if(|s| id_of(s) == id).is_some() {
+        return Closed::Beneath;
+    }
+    let Some(session) = current.take_if(|s| id_of(s) == id) else {
+        return Closed::Missing;
+    };
+    let below = outer.take();
+    if recording && below.is_some() {
+        *current = below;
+        return Closed::BackToRecording(session);
+    }
+    Closed::All(session, below)
+}
+
 /// 结束会话：藏遮罩、释放像素、可选地把焦点还给截图前的窗口。
 pub fn end_session(app: &AppHandle, session_id: u64, restore_focus: bool) {
     let st = state(app);
-    // 录制还在录、被收的却是录制所属的会话（遮罩卡死被收、命令行取消之类）：录制跟着丢掉，
-    // 不然遮罩都没了、录制线程还在后台录到时长上限。录制线程自己收会话前已经把 ACTIVE 清掉，
-    // 不会走到这里；录制中开的截图结束（被收的是嵌套那次）也不走这里，会话照常还给录制
-    if crate::gif_record::session_id() == Some(session_id) {
+    // 录制还在录、被收的却是录制所属的会话（命令行取消之类）：录制跟着丢掉，不然遮罩都没了、录制线程还在后台
+    // 录到时长上限。已经按了停止、要保存的不动（页面收的、页面没了的先停下再来收，见 `close_from_page`、
+    // `page_lost`）。录制线程自己收会话前已经把 ACTIVE 清掉，不算在内；录制中开的截图结束（被收的是嵌套那次）
+    // 也不算，会话照常还给录制
+    if crate::gif_record::cancel_with_session(session_id) {
         tracing::warn!(
             session = session_id,
             "录制中录制所属的会话被收掉，录制一起丢掉"
         );
-        crate::gif_record::cancel();
     }
-    // 录制中开的截图还没结束，录制先结束了：录制的会话收掉就行，遮罩还归这次截图用
-    {
+    let closed = {
         let mut outer = st.capture.outer.lock();
-        if outer.as_ref().is_some_and(|s| s.id == session_id) {
-            *outer = None;
+        let mut current = st.capture.current.lock();
+        close(
+            &mut outer,
+            &mut current,
+            session_id,
+            crate::gif_record::is_active(),
+            |s: &Arc<Session>| s.id,
+        )
+    };
+    let (session, back) = match closed {
+        Closed::Missing => return,
+        Closed::Beneath => {
             st.images.remove_prefix(&format!("cap-{session_id}-"));
             return;
         }
-    }
-    let session = {
-        let mut current = st.capture.current.lock();
-        match current.as_ref() {
-            Some(s) if s.id == session_id => current.take(),
-            _ => None,
+        Closed::BackToRecording(session) => (session, true),
+        Closed::All(session, below) => {
+            if let Some(below) = below {
+                st.images.remove_prefix(&format!("cap-{}-", below.id));
+            }
+            (session, false)
         }
     };
-    let Some(session) = session else { return };
     let restore_focus = restore_focus && session.restores_focus();
-    record_prep::leave(app, false);
+    // 录制准备的状态当场清掉；它占着的键盘监听最后再放（函数返回时），先让遮罩从屏幕上下来
+    let was_prep = record_prep::is_active();
+    let _listener = record_prep::detach();
+    if was_prep {
+        record_changed(app);
+    }
     st.images.remove_prefix(&format!("cap-{session_id}-"));
     // 录制中开的截图结束了：会话、遮罩都还给录制，录制的控制条回来
-    if let Some(outer) = st.capture.outer.lock().take() {
-        if crate::gif_record::is_active() {
-            *st.capture.current.lock() = Some(outer);
-            let ui_app = app.clone();
-            let previous = session.previous;
-            let _ = app.run_on_main_thread(move || {
-                let _ = ui_app.emit(events::CAPTURE_SESSION_END, ());
-                crate::gif_record::resume_ui(&ui_app);
-                if restore_focus {
-                    if let Some(prev) = previous {
-                        let _ = platform::focus_window(prev);
-                    }
+    if back {
+        let ui_app = app.clone();
+        let previous = session.previous;
+        let _ = app.run_on_main_thread(move || {
+            let _ = ui_app.emit(events::CAPTURE_SESSION_END, ());
+            crate::gif_record::resume_ui(&ui_app);
+            if restore_focus {
+                if let Some(prev) = previous {
+                    let _ = platform::focus_window(prev);
                 }
-            });
-            return;
-        }
+            }
+        });
+        return;
     }
     let ui_app = app.clone();
     let previous = session.previous;
@@ -787,13 +1010,177 @@ pub fn end_session(app: &AppHandle, session_id: u64, restore_focus: bool) {
     });
 }
 
+/// 页面要收掉这次截图（`capture_cancel`）。平时是框选、录制准备时按了 Esc 之类，直接收。录制中、长截图中页面
+/// 丢掉 / 取消各有自己的命令，走到这里的是页面渲染出错（`main.tsx` 的 `bailOutOverlay`），或者刚点了开始、
+/// 界面还没换过来又按了 Esc：录像录到多少存多少（一帧都没有就什么都不留），长截图连采集线程一起停
+pub fn close_from_page(app: &AppHandle, session_id: u64) {
+    let st = state(app);
+    if st.longshot.is_active() && st.capture.current().is_some_and(|s| s.id == session_id) {
+        // 光收会话的话没人告诉采集线程，它接着吞 Enter / Esc / 退格
+        longshot::abort(app);
+        return;
+    }
+    let recording = crate::gif_record::finish_with_session(session_id);
+    if recording {
+        tracing::warn!(session = session_id, "录制中页面要收掉录制的会话：停下并保存");
+    }
+    // 录制时用户在别的程序里，别把焦点抢回截图前的窗口
+    end_session(app, session_id, !recording);
+}
+
+/// 录制停下、会话也收过了，遮罩和"截图中"却没人管：可以收了没有。`began`：那次录制是什么时候开始的
+fn left_behind(in_use: bool, busy_since: Option<Instant>, began: Instant) -> bool {
+    // "截图中"从录制之前一直占到现在，才是录制留下的；录制之后才占上的，是用户刚开的新截图正在抓屏
+    !in_use && busy_since.is_some_and(|since| since <= began)
+}
+
+/// 录制停下后的兜底。正常情况下会话在 `end_session` 里就收干净了，这里什么都不用做；会话对不上时
+/// （那边找不到这个会话，直接返回）遮罩会一直留在屏幕上拦着鼠标，再没有别的出口。
+/// 只在会话都空了、录制 / 准备 / 长截图都不在进行时才动手，不能误收用户刚开的新截图
+pub fn sweep_after_record(app: &AppHandle, began: Instant) {
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let st = state(&ui);
+        let in_use = !st.capture.session_ids().is_empty()
+            || crate::gif_record::is_active()
+            || record_prep::is_active()
+            || st.longshot.is_active();
+        let since = *st.capture.busy_since.lock();
+        if !left_behind(in_use, since, began) {
+            return;
+        }
+        tracing::error!("录制停了，会话也都不在了，遮罩却没人收：收起来");
+        overlay::hide_all(&ui);
+        let _ = ui.emit(events::CAPTURE_SESSION_END, ());
+        restore_main(&ui, false);
+        st.capture.release_busy();
+    });
+}
+
+/// 遮罩页面没了（卡死了要重启、网页进程被系统结束）：页面重新加载后不认识旧会话，留着只会挡在屏幕上，
+/// 先把进行中的都收掉。和 `cancel_current` 的差别：正在录的停下并保存 —— 录像好好的，只是界面没了
+pub fn page_lost(app: &AppHandle) {
+    if !crate::gif_record::is_active() {
+        cancel_current(app);
+        return;
+    }
+    // 已经停了、还在收尾的不用再提示（重启页面时网页进程没了，会再走到这里一次）
+    let running = crate::gif_record::running_session().is_some();
+    tracing::warn!(running, "录制中遮罩页面没了：停下并保存");
+    // 先停再收会话：反过来的话 `end_session` 会把它当成不要了
+    crate::gif_record::finish();
+    // 录制中开的截图和录制自己的会话都收掉。不等录制线程来收：它停下后会回到录制准备，页面却已经不认识了
+    for id in state(app).capture.session_ids() {
+        end_session(app, id, false);
+    }
+    if running {
+        wm::toast(app, "error", "录制界面没有响应，录制已停下，录到的部分会保存");
+    }
+}
+
+/// 遮罩的网页进程被系统结束了、正要重新加载（只有 macOS 会）。普通截图不用管，页面加载完会接着原来的会话；
+/// 正在录、录制准备中的那块屏不行：页面回来后按普通截图画，录制的工具条没了，压暗层还盖在上面。
+/// `wait`：隔多久才重新加载（连着崩的越等越久，见 `web_watch`）
+#[cfg(target_os = "macos")]
+pub fn overlay_process_gone(app: &AppHandle, label: &str, wait: Duration) {
+    let recording = crate::gif_record::monitor_id().or_else(record_prep::monitor_id);
+    if recording.is_some_and(|m| overlay::label_for(m) == label) {
+        page_lost(app);
+        return;
+    }
+    // 要等好一阵的话，截图也收掉：死了的遮罩一直盖着整块屏，按 Esc、再按热键都没人理，用户没有出口。
+    // 别的屏上还有活着的遮罩时不收，在那边照常能截完、能取消
+    if wait < Duration::from_secs(1) || !label.starts_with(overlay::LABEL_PREFIX) || !covers_screen(app) {
+        return;
+    }
+    let mut alive = false;
+    overlay::for_each(app, |w| alive = alive || crate::lifecycle::is_ready(w.label()));
+    if alive {
+        return;
+    }
+    if let Some(session) = state(app).capture.current() {
+        tracing::error!(session = session.id, label, "截图页面连着崩，先收掉这次截图");
+        end_session(app, session.id, true);
+        wm::toast(app, "error", "截图界面没有响应，已经收起并重新加载，请再截一次");
+    }
+}
+
+/// 录制准备 / 录制开始、结束了：托盘的图标和那一项、开始 / 停止录制的快捷键都跟着变。
+/// 热键回调里也会走到这里（按截图热键收录制框），所以快捷键那边不能当场注销，见 `hotkeys::refresh_record_key`
+pub fn record_changed(app: &AppHandle) {
+    crate::tray::refresh(app);
+    crate::hotkeys::refresh_record_key(app);
+}
+
+/// 开始 / 停止录制的快捷键：离上一下、离录制框（重新）出来不到这么久的不算。连按的第二下不能把刚停下的又录起来
+const RECORD_KEY_GUARD: Duration = Duration::from_millis(500);
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecordKey {
+    Ignore,
+    Start,
+    Stop,
+}
+
+/// 按了开始 / 停止录制的快捷键，该做什么。`recording` 见 `gif_record::recording`；`prep_age`：进录制准备多久了
+fn record_key(
+    since_last: Option<Duration>,
+    recording: Option<bool>,
+    prep_age: Option<Duration>,
+) -> RecordKey {
+    if since_last.is_some_and(|d| d < RECORD_KEY_GUARD) {
+        return RecordKey::Ignore;
+    }
+    match (recording, prep_age) {
+        (Some(true), _) => RecordKey::Stop,
+        // 已经按了停止，还在收尾
+        (Some(false), _) => RecordKey::Ignore,
+        (None, Some(age)) if age >= RECORD_KEY_GUARD => RecordKey::Start,
+        _ => RecordKey::Ignore,
+    }
+}
+
+/// 「开始 / 停止录制」的快捷键。这里在主线程上、热键回调里，插件的锁还拿着：只许改标记，不许等任何东西，
+/// 也不许注册、注销快捷键（见 hotkeys.rs 开头）。停止不经过页面，页面卡死了也停得下来；开始要页面来做
+/// （选区、标注、倒数都在它手里），见 `record_prep::request_start`
+pub fn toggle_record() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    // 每按一下都重新计时：连着猛按只算第一下
+    let since_last = LAST.lock().replace(now).map(|t| now - t);
+    match record_key(since_last, crate::gif_record::recording(), record_prep::age()) {
+        RecordKey::Stop => {
+            tracing::info!(session = ?crate::gif_record::session_id(), "快捷键：停止录制");
+            crate::gif_record::finish();
+        }
+        RecordKey::Start => {
+            tracing::info!(session = ?record_prep::session_id(), "快捷键：开始录制");
+            record_prep::request_start();
+        }
+        RecordKey::Ignore => tracing::debug!("录制快捷键：这一下不理"),
+    }
+}
+
+/// 托盘菜单的"收起录制框 / 停止录制"：录制中 = 停下并保存，录制准备中 = 收掉录制框
+pub fn stop_record(app: &AppHandle) {
+    if crate::gif_record::is_active() {
+        tracing::info!(session = ?crate::gif_record::session_id(), "托盘菜单：停止录制");
+        crate::gif_record::finish();
+    } else {
+        // 会话是 None：点的时候录制框已经不在了，什么都不会收
+        tracing::info!(session = ?record_prep::session_id(), "托盘菜单：收起录制框");
+        // 点过托盘菜单，焦点已经不在遮罩上了
+        record_prep::close(app, false);
+    }
+}
+
 /// 取消正在进行的截图 / 长截图（命令行 `--action=cancel`，脚本和自动化测试用）。
 pub fn cancel_current(app: &AppHandle) {
     if state(app).longshot.is_active() {
         longshot::abort(app);
     } else {
-        // 录制中（含录制中开的截图）：遮罩页面卡死被重载、命令行取消，录制的控制条也没了，
-        // 录制一起丢掉。录制中开的截图先照常结束、会话还给录制，录制线程停下时再把它收掉
+        // 录制中（含录制中开的截图）：命令行取消，录制一起丢掉（页面卡死不走这里，见 `page_lost`）。
+        // 录制中开的截图先照常结束、会话还给录制，录制线程停下时再把它收掉
         if crate::gif_record::is_active() {
             crate::gif_record::cancel();
         }
@@ -837,10 +1224,47 @@ pub struct FinishMeta {
     /// 自由选区的轮廓（本屏局部物理坐标）；`rect` 是它的外接矩形。轮廓以外截出来是透明的
     #[serde(default)]
     pub shape: Option<Vec<[f64; 2]>>,
+    /// 多选框拼图：每一块的范围和轮廓，`rect` 是它们的外接矩形。没有、只有一块都按普通截图走
+    #[serde(default)]
+    pub frames: Option<Vec<CollageFrame>>,
+    /// 拼图的空处怎么填。页面把拼图条上现在选着的一起传来：设置是排队存的，刚换了颜色就按回车时
+    /// 这边手里还是旧的。没传才看设置
+    #[serde(default)]
+    pub collage: Option<CollageSettings>,
+    /// 录制：摄像头这次用不用，和录制栏上显示的一致。检测过没有画面时是 false，设置里开着也不录；
+    /// 刚点开、还在检测时是 true，设置还没存下来也要录。没说就按设置
+    #[serde(default)]
+    pub camera: Option<bool>,
+}
+
+/// 多选框拼图里的一块（本屏局部物理坐标）
+#[derive(Clone, Debug, Deserialize)]
+pub struct CollageFrame {
+    pub rect: PhysicalRect,
+    /// 自由画的轮廓，矩形的没有
+    #[serde(default)]
+    pub shape: Option<Vec<[f64; 2]>>,
+}
+
+/// 正在处理"完成"（见 `CaptureState::finishing`）
+struct FinishingGuard<'a>(&'a AppHandle);
+
+impl<'a> FinishingGuard<'a> {
+    fn new(app: &'a AppHandle) -> Self {
+        state(app).capture.finishing.fetch_add(1, Ordering::SeqCst);
+        Self(app)
+    }
+}
+
+impl Drop for FinishingGuard<'_> {
+    fn drop(&mut self) {
+        state(self.0).capture.finishing.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> AppResult<()> {
     let st = state(app);
+    let _finishing = FinishingGuard::new(app);
     let session = st
         .capture
         .current()
@@ -881,24 +1305,60 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
             FinishAction::Video => crate::gif_record::RecordFormat::Mp4,
             _ => crate::gif_record::RecordFormat::parse(&st.settings.read().record.format),
         };
-        return crate::gif_record::start(app, session.clone(), monitor, global, format);
+        return crate::gif_record::start(
+            app,
+            session.clone(),
+            monitor,
+            global,
+            format,
+            meta.camera,
+        );
     }
 
-    let mut image = imaging::crop_opaque(&shot.image, meta.rect)?;
     let annotated = meta.annotation_at.is_some() && !annotation_png.is_empty();
-    if let Some((ax, ay)) = meta.annotation_at.filter(|_| annotated) {
-        imaging::composite_png(
-            &mut image,
-            &annotation_png,
-            i64::from(ax - meta.rect.x),
-            i64::from(ay - meta.rect.y),
+    let (image, global) = if let Some(frames) = meta.frames.as_ref().filter(|f| f.len() > 1) {
+        let mut look = meta
+            .collage
+            .clone()
+            .unwrap_or_else(|| st.settings.read().capture.collage.clone());
+        look.sanitize();
+        let layer = match meta.annotation_at.filter(|_| annotated) {
+            Some(at) => Some((imaging::decode_layer(&annotation_png)?, at)),
+            None => None,
+        };
+        let pieces: Vec<imaging::CollagePiece> =
+            frames.iter().map(|f| (f.rect, f.shape.as_deref())).collect();
+        let (image, at) = imaging::collage(
+            &shot.image,
+            &pieces,
+            layer.as_ref().map(|(img, at)| (img, *at)),
+            look.rgba(),
+            (f64::from(look.padding) * monitor.scale_factor).round() as u32,
         )?;
-    }
-    if let Some(shape) = meta.shape.as_ref().filter(|s| s.len() >= 3) {
-        let (ox, oy) = (f64::from(meta.rect.x), f64::from(meta.rect.y));
-        let local: Vec<[f64; 2]> = shape.iter().map(|[x, y]| [x - ox, y - oy]).collect();
-        imaging::mask_polygon(&mut image, &local);
-    }
+        let global = PhysicalRect::new(
+            monitor.bounds.x + at.x,
+            monitor.bounds.y + at.y,
+            at.width,
+            at.height,
+        );
+        (image, global)
+    } else {
+        let mut image = imaging::crop_opaque(&shot.image, meta.rect)?;
+        if let Some((ax, ay)) = meta.annotation_at.filter(|_| annotated) {
+            imaging::composite_png(
+                &mut image,
+                &annotation_png,
+                i64::from(ax - meta.rect.x),
+                i64::from(ay - meta.rect.y),
+            )?;
+        }
+        if let Some(shape) = meta.shape.as_ref().filter(|s| s.len() >= 3) {
+            let (ox, oy) = (f64::from(meta.rect.x), f64::from(meta.rect.y));
+            let local: Vec<[f64; 2]> = shape.iter().map(|[x, y]| [x - ox, y - oy]).collect();
+            imaging::mask_polygon(&mut image, &local);
+        }
+        (image, global)
+    };
     let source_app = session.source_app.clone();
     if meta.action == FinishAction::Pin {
         // 贴图：遮罩先留着，等贴图窗口把图画出来再收（见 `pin::create`）。先收的话选区那块画面
@@ -929,9 +1389,15 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
     );
     end_session(app, session.id, restore);
 
+    // 遮罩自动扫码时扫到过两步验证的二维码：选区框到它了没有（没扫完是 None）
+    let frames = meta.frames.as_deref().filter(|f| f.len() > 1);
+    let selections = frames.map_or_else(|| vec![meta.rect], |f| f.iter().map(|x| x.rect).collect());
+    let shaped = meta.shape.is_some() || frames.is_some_and(|f| f.iter().any(|x| x.shape.is_some()));
+    let known = session.secrets.known(meta.monitor_id, &selections);
     let image = Arc::new(image);
     let app = app.clone();
     std::thread::spawn(move || {
+        let known = guard::recheck(&image, known, annotated || shaped);
         if let Err(err) = perform(
             &app,
             meta.action,
@@ -940,6 +1406,7 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
             monitor.scale_factor,
             source_app,
             annotated,
+            known,
         ) {
             tracing::error!("截图完成动作失败：{err}");
             wm::toast(&app, "error", err.to_string());
@@ -948,6 +1415,9 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
     Ok(())
 }
 
+/// `secret`：图里有没有两步验证的二维码，还不知道是 None。有的话走另一条路：能复制、能另存，
+/// 但不进截图库和历史，识字前先抹掉，发出去之前先问（见 totp/guard.rs）
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn perform(
     app: &AppHandle,
     action: FinishAction,
@@ -956,9 +1426,10 @@ pub(crate) fn perform(
     scale: f64,
     source_app: Option<String>,
     annotated: bool,
+    secret: Option<bool>,
 ) -> AppResult<()> {
     let st = state(app);
-    let settings = st.settings.read().capture.clone();
+    let settings = settings_for(&st.settings.read().capture, &image);
     // 截图库写入（PNG 编码 + 缩略图）放在用户可感知的动作之后，别拖慢"复制"
     let add_to_library = || -> Option<i64> {
         if !settings.save_to_library {
@@ -970,18 +1441,31 @@ pub(crate) fn perform(
     };
     match action {
         FinishAction::Copy => {
-            // 自由选区有透明的部分：另外写一份 PNG，粘贴到支持透明的程序里还是那个形状
-            let png = if imaging::has_alpha(&image) {
-                Some(imaging::encode_png_scaled(&image, scale)?)
-            } else {
-                None
-            };
-            platform::clipboard_write(&ClipboardPayload::Image {
+            let payload = ClipboardPayload::Image {
                 image: (*image).clone(),
-                png,
+                png: imaging::alpha_png(&image, scale)?,
                 scale,
-            })?;
-            if settings.finish_action == "copyAndSave" {
+            };
+            let save = settings.finish_action == "copyAndSave";
+            if secret != Some(true) {
+                platform::clipboard_write(&payload)?;
+            }
+            // 只复制的不为它等：不知道就照常复制，入库的两处（截图库、剪贴板历史）自己会再查
+            if secret == Some(true) || (save && guard::must_know(&image, secret)) {
+                crate::clipboard::write_secret(app, &payload)?;
+                wm::toast(
+                    app,
+                    "success",
+                    if save {
+                        "已复制。图里有两步验证的二维码，没有自动存成文件"
+                    } else {
+                        "已复制。图里有两步验证的二维码，没有存进截图库和剪贴板历史"
+                    },
+                );
+                return Ok(());
+            }
+            drop(payload);
+            if save {
                 let path = auto_save_path(&settings)?;
                 write_image_file(&image, &path, &settings, scale)?;
                 wm::toast(app, "success", "已复制并保存");
@@ -991,7 +1475,15 @@ pub(crate) fn perform(
             add_to_library();
         }
         FinishAction::Save => {
-            add_to_library();
+            // 截图库那份在旁边存：存之前要扫一遍有没有两步验证的二维码，别让「另存为」等它
+            if settings.save_to_library {
+                let (app, image, source_app) = (app.clone(), image.clone(), source_app.clone());
+                std::thread::spawn(move || {
+                    if let Err(err) = library::add(&app, &image, "normal", source_app, annotated, scale) {
+                        tracing::warn!("写入截图库失败：{err}");
+                    }
+                });
+            }
             if let Some(path) = ask_save_path(app, &settings)? {
                 write_image_file(&image, &path, &settings, scale)?;
                 wm::toast(app, "success", "已保存");
@@ -1002,14 +1494,25 @@ pub(crate) fn perform(
             add_to_library();
         }
         FinishAction::Ocr | FinishAction::Translate => {
-            let shot_id = add_to_library();
-            ocr::open_job(
-                app,
-                (*image).clone(),
-                shot_id,
-                action == FinishAction::Translate,
-            )?;
+            let mut picture = (*image).clone();
+            // 识字记录里会存这张图：两步验证的二维码先抹掉，旁边的字照样认得出
+            let shot_id = if guard::must_know(&image, secret) {
+                guard::redact(&mut picture);
+                guard::tell_kept_out(app);
+                None
+            } else if settings.save_to_library {
+                // 遮罩扫整屏时没看到就先存（识字要用它的编号），旁边再仔细看一眼：整屏里很小的码会漏
+                library::add_then_check(app, &image, source_app, annotated, scale)
+                    .map_err(|err| tracing::warn!("写入截图库失败：{err}"))
+                    .ok()
+            } else {
+                None
+            };
+            ocr::open_job(app, picture, shot_id, action == FinishAction::Translate)?;
         }
+        // 图里有两步验证的二维码，问过用户、不发了。要发出去的一律仔细看一眼，不只听遮罩扫整屏的结果
+        FinishAction::Ai | FinishAction::Upload
+            if (secret == Some(true) || guard::has_secret(&image)) && !guard::confirm_send(app) => {}
         FinishAction::Ai => {
             let attached = ai::store_image(app, image.clone());
             ai::open_window(
@@ -1072,7 +1575,11 @@ pub fn migrate_save_directory(settings: &CaptureSettings) {
 }
 
 pub fn file_name(settings: &CaptureSettings) -> String {
-    let now = chrono::Local::now();
+    file_name_at(settings, chrono::Local::now())
+}
+
+/// `now`：名字里写的时间
+pub fn file_name_at(settings: &CaptureSettings, now: chrono::DateTime<chrono::Local>) -> String {
     let name = settings
         .file_name_template
         .replace("{yyyy}", &now.format("%Y").to_string())
@@ -1134,7 +1641,18 @@ pub fn ask_save_path(
     Ok(picked.and_then(|p| p.into_path().ok()))
 }
 
-/// 存成文件：PNG 无损；只有用户自己选了 JPG（设置里的格式、另存为时的扩展名）才按设置的质量压
+/// 存这张图用的设置：图里有透明的地方（自由选区、透明的拼图）、格式又设成 JPG 时，这一次按 PNG 起文件名。
+/// JPG 没有透明，照旧存的话空处悄悄变成白底，用户不知道为什么
+pub fn settings_for(settings: &CaptureSettings, image: &RgbaImage) -> CaptureSettings {
+    let mut s = settings.clone();
+    if s.image_format == "jpg" && imaging::has_alpha(image) {
+        s.image_format = "png".into();
+    }
+    s
+}
+
+/// 存成文件：PNG 无损；只有用户自己选了 JPG（设置里的格式、另存为时的扩展名）才按设置的质量压。
+/// 带透明的图选了 JPG 垫白底
 pub fn write_image_file(
     image: &RgbaImage,
     path: &std::path::Path,
@@ -1146,7 +1664,11 @@ pub fn write_image_file(
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     let bytes = if ext == "jpg" || ext == "jpeg" {
-        imaging::encode_jpeg(image, settings.jpg_quality)?
+        let mut flat = std::borrow::Cow::Borrowed(image);
+        if imaging::has_alpha(image) {
+            imaging::flatten_white(flat.to_mut());
+        }
+        imaging::encode_jpeg(&flat, settings.jpg_quality)?
     } else {
         imaging::encode_png_scaled(image, scale)?
     };
@@ -1161,6 +1683,94 @@ pub fn write_image_file(
 mod tests {
     use super::*;
 
+    /// 会话在测试里就用编号代替
+    fn close_ids(outer: &mut Option<u64>, current: &mut Option<u64>, id: u64, rec: bool) -> Closed<u64> {
+        close(outer, current, id, rec, |s| *s)
+    }
+
+    #[test]
+    fn a_second_nested_capture_gives_up() {
+        // 录制的会话是 1。第一下热键的截图抓完屏：换得上去
+        assert!(can_nest(false, Some(1), Some(1)));
+        // 第二下也抓完了，录制的会话已经被第一下收在底下：再换就把它挤没了
+        assert!(!can_nest(true, Some(2), Some(1)));
+        // 抓屏期间录制停了，或者会话已经换成别的、收掉了
+        assert!(!can_nest(false, Some(1), None));
+        assert!(!can_nest(false, None, Some(1)));
+        assert!(!can_nest(false, None, None));
+        assert!(!can_nest(false, Some(3), Some(1)));
+    }
+
+    #[test]
+    fn closing_sessions_hands_the_overlay_to_the_right_one() {
+        // 普通截图
+        let (mut outer, mut current) = (None, Some(1));
+        assert_eq!(close_ids(&mut outer, &mut current, 1, false), Closed::All(1, None));
+        assert_eq!((outer, current), (None, None));
+        // 再收一次：已经没有了
+        assert_eq!(close_ids(&mut outer, &mut current, 1, false), Closed::Missing);
+
+        // 录制（1）中开的截图（2）先结束：还给录制
+        let (mut outer, mut current) = (Some(1), Some(2));
+        assert_eq!(close_ids(&mut outer, &mut current, 2, true), Closed::BackToRecording(2));
+        assert_eq!((outer, current), (None, Some(1)));
+
+        // 录制先结束：只收底下那个，遮罩还归截图
+        let (mut outer, mut current) = (Some(1), Some(2));
+        assert_eq!(close_ids(&mut outer, &mut current, 1, false), Closed::Beneath);
+        assert_eq!((outer, current), (None, Some(2)));
+
+        // 录制刚停、它的会话还压在底下时截图结束：两个一起收，不能剩一个没人管
+        let (mut outer, mut current) = (Some(1), Some(2));
+        assert_eq!(close_ids(&mut outer, &mut current, 2, false), Closed::All(2, Some(1)));
+        assert_eq!((outer, current), (None, None));
+
+        // 不认识的编号什么都不动
+        let (mut outer, mut current) = (Some(1), Some(2));
+        assert_eq!(close_ids(&mut outer, &mut current, 9, true), Closed::Missing);
+        assert_eq!((outer, current), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn only_what_the_recording_left_behind_is_swept() {
+        let began = Instant::now();
+        let before = began.checked_sub(Duration::from_secs(5)).unwrap();
+        // 录制之前占上的"截图中"还占着、又没有任何会话：是录制留下的
+        assert!(left_behind(false, Some(before), began));
+        // 还有会话 / 录制 / 准备在进行
+        assert!(!left_behind(true, Some(before), began));
+        // 已经放开了：正常收过了
+        assert!(!left_behind(false, None, began));
+        // 录制之后才占上的：用户刚开的新截图正在抓屏
+        assert!(!left_behind(false, Some(began + Duration::from_secs(3)), began));
+    }
+
+    /// 按键状态表，一行一种情况。倒数中也是 `Start`：转给页面，由它取消倒数（见 recordGuard.ts 的 `recordKey`）
+    #[test]
+    fn record_key_covers_every_state() {
+        use RecordKey::{Ignore, Start, Stop};
+        let ms = |n| Some(Duration::from_millis(n));
+        for (what, since_last, recording, prep_age, want) in [
+            ("没有录制框（键晚一秒才放开，这期间还会收到）", None, None, None, Ignore),
+            ("录制准备，第一次按", None, None, ms(3000), Start),
+            ("录制准备 / 倒数中，隔了一会儿又按", ms(800), None, ms(3000), Start),
+            ("等摄像头、正在录", ms(4000), Some(true), None, Stop),
+            ("开始不是用这个键点的", None, Some(true), None, Stop),
+            // 占上录制和退出准备是前后两步，中间按的算停止，不能又转一次「开始」
+            ("刚点了开始，准备状态还没清掉", None, Some(true), ms(3000), Stop),
+            ("已经按了停止，还在收尾", ms(900), Some(false), None, Ignore),
+            ("还在收尾，准备状态没清干净", ms(900), Some(false), ms(3000), Ignore),
+            ("录制框刚出来", None, None, ms(200), Ignore),
+            ("刚停下、回到准备不到半秒", ms(700), None, ms(499), Ignore),
+            ("回到准备满半秒", ms(700), None, ms(500), Start),
+            ("录制中连着猛按", ms(499), Some(true), None, Ignore),
+            ("录制准备中连着猛按", ms(120), None, ms(3000), Ignore),
+            ("离上一下满半秒", ms(500), Some(true), None, Stop),
+        ] {
+            assert_eq!(record_key(since_last, recording, prep_age), want, "{what}");
+        }
+    }
+
     #[test]
     fn file_name_template_and_sanitizing() {
         let mut s = CaptureSettings {
@@ -1172,5 +1782,48 @@ mod tests {
         assert!(name.ends_with(".png"));
         s.image_format = "jpg".into();
         assert!(file_name(&s).ends_with(".jpg"));
+    }
+
+    /// 格式设成 JPG 时：透明的图这一次默认存 PNG，不透明的照旧；用户在另存为里自己选了 .jpg，空处是白的
+    #[test]
+    fn clear_images_are_not_silently_saved_as_jpg() {
+        let s = CaptureSettings {
+            image_format: "jpg".into(),
+            ..Default::default()
+        };
+        let solid = RgbaImage::from_pixel(16, 16, image::Rgba([20, 30, 40, 255]));
+        // 透明像素里藏着黑色，直接丢掉 alpha 就露出来了
+        let mut clear = RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 0]));
+        for y in 4..12 {
+            for x in 4..12 {
+                clear.put_pixel(x, y, image::Rgba([20, 30, 40, 255]));
+            }
+        }
+        assert!(file_name(&settings_for(&s, &solid)).ends_with(".jpg"));
+        assert!(file_name(&settings_for(&s, &clear)).ends_with(".png"));
+
+        let path = std::env::temp_dir().join(format!("dato-collage-{}.jpg", std::process::id()));
+        write_image_file(&clear, &path, &s, 1.0).unwrap();
+        let back = image::open(&path).unwrap().to_rgb8();
+        let _ = std::fs::remove_file(&path);
+        for (x, y) in [(0, 0), (15, 0), (0, 15), (15, 15)] {
+            assert!(back.get_pixel(x, y).0.iter().all(|c| *c > 240), "{:?}", back.get_pixel(x, y));
+        }
+    }
+
+    /// 页面传来的完成请求：不带拼图字段的照旧；带了的读得出每一块
+    #[test]
+    fn finish_request_with_and_without_frames() {
+        let plain = r#"{"sessionId":1,"monitorId":0,"rect":{"x":1,"y":2,"width":3,"height":4},"action":"copy","annotationAt":null}"#;
+        let meta: FinishMeta = serde_json::from_str(plain).unwrap();
+        assert!(meta.frames.is_none() && meta.collage.is_none());
+        let many = r##"{"sessionId":1,"monitorId":0,"rect":{"x":0,"y":0,"width":9,"height":9},"action":"pin","annotationAt":[1,2],"shape":null,
+            "frames":[{"rect":{"x":0,"y":0,"width":3,"height":3},"shape":null},{"rect":{"x":5,"y":5,"width":4,"height":4},"shape":[[5,5],[8.5,5],[5,8]]}],
+            "collage":{"fill":"color","color":"#F1F1F3","padding":16}}"##;
+        let meta: FinishMeta = serde_json::from_str(many).unwrap();
+        let frames = meta.frames.unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].shape.as_ref().unwrap().len(), 3);
+        assert_eq!(meta.collage.unwrap().rgba(), [0xF1, 0xF1, 0xF3, 255]);
     }
 }

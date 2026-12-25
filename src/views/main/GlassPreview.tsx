@@ -1,12 +1,11 @@
 // 设置页：划词按钮的样子预览。一块示例画面（正文、蓝色链接、彩色色块，最能看出彩边和模糊），
 // 上面一颗和真的一样的玻璃珠（同一个组件、同一套折射），拖到哪就折射哪块；调滑块马上看到效果。
-// 可以换浅色 / 深色的示例画面。
+// 示例画面是浅色还是深色由外面给（开关和滑块排在一起）。
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import type { GlassTuning, PlainDot, SolidDot } from '@/lib/types';
-import { Segmented } from '@/ui/controls';
 import { GlassDot, GlassDotStyles, type DotStyle } from '@/views/translate/SelectionButton';
 
 const W = 280;
@@ -44,9 +43,8 @@ function drawSample(canvas: HTMLCanvasElement, dark: boolean) {
   });
 }
 
-export function GlassPreview({ style, tuning, solid, plainDot, size }: { style: DotStyle; tuning: GlassTuning; solid?: SolidDot; plainDot?: PlainDot; size: number }) {
+export function GlassPreview({ style, tuning, solid, plainDot, size, dark }: { style: DotStyle; tuning: GlassTuning; solid?: SolidDot; plainDot?: PlainDot; size: number; dark: boolean }) {
   const { t } = useTranslation();
-  const [dark, setDark] = useState(false);
   const sample = useRef<HTMLCanvasElement>(null);
   const [pos, setPos] = useState({ x: 150, y: 56 });
   const [backdrop, setBackdrop] = useState<{ url: string; dark: boolean } | null>(null);
@@ -102,27 +100,17 @@ export function GlassPreview({ style, tuning, solid, plainDot, size }: { style: 
   );
 
   return (
-    <div className="glass-preview">
+    <div className="glass-preview__stage" style={{ width: W, height: H }}>
       <GlassDotStyles />
-      <div className="glass-preview__stage" style={{ width: W, height: H }}>
-        <canvas ref={sample} className="glass-preview__sample" style={{ width: W, height: H }} />
-        <div
-          className="glass-preview__dot"
-          style={{ width: box, height: box, transform: `translate(${pos.x - box / 2}px, ${pos.y - box / 2}px)` }}
-          title={t('settings.selection.previewDrag')}
-          onPointerDown={drag}
-        >
-          {dot}
-        </div>
+      <canvas ref={sample} className="glass-preview__sample" style={{ width: W, height: H }} />
+      <div
+        className="glass-preview__dot"
+        style={{ width: box, height: box, transform: `translate(${pos.x - box / 2}px, ${pos.y - box / 2}px)` }}
+        title={t('settings.selection.previewDrag')}
+        onPointerDown={drag}
+      >
+        {dot}
       </div>
-      <Segmented
-        value={dark ? 'dark' : 'light'}
-        options={[
-          { value: 'light', label: t('settings.selection.previewLight') },
-          { value: 'dark', label: t('settings.selection.previewDark') },
-        ]}
-        onChange={(v) => setDark(v === 'dark')}
-      />
     </div>
   );
 }

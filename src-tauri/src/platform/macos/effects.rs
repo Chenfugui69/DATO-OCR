@@ -15,23 +15,23 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Imp, Sel};
 use objc2::{sel, ClassType, MainThreadMarker};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSApplication, NSAutoresizingMaskOptions,
-    NSBezierPath, NSColor, NSEvent, NSImage, NSImageResizingMode, NSPanel,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceNameAqua,
+    NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSColor,
+    NSEvent, NSImage, NSImageResizingMode, NSPanel,
     NSUserInterfaceItemIdentification, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSGlassEffectView, NSGlassEffectViewStyle, NSVisualEffectState, NSVisualEffectView, NSWindow,
     NSWindowAnimationBehavior,
     NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask,
 };
-use objc2_foundation::{NSObjectProtocol, NSString, NSTimer};
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSString, NSTimer};
 use objc2_quartz_core::CAMediaTimingFunction;
-use tauri::utils::config::WindowEffectsConfig;
-use tauri::window::{Effect, EffectState, EffectsBuilder};
 use tauri::{
     AppHandle, LogicalPosition, Manager, Runtime, TitleBarStyle, WebviewWindow,
     WebviewWindowBuilder,
 };
 
-use super::ffi::CGRect;
+use super::ffi::{CGPoint, CGRect};
 use super::geometry;
 use super::util::{encode_handle, ns_window, on_main, own_pid};
 use crate::error::{AppError, AppResult};
@@ -254,6 +254,26 @@ pub fn window_placement(window: &WebviewWindow) -> Option<WindowPlacement> {
     })
 }
 
+/// 整个窗口淡到 `alpha`（`ms` = 0 立刻）。毛玻璃和页面是一起淡的，不用和页面对帧。
+/// 又来一次时从现在的透明度接着走。
+pub fn fade_window(window: &WebviewWindow, alpha: f64, ms: u32) {
+    with_window(window, move |ns, _| {
+        NSAnimationContext::beginGrouping();
+        let ctx = NSAnimationContext::currentContext();
+        ctx.setDuration(f64::from(ms) / 1000.0);
+        // 出场、收起都是先快后慢：一开始就看得到动静，不拖
+        ctx.setTimingFunction(Some(&CAMediaTimingFunction::functionWithControlPoints(
+            0.22, 1.0, 0.36, 1.0,
+        )));
+        // 时长为 0 时也走 animator：直接 setAlphaValue 的话，正在跑的那段动画下一拍又把值改回去
+        ns.animator().setAlphaValue(alpha);
+        NSAnimationContext::endGrouping();
+        if ms == 0 {
+            ns.setAlphaValue(alpha);
+        }
+    });
+}
+
 thread_local! {
     /// 正在跟着鼠标改窗口大小的那个定时器
     static RESIZE_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
@@ -282,6 +302,10 @@ pub fn start_resize_drag(
         let from = NSEvent::mouseLocation();
         let (min_w, min_h) = (min.0.max(80.0), min.1.max(60.0));
         let target = ns.windowNumber();
+        // 窗口顶上有预留的（划词面板）：收鼠标事件的那一块跟着一起变。以前是页面收到"大小变了"再发命令回来改，
+        // 拖一下要来回一百多次，而且页面那边的尺寸总是慢一拍；毛玻璃背板本来就跟着窗口伸缩，也不用另设
+        let region = region_of(target);
+        let last = Cell::new(from);
         let tick = RcBlock::new(move |_: NonNull<NSTimer>| {
             // SAFETY: 定时器挂在主线程的运行循环上，回调在主线程。
             let mtm = unsafe { MainThreadMarker::new_unchecked() };
@@ -294,6 +318,10 @@ pub fn start_resize_drag(
                 return;
             };
             let mouse = NSEvent::mouseLocation();
+            // 鼠标没动就不用再摆一遍（按住不动时这里一秒也要跑 120 次）
+            if last.replace(mouse) == mouse {
+                return;
+            }
             let (dx, dy) = (mouse.x - from.x, mouse.y - from.y);
             // 屏幕坐标 y 向上：外框的 origin 是左下角
             let (mut x, mut y) = (start.origin.x, start.origin.y);
@@ -321,8 +349,19 @@ pub fn start_resize_drag(
                     let top = visible.origin.y + visible.size.height;
                     y = y.min(top + top_inset - h);
                 }
+                // 只挪不改大小：不用让页面、背板都重新排一遍
+                ns.setFrameOrigin(CGPoint::new(x, y));
+                return;
             }
             ns.setFrame_display(geometry::rect(x, y, w, h), true);
+            if let Some((rx, ry, rw, rh)) = region {
+                let grown = (rx, ry, rw + w - start.size.width, rh + h - start.size.height);
+                REGIONS.with_borrow_mut(|r| {
+                    if let Some(slot) = r.get_mut(&target) {
+                        *slot = grown;
+                    }
+                });
+            }
         });
         // SAFETY: 回调只碰主线程的数据。
         let timer = unsafe {
@@ -334,16 +373,29 @@ pub fn start_resize_drag(
 }
 
 /// 鼠标是不是在窗口上。往外多算一圈：窗口边上拖着改大小的那一圈在窗口外沿。
+/// 窗口只留了一块的（划词面板顶上有一截看不见的预留区，见 `set_rect_region`），只算留下的那块：
+/// 按在预留区上看着就是按在面板外面
 pub fn cursor_in_window(window: &WebviewWindow) -> bool {
     with_window(window, |ns, _| {
-        let (frame, mouse) = (ns.frame(), NSEvent::mouseLocation());
-        const EDGE: f64 = 6.0;
-        mouse.x >= frame.origin.x - EDGE
-            && mouse.x <= frame.origin.x + frame.size.width + EDGE
-            && mouse.y >= frame.origin.y - EDGE
-            && mouse.y <= frame.origin.y + frame.size.height + EDGE
+        let mouse = NSEvent::mouseLocation();
+        visible_part(ns.frame(), region_of(ns.windowNumber())).is_some_and(|r| {
+            const EDGE: f64 = 6.0;
+            mouse.x >= r.origin.x - EDGE
+                && mouse.x <= r.origin.x + r.size.width + EDGE
+                && mouse.y >= r.origin.y - EDGE
+                && mouse.y <= r.origin.y + r.size.height + EDGE
+        })
     })
     .unwrap_or(true)
+}
+
+/// 窗口外框里真的看得见的那一块（屏幕坐标，原点在左下角）。`region` 是从窗口左上角量的
+fn visible_part(frame: CGRect, region: Option<Region>) -> Option<CGRect> {
+    let Some((x, y, w, h)) = region else {
+        return Some(frame);
+    };
+    let top = frame.origin.y + frame.size.height;
+    (w > 0.0 && h > 0.0).then(|| geometry::rect(frame.origin.x + x, top - y - h, w, h))
 }
 
 /// 盖住程序坞时面板离屏幕底边留的缝（逻辑像素），和不盖时离程序坞的距离一样。
@@ -422,22 +474,16 @@ pub fn take_focus(window: &WebviewWindow) -> AppResult<()> {
     let label = window.label().to_string();
     let panel = with_window(window, move |ns, mtm| {
         let panel = is_panel(ns);
+        // 只有最后要焦点的那个算数，前一个还在等的就不等了
+        stop_focus_retry();
         if panel {
             ns.makeKeyAndOrderFront(None);
             let app_active = NSApplication::sharedApplication(mtm).isActive();
             if ns.isKeyWindow() {
                 tracing::debug!(label, app_active, "浮层拿到键盘焦点");
             } else {
-                tracing::warn!(label, app_active, "浮层没拿到键盘焦点，稍后再要一次");
-                // 刚点完划词按钮、别的程序正在收鼠标事件时，系统有时不给；等这一下过去再要
-                let again = window.clone();
-                super::util::on_main_async(move |mtm| {
-                    if let Some(ns) = ns_window(&again, mtm) {
-                        if ns.isVisible() && !ns.isKeyWindow() {
-                            ns.makeKeyAndOrderFront(None);
-                        }
-                    }
-                });
+                tracing::debug!(label, app_active, "浮层没拿到键盘焦点，等鼠标松开再要");
+                retry_focus(label, ns.windowNumber());
             }
         }
         panel
@@ -447,6 +493,87 @@ pub fn take_focus(window: &WebviewWindow) -> AppResult<()> {
         window.set_focus()?;
     }
     Ok(())
+}
+
+thread_local! {
+    /// 正在等着再要一次键盘焦点的定时器（同一时间只有一个）
+    static FOCUS_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
+}
+
+fn stop_focus_retry() {
+    if let Some(timer) = FOCUS_TIMER.take() {
+        timer.invalidate();
+    }
+}
+
+/// 隔多久看一眼（秒）
+const FOCUS_RETRY_EVERY: f64 = 0.04;
+/// 鼠标松开之后最多要这么多次
+const FOCUS_RETRIES: u32 = 15;
+/// 鼠标一直按着不放，最多等这么多拍（约 5 秒）
+const FOCUS_HELD_TICKS: u32 = 125;
+
+/// 开机以来鼠标键一共按下过几次。判断"又按下了没有"要比这个数，不能只看"这会儿按着没有"：
+/// 触控板轻点一下，按下到松开只有几毫秒，隔 40ms 看一眼多半看不到
+fn mouse_presses() -> u32 {
+    [
+        CGEventType::LeftMouseDown,
+        CGEventType::RightMouseDown,
+        CGEventType::OtherMouseDown,
+    ]
+    .into_iter()
+    .map(|kind| {
+        CGEventSource::counter_for_event_type(CGEventSourceStateID::CombinedSessionState, kind)
+    })
+    .fold(0, u32::wrapping_add)
+}
+
+/// 翻译面板、右键菜单都是在鼠标还按着的时候弹出来的（点划词按钮、按下右键），这时别的程序正在收这一下鼠标，
+/// 系统不把键盘焦点给我们，马上再要也没用。等松开了再要；用户松开之后又按下了，说明去点别处了，不能再把焦点抢回来。
+fn retry_focus(label: String, number: isize) {
+    let started = std::time::Instant::now();
+    let presses = mouse_presses();
+    let (held, asked) = (Cell::new(0u32), Cell::new(0u32));
+    let tick = RcBlock::new(move |_: NonNull<NSTimer>| {
+        // SAFETY: 定时器挂在主线程的运行循环上，回调在主线程。
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let waited_ms = started.elapsed().as_millis() as u64;
+        let window = NSApplication::sharedApplication(mtm)
+            .windowWithWindowNumber(number)
+            .filter(|ns| ns.isVisible());
+        let Some(ns) = window else {
+            tracing::debug!(label, waited_ms, "浮层已经收起，不再要键盘焦点");
+            return stop_focus_retry();
+        };
+        if !ns.isKeyWindow() {
+            if mouse_presses() != presses {
+                tracing::info!(label, waited_ms, "浮层没拿到键盘焦点：鼠标又按下了，不再要");
+                return stop_focus_retry();
+            }
+            if NSEvent::pressedMouseButtons() != 0 {
+                held.set(held.get() + 1);
+                if held.get() >= FOCUS_HELD_TICKS {
+                    tracing::info!(label, waited_ms, "浮层没拿到键盘焦点：鼠标一直按着，不再等");
+                    stop_focus_retry();
+                }
+                return;
+            }
+            asked.set(asked.get() + 1);
+            ns.makeKeyAndOrderFront(None);
+        }
+        if ns.isKeyWindow() {
+            tracing::info!(label, waited_ms, asked = asked.get(), "浮层拿到键盘焦点（等到鼠标松开）");
+            stop_focus_retry();
+        } else if asked.get() >= FOCUS_RETRIES {
+            tracing::warn!(label, waited_ms, "浮层一直没拿到键盘焦点");
+            stop_focus_retry();
+        }
+    });
+    // SAFETY: 回调只碰主线程的数据。
+    let timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_repeats_block(FOCUS_RETRY_EVERY, true, &tick)
+    };
+    FOCUS_TIMER.set(Some(timer));
 }
 
 pub fn set_exclude_from_capture(window: &WebviewWindow, exclude: bool) {
@@ -515,7 +642,12 @@ fn classic_material() -> NSVisualEffectMaterial {
 const LIQUID_STYLE: NSGlassEffectViewStyle = NSGlassEffectViewStyle::Regular;
 
 fn find_backdrop(content: &NSView) -> Option<Retained<NSView>> {
-    let id = NSString::from_str(BACKDROP_ID);
+    find_view(content, BACKDROP_ID)
+}
+
+/// 按标识找我们垫在网页底下的那块视图。
+fn find_view(content: &NSView, id: &str) -> Option<Retained<NSView>> {
+    let id = NSString::from_str(id);
     content
         .subviews()
         .iter()
@@ -526,6 +658,53 @@ fn find_backdrop(content: &NSView) -> Option<Retained<NSView>> {
 /// 以前）时直接 panic，release 是 abort，老系统上一挂毛玻璃就崩
 fn is_liquid(view: &NSView) -> bool {
     liquid_glass_available() && view.downcast_ref::<NSGlassEffectView>().is_some()
+}
+
+thread_local! {
+    /// 窗口号 → 背板四周让出多少（点）：页面在这圈透明边里自己画阴影（划词面板）
+    static PADS: RefCell<HashMap<isize, f64>> = RefCell::new(HashMap::new());
+}
+
+/// 背板铺满时四周让出多少（物理像素）。挂背板（`set_backdrop`）之前设
+pub fn set_backdrop_pad(window: &WebviewWindow, pad: u32) {
+    with_window(window, move |ns, mtm| {
+        let points = f64::from(pad) / ns.backingScaleFactor().max(1.0);
+        let app = NSApplication::sharedApplication(mtm);
+        PADS.with_borrow_mut(|pads| {
+            // 窗口号不会重用，销毁了的顺手清掉
+            pads.retain(|&number, _| app.windowWithWindowNumber(number).is_some());
+            if pad == 0 {
+                pads.remove(&ns.windowNumber());
+            } else {
+                pads.insert(ns.windowNumber(), points);
+            }
+        });
+    });
+}
+
+fn backdrop_pad(ns: &NSWindow) -> f64 {
+    PADS.with_borrow(|pads| pads.get(&ns.windowNumber()).copied().unwrap_or(0.0))
+}
+
+/// 四边各往里收 `pad`
+fn inset(r: CGRect, pad: f64) -> CGRect {
+    geometry::rect(
+        r.origin.x + pad,
+        r.origin.y + pad,
+        (r.size.width - 2.0 * pad).max(1.0),
+        (r.size.height - 2.0 * pad).max(1.0),
+    )
+}
+
+/// 窗口变大小时背板跟不跟着伸缩：（横向，纵向）。`margin` 是背板离窗口右边、底边多远，`x` 是离左边多远。
+///
+/// 让出了透明边的（划词面板）一律跟着：离四边多远不变，顶上、底下另外留了多少都一样，拖边改大小时才贴得住面板。
+/// 铺到边的（剪贴板面板）只有贴着右边 / 底边时才跟着，别的情况大小不变，范围由页面管
+fn stretches(pad: f64, x: f64, margin: (f64, f64)) -> (bool, bool) {
+    if pad > 0.0 {
+        return (true, true);
+    }
+    (margin.0.abs() < 0.5 && x < 0.5, margin.1.abs() < 0.5)
 }
 
 fn fill_mask() -> NSAutoresizingMaskOptions {
@@ -557,7 +736,7 @@ pub fn set_backdrop(window: &WebviewWindow, radius: Option<u32>) -> bool {
         let view: Retained<NSView> = match existing {
             Some(view) => view,
             None => {
-                let (frame, mask) = keep.unwrap_or((content.bounds(), fill_mask()));
+                let (frame, mask) = keep.unwrap_or((inset(content.bounds(), backdrop_pad(ns)), fill_mask()));
                 let view: Retained<NSView> = if want_liquid {
                     let glass = NSGlassEffectView::initWithFrame(mtm.alloc(), frame);
                     glass.setStyle(LIQUID_STYLE);
@@ -688,7 +867,7 @@ fn y_px_bottom(y: f64, h: f64, flipped: bool, height: f64) -> f64 {
 }
 
 /// 背板只铺在窗口里的一块（物理像素 x, y, w, h，原点在窗口左上角），`ms` > 0 时用和页面一样的
-/// 缓动曲线动画过去；`None` = 恢复铺满整个窗口。
+/// 缓动曲线动画过去；`None` = 恢复铺满整个窗口（让出了透明边的，四周照样让出来）。
 pub fn set_backdrop_rect(window: &WebviewWindow, rect: Option<(f32, f32, f32, f32)>, ms: u32) {
     with_window(window, move |ns, _| {
         let Some(content) = ns.contentView() else {
@@ -710,25 +889,24 @@ pub fn set_backdrop_rect(window: &WebviewWindow, rect: Option<(f32, f32, f32, f3
                 } else {
                     bounds.size.height - y - h
                 };
-                // 窗口变大小时这一块离窗口左上角的距离不变；一直铺到窗口底边 / 右边的，跟着窗口一起伸缩
-                // （面板顶上有预留时就是这样：背板从预留下面一直铺到窗口底）。别的情况大小不变，范围由页面管
-                let to_bottom = y_px_bottom(y, h, flipped, bounds.size.height).abs() < 0.5;
-                let to_right = (x + w - bounds.size.width).abs() < 0.5;
-                let vertical = if to_bottom {
+                // 窗口变大小时这一块离窗口左上角的距离不变；大小跟不跟着变见 `stretches`
+                let below = y_px_bottom(y, h, flipped, bounds.size.height);
+                let (wide, tall) = stretches(backdrop_pad(ns), x, (bounds.size.width - x - w, below));
+                let vertical = if tall {
                     NSAutoresizingMaskOptions::ViewHeightSizable
                 } else if flipped {
                     NSAutoresizingMaskOptions::ViewMaxYMargin
                 } else {
                     NSAutoresizingMaskOptions::ViewMinYMargin
                 };
-                let horizontal = if to_right && x < 0.5 {
+                let horizontal = if wide {
                     NSAutoresizingMaskOptions::ViewWidthSizable
                 } else {
                     NSAutoresizingMaskOptions::ViewMaxXMargin
                 };
                 (geometry::rect(x, y, w, h), horizontal | vertical)
             }
-            None => (bounds, fill_mask()),
+            None => (inset(bounds, backdrop_pad(ns)), fill_mask()),
         };
         view.setAutoresizingMask(mask);
         if ms == 0 {
@@ -767,9 +945,10 @@ thread_local! {
     static REGION_IDLE: Cell<u32> = const { Cell::new(0) };
 }
 
-const REGION_INTERVAL: f64 = 1.0 / 30.0;
+/// 划词面板四周都有一圈透明边，鼠标不管从哪边进来都要先穿过它：慢了的话，刚进面板就点的那一下会落到底下的程序里
+const REGION_INTERVAL: f64 = 1.0 / 60.0;
 /// 带区域的窗口都藏起来这么多拍之后停表；下次设区域（面板每次弹出都会设）再开
-const REGION_IDLE_TICKS: u32 = 60;
+const REGION_IDLE_TICKS: u32 = 120;
 
 /// 把窗口限制在一个矩形里（物理像素，相对窗口左上角）：外面的部分点击直接穿过去。`None` = 整个窗口。
 pub fn set_rect_region(window: &WebviewWindow, rect: Option<(i32, i32, i32, i32)>) {
@@ -839,7 +1018,8 @@ fn region_tick(mtm: MainThreadMarker) -> bool {
                 return true;
             }
             visible = true;
-            if dragging {
+            let ignoring = ns.ignoresMouseEvents();
+            if dragging && !ignoring {
                 return true;
             }
             let frame = ns.frame();
@@ -855,8 +1035,13 @@ fn region_tick(mtm: MainThreadMarker) -> bool {
             // 屏幕坐标的原点在左下角
             let top = frame.origin.y + frame.size.height;
             let in_region = inside(frame.origin.x + x, top - y - h, w, h);
+            // 按着鼠标时只放开、不收紧：从访达拖文件，按下时正好压在透明边上，拖到面板上得接得住；
+            // 反过来拖出面板时不能关，正在进行的拖动会断
+            if dragging && !in_region {
+                return true;
+            }
             let ignore = in_window && !in_region;
-            if ns.ignoresMouseEvents() != ignore {
+            if ignoring != ignore {
                 ns.setIgnoresMouseEvents(ignore);
             }
             true
@@ -1014,18 +1199,79 @@ pub fn frame_window<'a, R: Runtime, M: Manager<R>>(
         .decorations(true)
         .title_bar_style(TitleBarStyle::Overlay)
         .hidden_title(true)
-        // 页面自己画的标题栏高 44，红黄绿灯在里面垂直居中
+        // 页面自己画的标题栏高 44，红黄绿灯在里面垂直居中。
+        // 改 x 要一起改 tokens.css 的 --cn-lights-inset（页面标题按它让开这三颗灯）
         .traffic_light_position(LogicalPosition::new(16.0, 24.0))
 }
 
-/// 主窗口这类窗口的系统材质：侧边栏那种半透明模糊。
-pub fn window_effects(glass: bool) -> Option<WindowEffectsConfig> {
-    glass.then(|| {
-        EffectsBuilder::new()
-            .effect(Effect::Sidebar)
-            .state(EffectState::FollowsWindowActiveState)
-            .build()
-    })
+/// 主窗口侧栏底下那块系统材质的标识。和浮动面板的 `BACKDROP_ID` 分开，免得互相当成自己的拆掉
+const SIDEBAR_ID: &str = "DatoOcrSidebar";
+
+/// "正经窗口"的底：整窗是和页面内容区同色的实底，`glass` 时左边 `sidebar` 点宽的一条垫系统侧栏材质
+/// （网页在侧栏那边只盖一层半透明的灰，见 main.css 的 `.main-root`）。`sidebar` 比侧栏多出内容区的圆角半径，见 wm.rs。
+///
+/// 材质只垫侧栏那一条，不铺满窗口：内容区滚动时底下不用再垫着一层模糊；拖窗口改大小、网页慢一帧时，
+/// 右边露出来的也是同色的实底，不是半透明的一条。它贴着左边、跟着窗口高度伸缩，由系统自己排，不用网页通知。
+pub fn set_window_material(window: &WebviewWindow, glass: bool, sidebar: Option<f64>) {
+    let width = sidebar.filter(|_| glass);
+    with_window(window, move |ns, mtm| {
+        ns.setBackgroundColor(Some(&content_color()));
+        // 我们的窗口都是按透明建的（Windows 要靠它露出 Mica）。这里内容不透，就照普通窗口告诉系统"不透明"，
+        // 窗口后面被挡住的部分不用再合成；侧栏材质取的是窗口后面的画面，不受影响（2026-12 用同样参数的小窗口试过）
+        ns.setOpaque(true);
+        let Some(content) = ns.contentView() else {
+            return;
+        };
+        let existing = find_view(&content, SIDEBAR_ID);
+        let Some(width) = width else {
+            if let Some(view) = existing {
+                view.removeFromSuperview();
+            }
+            return;
+        };
+        let frame = geometry::rect(0.0, 0.0, width, content.bounds().size.height);
+        if let Some(view) = existing {
+            view.setFrame(frame);
+            return;
+        }
+        let view = NSVisualEffectView::initWithFrame(mtm.alloc(), frame);
+        view.setMaterial(NSVisualEffectMaterial::Sidebar);
+        view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        // 窗口不在前台时变成平的灰，和访达、备忘录的侧栏一样，也省显卡
+        view.setState(NSVisualEffectState::FollowsWindowActiveState);
+        view.setIdentifier(Some(&NSString::from_str(SIDEBAR_ID)));
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewHeightSizable
+                | NSAutoresizingMaskOptions::ViewMaxXMargin,
+        );
+        content.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, None);
+    });
+}
+
+/// 内容区的底色（和 tokens.css 的 `--cn-bg-base` 一样：浅 #FFFFFF，深 #181818）。做成动态色：
+/// 用户切深浅色时系统自己重画，不用再设一遍。
+fn content_color() -> Retained<NSColor> {
+    let light = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 1.0);
+    let dark = NSColor::colorWithSRGBRed_green_blue_alpha(
+        f64::from(0x18) / 255.0,
+        f64::from(0x18) / 255.0,
+        f64::from(0x18) / 255.0,
+        1.0,
+    );
+    let pick = RcBlock::new(move |appearance: NonNull<NSAppearance>| -> NonNull<NSColor> {
+        // SAFETY: 系统调用时传进来的外观是活的；两个名字是系统导出的常量。
+        let is_dark = unsafe {
+            let names = NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]);
+            appearance
+                .as_ref()
+                .bestMatchFromAppearancesWithNames(&names)
+                .is_some_and(|name| name.isEqualToString(NSAppearanceNameDarkAqua))
+        };
+        // 两个颜色由这个 block 自己拿着，返回的指针在颜色对象活着时一直有效
+        NonNull::from(if is_dark { &*dark } else { &*light })
+    });
+    // SAFETY: block 返回的是有效的颜色对象（见上）。
+    unsafe { NSColor::colorWithName_dynamicProvider(None, &pick) }
 }
 
 /// 结束窗口的网页进程（WKWebView 的私有方法 `_killWebContentProcess`，系统版本没有就返回 false）。
@@ -1124,5 +1370,39 @@ pub fn unlock_frame_rate(window: &WebviewWindow) {
     });
     if let Err(err) = result {
         tracing::debug!("拿不到网页视图，页面刷新率不变：{err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 划词面板顶上有一截看不见的预留：按在那里算按在面板外面，面板才收得起来
+    #[test]
+    fn only_the_visible_part_of_a_window_counts() {
+        // 窗口 380 × 892，左下角在 (100, 50)，顶上预留 300：屏幕坐标 y 向上，看得见的是下面 592
+        let frame = geometry::rect(100.0, 50.0, 380.0, 892.0);
+        let part = visible_part(frame, Some((0.0, 300.0, 380.0, 592.0))).unwrap();
+        assert_eq!(part, geometry::rect(100.0, 50.0, 380.0, 592.0));
+        // 没限制的整个窗口都算
+        assert_eq!(visible_part(frame, None), Some(frame));
+        // 一点都不留的（不该出现）哪里都不算
+        assert!(visible_part(frame, Some((0.0, 0.0, 0.0, 0.0))).is_none());
+        // 四周还有 40 的透明边：点在阴影上也算外面，窗口右边、底边一样
+        let part = visible_part(frame, Some((40.0, 340.0, 300.0, 512.0))).unwrap();
+        assert_eq!(part, geometry::rect(140.0, 90.0, 300.0, 512.0));
+    }
+
+    /// 让出了透明边的背板，拖边改大小时四边都要跟着；没让边的（剪贴板面板）照原来的规矩
+    #[test]
+    fn padded_backdrops_follow_the_window() {
+        assert_eq!(stretches(40.0, 40.0, (40.0, 40.0)), (true, true));
+        // 顶上、底下另外留着的（往下长过）也跟
+        assert_eq!(stretches(40.0, 40.0, (40.0, 230.0)), (true, true));
+        assert_eq!(stretches(0.0, 0.0, (0.0, 0.0)), (true, true));
+        assert_eq!(stretches(0.0, 0.0, (0.0, 120.0)), (true, false));
+        assert_eq!(stretches(0.0, 12.0, (0.0, 0.0)), (false, true));
+        // 收 40：背板正好压在面板上
+        assert_eq!(inset(geometry::rect(0.0, 0.0, 460.0, 380.0), 40.0), geometry::rect(40.0, 40.0, 380.0, 300.0));
     }
 }

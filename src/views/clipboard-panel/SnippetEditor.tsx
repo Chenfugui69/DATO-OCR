@@ -20,7 +20,8 @@ export interface SnippetDraft {
   text: string;
 }
 
-function SnippetForm({ draft, onDone }: { draft: SnippetDraft; onDone: (saved: boolean) => void }) {
+/** `buttons`：主窗口的对话框里按钮和别的对话框一样高，面板矮，用小号 */
+function SnippetForm({ draft, onDone, buttons = 'sm' }: { draft: SnippetDraft; onDone: (saved: boolean) => void; buttons?: 'sm' | 'md' }) {
   const { t } = useTranslation();
   const [title, setTitle] = useState(draft.title);
   const [text, setText] = useState(draft.text);
@@ -72,10 +73,10 @@ function SnippetForm({ draft, onDone }: { draft: SnippetDraft; onDone: (saved: b
         onChange={(e) => setText(e.target.value)}
       />
       <div className="snippet-form__actions">
-        <Button size="sm" type="button" onClick={() => onDone(false)}>
+        <Button size={buttons} type="button" onClick={() => onDone(false)}>
           {t('common.cancel')}
         </Button>
-        <Button size="sm" variant="primary" type="submit" disabled={busy}>
+        <Button size={buttons} variant="primary" type="submit" disabled={busy}>
           {t('clip.snippet.save')}
         </Button>
       </div>
@@ -103,7 +104,7 @@ export function SnippetDialog({ draft, onDone }: { draft: SnippetDraft | null; o
         <RadixDialog.Overlay className="cn-dialog-overlay" />
         <RadixDialog.Content className="cn-dialog snippet-dialog" aria-describedby={undefined} onOpenAutoFocus={(e) => e.preventDefault()}>
           <RadixDialog.Title className="snippet-dialog__a11y">{t(draft?.id === undefined ? 'clip.snippet.new' : 'clip.snippet.edit')}</RadixDialog.Title>
-          {draft && <SnippetForm key={draft.id ?? 'new'} draft={draft} onDone={onDone} />}
+          {draft && <SnippetForm key={draft.id ?? 'new'} draft={draft} onDone={onDone} buttons="md" />}
         </RadixDialog.Content>
       </RadixDialog.Portal>
     </RadixDialog.Root>

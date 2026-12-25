@@ -1,267 +1,508 @@
-/* 主窗口（规格 06 §6.1）：左侧边栏 + 右内容区。有 Mica 时侧边栏透出系统材质。 */
-html[data-view='main'][data-glass='off'] body {
-  background: var(--cn-bg-window);
+/* 主窗口：左侧边栏 + 右内容。内容区像一张纸压在侧栏上，左边两个圆角、一圈很细的线。
+   毛玻璃开着时侧栏透出窗口底下的系统材质（macOS 是只垫了左边这一条的 NSVisualEffectView，Windows 11 是 Mica），
+   关着时是实底；内容区始终是实底 */
+html[data-view='main'] body {
+  background: var(--cn-bg-base);
+}
+/* 侧栏那一块要一路透到窗口。界面画出来了才透：出错时只剩一行字，还是压在实底上 */
+html[data-view='main'][data-glass='on'] body:has(> #root > .main-root) {
+  background: transparent;
 }
 
 .main-root {
   height: 100%;
   display: flex;
+  /* 侧栏的底画在这一层，不画在 .sidebar 上：内容区左边两个圆角外面露出来的也得是侧栏 */
+  background: var(--cn-bg-sidebar);
 }
 
-/* ── 侧边栏：200px，选中态克制（填充色而不是主色），图标变主色 ── */
+/* ── 侧边栏：主导航和设置分类共用 ── */
 .sidebar {
-  width: 200px;
+  width: var(--cn-sidebar-width);
   flex: none;
   display: flex;
   flex-direction: column;
-  padding: 0 8px 10px;
-  box-shadow: inset -0.5px 0 0 var(--cn-separator);
+  gap: 2px;
+  padding: 0 12px 14px;
+  overflow-y: auto;
 }
-[data-glass='off'] .sidebar {
-  background: var(--cn-bg-grouped);
+/* 侧栏里的灰一律是半透明的墨色，毛玻璃开不开都是这一套：底会跟着窗口后面的画面变，写死的灰会发脏、灰字会看不清。
+   浓淡按底最亮 / 最暗的样子算过，小字的对比度也有 4.5 */
+.main-root {
+  --content-radius: 10px;
+  --content-edge: rgba(16, 17, 20, 0.08);
+  /* 一个物理像素：两倍屏上是半个像素 */
+  --hair: 1px;
 }
-[data-glass='off'][data-theme='dark'] .sidebar {
-  background: #232325;
+@media (min-resolution: 2dppx) {
+  .main-root {
+    --hair: 0.5px;
+  }
 }
-[data-glass='on'] .sidebar {
-  background: var(--cn-mica-sidebar);
+.sidebar {
+  --cn-label-secondary: rgba(16, 17, 20, 0.66);
+  --cn-field-placeholder: var(--cn-label-secondary);
+  --cn-bg-hover: rgba(16, 17, 20, 0.045);
+  --cn-bg-active: rgba(16, 17, 20, 0.1);
+  --cn-bg-nav-active: rgba(16, 17, 20, 0.075);
+  --cn-control-on-grouped: rgba(255, 255, 255, 0.7);
 }
+[data-theme='dark'] .main-root {
+  --content-edge: rgba(255, 255, 255, 0.08);
+}
+/* 深色里不用纯白的字：一整列都是最亮的字，会比右边的内容还抢眼 */
+[data-theme='dark'] .sidebar {
+  --cn-label: rgba(255, 255, 255, 0.88);
+  --cn-label-secondary: rgba(255, 255, 255, 0.55);
+  --cn-bg-hover: rgba(255, 255, 255, 0.045);
+  --cn-bg-active: rgba(255, 255, 255, 0.11);
+  --cn-bg-nav-active: rgba(255, 255, 255, 0.08);
+}
+/* 透着系统材质时盖一层八成浓的灰，只留一点点透。盖六成时，窗口后面一半深一半白，侧栏上下能差出一倍的亮度，还带着颜色；
+   灰里不能带蓝，暖色透上来混在一起就发脏 */
+[data-glass='on'] .main-root {
+  background: rgba(246, 246, 246, 0.8);
+}
+[data-theme='dark'][data-glass='on'] .main-root {
+  background: rgba(30, 30, 30, 0.8);
+}
+/* Windows 的 Mica 只透壁纸的颜色、不透后面的窗口，亮度本来就是稳的（深色约 #202020，浅色约 #F3F3F3），盖薄一点 */
+[data-platform='win'][data-glass='on'] .main-root {
+  background: rgba(246, 246, 246, 0.4);
+}
+[data-platform='win'][data-theme='dark'][data-glass='on'] .main-root {
+  background: rgba(38, 38, 38, 0.5);
+}
+/* 深色的搜索框只画一圈细线，不垫底：垫了底就和下面选中的那一行是同样的两块灰叠在一起。浅色垫的是白，和选中的灰不会混 */
+[data-theme='dark'] .sidebar .sidebar__search:not(:focus-within) {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+/* 高度对着系统的红黄绿灯：灯的中线在 26px，Windows 的标志和软件名也对在这条线上 */
 .sidebar__brand {
-  height: 52px;
+  height: 54px;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
-  padding: 0 8px;
+  padding: 15px 0 0 8px;
   flex: none;
-}
-/* macOS：系统的红黄绿灯叠在侧边栏左上角，品牌从它右边开始 */
-[data-platform='mac'] .sidebar__brand {
-  padding-left: 76px;
-  white-space: nowrap;
 }
 .sidebar__logo {
   flex: none;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
   display: grid;
-  place-items: center;
   pointer-events: none;
-  background: radial-gradient(circle at 30% 15%, #2a2d36, #0c0d10);
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.35),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
 }
-[data-platform='mac'] .sidebar__logo {
+/* macOS 这个位置是系统的红黄绿灯，不再写软件名 */
+[data-platform='mac'] .sidebar__logo,
+[data-platform='mac'] .sidebar__name {
   display: none;
 }
 .sidebar__name {
-  font: 600 14px/1 var(--cn-font-sans);
-  letter-spacing: 0.02em;
+  font: 600 14px/22px var(--cn-font-sans);
 }
 .sidebar__section {
-  padding: 16px 10px 6px;
-  font: 600 11px/14px var(--cn-font-sans);
+  margin: 0;
+  padding: 22px 10px 6px;
+  font: 400 13px/20px var(--cn-font-sans);
   color: var(--cn-label-secondary);
-  letter-spacing: 0.06em;
 }
 .sidebar__item {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  flex: none;
   width: 100%;
-  height: 30px;
+  height: 36px;
   padding: 0 10px;
-  margin-bottom: 1px;
-  border-radius: var(--cn-radius-sm);
+  border-radius: var(--cn-radius-control);
   font: var(--cn-text-body);
   color: var(--cn-label);
   text-align: left;
   transition: background-color var(--cn-duration-fast);
 }
 .sidebar__item svg {
-  color: var(--cn-label-secondary);
   flex: none;
 }
 .sidebar__item:hover {
   background: var(--cn-bg-hover);
 }
-.sidebar__item[data-active='true'] {
-  background: var(--cn-fill-tertiary);
+.sidebar__item:active {
+  background: var(--cn-bg-active);
 }
-.sidebar__item[data-active='true'] svg {
-  color: var(--cn-accent);
+.sidebar__item[aria-current='page'] {
+  background: var(--cn-bg-nav-active);
+  font-weight: 500;
 }
-.sidebar__count {
-  margin-left: auto;
+/* 动作按钮的名字和右边的快捷键。名字优先：两样放不下时快捷键折到第二行，被裁掉，整段不显示（写半截的快捷键没有用） */
+.sidebar__fit {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: 8px;
+  overflow: hidden;
+}
+.sidebar__key {
+  flex: none;
   font: var(--cn-text-footnote);
-  color: var(--cn-label-tertiary);
+  line-height: 20px;
+  color: var(--cn-label-secondary);
+}
+.sidebar__dot {
+  margin-left: auto;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--cn-accent);
 }
 .sidebar__spacer {
   flex: 1;
 }
-.sidebar__quick {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
-  padding: 4px 2px 10px;
+/* 有新版本时「多端同步」上面多出来的一行。灰底用半透明的墨色：侧栏透着毛玻璃时也不会变成一块补丁。
+   只有这一行平时就有底，已经看得到了，不用主色、不闪。底要比选中的那一项淡一半，不然像同时选中了两项 */
+.sidebar .sidebar__update {
+  --ink: 4%;
+  margin-bottom: 6px;
+  background: color-mix(in srgb, var(--cn-label) var(--ink), transparent);
 }
-.sidebar__qbtn {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  padding: 8px 0 6px;
-  border-radius: var(--cn-radius-md);
-  background: var(--cn-fill-quaternary);
-  font: var(--cn-text-caption);
+[data-theme='dark'] .sidebar .sidebar__update {
+  --ink: 4.5%;
+}
+.sidebar .sidebar__update:not(:disabled):hover {
+  --ink: 9%;
+}
+.sidebar .sidebar__update:not(:disabled):active {
+  --ink: 13%;
+}
+.sidebar__update:disabled {
   color: var(--cn-label-secondary);
-  transition:
-    background-color var(--cn-duration-fast),
-    transform 60ms var(--cn-ease-out);
+  cursor: default;
 }
-.sidebar__qbtn svg {
-  color: var(--cn-accent);
+
+/* ── 设置里的侧边栏：返回 + 搜索 + 分类 ── */
+.sidebar--settings {
+  gap: 1px;
 }
-.sidebar__qbtn:hover {
-  background: var(--cn-fill-tertiary);
-  color: var(--cn-label);
+.sidebar--settings .sidebar__brand {
+  height: 50px;
 }
-.sidebar__qbtn:active {
-  transform: scale(0.96);
+.sidebar--settings .sidebar__item {
+  height: 30px;
+}
+.sidebar--settings .sidebar__section {
+  padding: 14px 10px 4px;
+}
+.sidebar__search {
+  flex: none;
+  height: 32px;
+  margin: 6px 0 10px;
+}
+/* 灰底上的输入框换成白底，不然灰上叠灰看不清 */
+.sidebar__search:not(:focus-within) {
+  background: var(--cn-control-on-grouped);
+}
+/* 14 个分类加两个组名总高 656。窗口矮了先压行高（总高 610），再矮（最矮 560）组名不写、只留一道空，一屏放得下，不冒滚动条 */
+@media (max-height: 659px) {
+  .sidebar--settings .sidebar__item {
+    height: 28px;
+  }
+  .sidebar--settings .sidebar__section {
+    padding: 8px 10px 2px;
+  }
+}
+@media (max-height: 609px) {
+  .sidebar--settings .sidebar__section {
+    height: 8px;
+    padding: 0;
+    overflow: hidden;
+    visibility: hidden;
+  }
+  .sidebar--settings .sidebar__search {
+    height: 28px;
+  }
+}
+/* 搜索时没有命中的分类。整组都没命中时组名也变淡，它本来就是灰字，淡一点就和下面的分类一样深 */
+.sidebar__item[data-dim='true'] {
+  opacity: 0.4;
+}
+.sidebar__section[data-dim='true'] {
+  opacity: 0.6;
 }
 
 /* ── 内容区 ── */
 .content {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   background: var(--cn-bg-base);
+  /* 像一张纸压在侧栏上：左边两个圆角加一圈细线，上下和右边贴着窗口。不用 overflow 裁：滚动区整个套进圆角里每帧都要多合成一次，
+     左边 10px 里本来就没有东西，只有铺满的那几层（.edge-glass、拖放提示）要自己跟着圆 */
+  border-radius: var(--content-radius) 0 0 var(--content-radius);
+  box-shadow: 0 0 0 var(--hair) var(--content-edge);
+  /* 左右留白，窄窗口收一档 */
+  --page-pad: 40px;
+  /* 顶上那一条（.cn-titlebar）的高度 */
+  --bar-h: 36px;
 }
-[data-glass='on'] .content {
-  background: var(--cn-mica-content);
+[data-platform='mac'] .content {
+  --bar-h: 24px;
 }
-.content--grouped {
-  background: var(--cn-bg-grouped);
+@media (max-width: 979px) {
+  .content {
+    --page-pad: 24px;
+  }
 }
-[data-glass='on'] .content--grouped {
-  background: var(--cn-mica-content);
+/* 顶上这条只用来拖动窗口、放 Windows 的窗口按钮。它叠在页面上面，不占地方：列表要能从底下滚过去，
+   Windows 的窗口按钮也得始终压在玻璃（.edge-glass）上面。页面自己让开 --bar-h */
+.content > .cn-titlebar {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 12;
+  height: var(--bar-h);
 }
 .page {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   animation: cn-fade-in 160ms var(--cn-ease-out);
+  /* 顶栏（.lib-bar）从窗口顶算起有多高：标题栏 + 一行 36 的控件 + 底下 8。
+     筛选折成两行时由 useHeadEdge 量了改掉 */
+  --head-h: calc(var(--bar-h) + 44px);
 }
-.page__head {
-  display: flex;
-  align-items: center;
-  gap: var(--cn-space-3);
-  /* 下边距扣掉 .page__body 顶上留的那 6px，标题到内容的距离不变 */
-  padding: 0 var(--cn-space-6) calc(var(--cn-space-4) - 6px);
-  flex: none;
+.main-root .cn-field input {
+  text-overflow: ellipsis;
 }
 .page__title {
   margin: 0;
+  white-space: nowrap;
   font: var(--cn-text-large-title);
   letter-spacing: -0.4px;
-}
-.page__sub {
-  font: var(--cn-text-callout);
-  color: var(--cn-label-secondary);
-  margin-top: 2px;
 }
 .page__spacer {
   flex: 1;
 }
-/* 顶上留 6px：第一行卡片的阴影不会被滚动区的上沿切掉；也正好等于日期胶囊吸顶的位置（top: 6px），
-   一滚动胶囊不会往下跳 */
+/* 顶上留 6px：第一行卡片的阴影不会被滚动区的上沿切掉 */
 .page__body {
+  /* useHeadEdge 放在最顶上的哨兵要跟着内容滚 */
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 6px var(--cn-space-6) var(--cn-space-6);
+  padding: 6px var(--page-pad) var(--cn-space-6);
 }
+/* 顶栏盖在滚动区上面的页面（截图库、识字记录、翻译记录、多端同步）：滚动区从窗口顶开始，内容自己让开顶栏 */
+.page--under > .page__body {
+  padding-top: calc(var(--head-h) + 6px);
+  /* 一直留着滚动条那 10px，从右边距里扣：列表的右边才和顶栏按钮的右边对齐，长短页来回切也不左右跳（设置页同理） */
+  overflow-y: scroll;
+  padding-right: calc(var(--page-pad) - 10px);
+  /* 用 Tab 走到、或者程序滚到某一项时，别停在顶栏底下，也别贴着窗口下沿 */
+  scroll-padding: calc(var(--head-h) + 36px) 0 24px;
+}
+/* 滚动条从顶栏下面开始，不钻到玻璃和 Windows 的关闭按钮底下 */
+.page--under > .page__body::-webkit-scrollbar-track {
+  margin-top: var(--head-h);
+}
+
+/* ── 顶上的玻璃 ──
+   列表滚到顶栏底下时透出一点来，下沿羽化，提示上面还有内容；停在最顶上时完全看不见。
+   只有这一条用 backdrop-filter：滚动时它每一帧都要重算，铺大了会掉帧，不要加到卡片或整列上。
+   用法：滚动区的父元素套 .page（或者自己给出 --head-h），里面放一条 .edge-glass 盖在滚动区上面，
+   再调 useHeadEdge，由它在滚起来之后给父元素标上 data-scrolled */
+.edge-glass {
+  position: absolute;
+  inset: 0 0 auto;
+  /* 不能改成 auto：有层级才自成一层，不然下面那块 z-index: -1 的玻璃会掉到列表底下 */
+  z-index: 10;
+}
+.edge-glass::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 calc(-1 * var(--edge-drop, 16px));
+  z-index: -1;
+  pointer-events: none;
+  border-top-left-radius: var(--content-radius, 0);
+  background: color-mix(in srgb, var(--cn-bg-base) 78%, transparent);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-mask-image: linear-gradient(#000 calc(100% - 20px), transparent);
+  mask-image: linear-gradient(#000 calc(100% - 20px), transparent);
+  opacity: 0;
+  /* 只过渡透明度，不要对模糊做动画 */
+  transition: opacity 150ms var(--cn-ease-out);
+}
+[data-scrolled='true'] > .edge-glass::before {
+  opacity: 1;
+}
+/* 关了毛玻璃：实底，羽化还在 */
+[data-glass='off'] .edge-glass::before {
+  background: var(--cn-bg-base);
+  backdrop-filter: none;
+}
+/* 玻璃下面可能正好是一张全黑（深色主题里是全白）的图：灰字换深一档，最坏的情况对比度也有 5.5 */
+[data-scrolled='true'] > .edge-glass {
+  --cn-label-secondary: rgba(16, 17, 20, 0.72);
+}
+[data-theme='dark'] [data-scrolled='true'] > .edge-glass {
+  --cn-label-secondary: rgba(242, 243, 245, 0.78);
+}
+/* 空状态放在内容区中间偏上，不贴着顶 */
+.page__body > .cn-empty {
+  min-height: min(420px, 90%);
+}
+/* 大标题滚到顶栏底下之后，顶栏里淡入的小标题 + 数量（PageTitle.tsx）。和大标题同一条左边线：
+   左边空着的页面跟按钮同一行，左边有筛选的（data-below）写在筛选下面一行，截图库的日期也是这个位置 */
+.bar-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  font: 600 14px/24px var(--cn-font-sans);
+  color: var(--cn-label);
+  /* 点在它上面照样能拖窗口 */
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms var(--cn-ease-out);
+}
+.bar-title > .cn-numeric {
+  flex: none;
+  font-weight: 400;
+  font-size: 13px;
+  color: var(--cn-label-secondary);
+}
+.bar-title[data-below] {
+  position: absolute;
+  top: calc(100% - 4px);
+  left: var(--page-pad);
+}
+[data-title-gone='true'] > .edge-glass > .bar-title,
+.bar-title[data-on='true'] {
+  opacity: 1;
+}
+/* 筛选：一行字，选中的加粗、深色，不要胶囊底 */
 .chips {
   display: flex;
-  gap: 4px;
+  gap: 0 20px;
   flex-wrap: wrap;
 }
+@media (max-width: 979px) {
+  .chips {
+    column-gap: 14px;
+  }
+}
 .chip {
-  height: 26px;
-  padding: 0 12px;
-  border-radius: var(--cn-radius-full);
-  font: 500 12px/1 var(--cn-font-sans);
+  height: 36px;
+  /* 没有底色，圆角只影响键盘焦点环 */
+  border-radius: 8px;
+  font: var(--cn-text-body);
+  white-space: nowrap;
   color: var(--cn-label-secondary);
-  background: transparent;
-  transition:
-    background-color var(--cn-duration-fast),
-    color var(--cn-duration-fast);
+  transition: color var(--cn-duration-fast);
 }
 .chip:hover {
-  background: var(--cn-bg-hover);
   color: var(--cn-label);
 }
 .chip[data-active='true'] {
-  background: var(--cn-fill-tertiary);
   color: var(--cn-label);
+  font-weight: 600;
 }
 
 /* ── 截图库 ── */
-.lib-group {
-  margin-bottom: var(--cn-space-6);
+.lib-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--cn-space-2);
+  /* 上面让开标题栏；底下留一点：图滚上去时不贴着"新截图" */
+  padding: var(--bar-h) var(--page-pad) var(--cn-space-2);
+  flex: none;
 }
-/* 日期标题：一颗小胶囊，滚动时吸在左上角。以前是整行宽的一条模糊带、没有底色，图片滚到它后面时
-   被齐齐糊掉一条，标题自己又看不清（用户说看着奇怪） */
-.lib-group__title {
-  position: sticky;
-  top: 6px;
-  z-index: 2;
-  width: fit-content;
-  margin: 0 0 8px;
-  padding: 3px 10px;
-  border-radius: var(--cn-radius-full);
-  font: 600 12px/18px var(--cn-font-sans);
+/* 勾了几张时，"已选 N 项"顶替筛选那几个字（换筛选本来就会清掉勾选）：窄窗口里两样放不下 */
+.lib-bar .clip-pickbar {
+  height: 36px;
+  margin-left: 0;
+}
+.lib-bar .cn-btn {
+  margin-left: var(--cn-space-1);
+  flex: none;
+}
+.lib-bar__search {
+  flex: 0 1 240px;
+  min-width: 140px;
+  height: 36px;
+}
+.lib-group__head {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  padding: 20px 0 24px;
+  color: var(--cn-label-secondary);
+  font: 400 15px/20px var(--cn-font-sans);
+}
+.lib-group__head .page__title {
   color: var(--cn-label);
-  background: var(--cn-glass-bg-thin);
-  -webkit-backdrop-filter: blur(16px) saturate(var(--cn-glass-saturate));
-  backdrop-filter: blur(16px) saturate(var(--cn-glass-saturate));
-  box-shadow:
-    0 1px 4px rgba(0, 0, 0, 0.12),
-    0 0 0 0.5px var(--cn-separator);
+}
+/* 第二天往后的日期离上一天远一点（上 42 下 24）：看得出它管的是下面这一排，不是上面那排图的说明 */
+.lib-group + .lib-group > .lib-group__head {
+  padding-top: 40px;
+}
+/* 一天截了几十张时，大标题滚走之后，顶栏底下写一行小的：现在看的是哪天。
+   它不占顶栏的高度，出现、消失内容都不跳；玻璃一直多盖这一行的高度，也不会跟着忽高忽低 */
+.lib-bar--below {
+  /* 字底下 20，再往下 20 羽化：羽化那一段图是清楚的，字不能压在上面 */
+  --edge-drop: 40px;
 }
 .lib-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
-  gap: var(--cn-space-4);
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 26px 24px;
 }
+/* 缩略图没有描边、不装在卡片里，名字和时间直接写在图下面 */
 .shot {
   position: relative;
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--cn-radius-lg);
-  background: var(--cn-bg-elevated);
-  box-shadow: var(--cn-shadow-sm), 0 0 0 0.5px var(--cn-separator);
-  overflow: hidden;
+  min-width: 0;
   cursor: pointer;
-  transition:
-    transform var(--cn-duration-fast) var(--cn-ease-out),
-    box-shadow var(--cn-duration-fast);
+}
+/* 入场只给打开页面时的第一屏：往下滚时新拉出来的图也一张张冒的话，会觉得图来得慢 */
+.page__body[data-intro='true'] .shot {
   animation: cn-rise-in 240ms var(--cn-ease-out) both;
 }
-.shot:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--cn-shadow-md), 0 0 0 0.5px var(--cn-separator);
-}
-.shot[data-selected='true'] {
-  box-shadow: 0 0 0 2.5px var(--cn-accent), var(--cn-shadow-md);
-}
 .shot__thumb {
-  aspect-ratio: 16 / 10;
+  position: relative;
+  aspect-ratio: 4 / 3;
+  border-radius: var(--cn-radius-card);
+  /* 透明的图底下垫一层格子 */
   background: repeating-conic-gradient(var(--cn-fill-quaternary) 0% 25%, transparent 0% 50%) 50% / 12px 12px;
+  box-shadow: var(--cn-shadow-thumb);
   overflow: hidden;
+  transition: transform var(--cn-duration-fast) var(--cn-ease-out);
+}
+.shot:hover .shot__thumb {
+  transform: translateY(-2px);
+}
+/* 选中、勾上：图外面一圈主色，和图之间留一道缝（勾上的描边 gestures.css 画在整张卡片上，这里换到图上） */
+.shot[data-selected='true'] .shot__thumb,
+.shot[data-picked='true'] .shot__thumb {
+  outline: 2.5px solid var(--cn-accent);
+  outline-offset: 2px;
+}
+.lib-grid .shot[data-picked='true'] {
+  box-shadow: none;
+}
+/* 勾上的那个圆：白勾要压在实底的主色上。勾选框的样式和剪贴板面板共用一份（gestures.css），那边是文字用的亮蓝，
+   深色主题下白勾看不清，也和旁边的按钮不是一种蓝 */
+.shot[data-picked='true'] > .pick-check,
+.ocr-item[data-picked='true'] > .pick-check,
+.clip-list .clip-row[data-picked='true'] .clip-row__pick {
+  background: var(--cn-accent-solid);
 }
 .shot__thumb img {
   width: 100%;
@@ -273,21 +514,20 @@ html[data-view='main'][data-glass='off'] body {
 .shot__meta {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  font: var(--cn-text-footnote);
+  gap: 8px;
+  padding: 10px 2px 0;
+  font: var(--cn-text-body);
   color: var(--cn-label-secondary);
 }
 .shot__meta span:first-child {
   flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   color: var(--cn-label);
+  font-weight: 500;
 }
+/* 放左下角：左上角是多选的勾 */
 .shot__badge {
   position: absolute;
-  top: 8px;
+  bottom: 8px;
   left: 8px;
   display: flex;
   gap: 4px;
@@ -295,89 +535,214 @@ html[data-view='main'][data-glass='off'] body {
 .shot__badge span {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  height: 18px;
-  padding: 0 6px;
-  border-radius: 9px;
-  background: rgba(0, 0, 0, 0.55);
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 11px;
+  background: rgba(16, 17, 20, 0.72);
   color: #fff;
   font: var(--cn-text-caption);
-  backdrop-filter: blur(8px);
 }
 .shot__hover {
   position: absolute;
-  top: 6px;
-  right: 6px;
+  top: 8px;
+  right: 8px;
   display: flex;
   gap: 4px;
   opacity: 0;
   transition: opacity var(--cn-duration-fast);
 }
-.shot:hover .shot__hover {
+.shot:hover .shot__hover,
+.shot:focus-within .shot__hover {
   opacity: 1;
 }
+/* 盖在截图上，深浅色主题都用白底深字 */
 .shot__hover button {
-  width: 26px;
-  height: 26px;
+  width: 30px;
+  height: 30px;
   display: grid;
   place-items: center;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.9);
-  color: #1c1c1e;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+  border-radius: 9px;
+  background: #fff;
+  color: #101114;
+  box-shadow: 0 1px 10px rgba(16, 17, 20, 0.2);
 }
 .shot__hover button:hover {
-  background: #fff;
-  color: var(--cn-accent);
+  color: #0b5cff;
 }
 .load-more {
   display: flex;
   justify-content: center;
   padding: var(--cn-space-4);
 }
+/* 记录都在本机，多半几毫秒就查到了：等久了才转圈，不然每次换页都闪一下 */
+.load-more > .cn-spinner {
+  animation: cn-fade-in 160ms 250ms var(--cn-ease-out) backwards;
+}
 
-/* ── 剪贴板管理页：列表 + 详情 ── */
+/* ── 剪贴板管理页：左边白底是列表，右边一块灰底是详情，中间不画线 ── */
+/* 页头那一行里的东西一样高 */
+.lib-bar .cn-btn,
+.lib-bar .cn-select-trigger {
+  height: 36px;
+}
+.lib-bar .cn-select-trigger {
+  max-width: 160px;
+}
+/* 剪贴板页的筛选最多，窗口窄、文字长（日文）时会折成两行：右边的按钮留在第一行 */
+.clip-bar {
+  align-items: flex-start;
+}
+.clip-bar__group {
+  flex: none;
+}
+/* 展开搜索时：搜索框从最窄开始，筛选放完剩多少占多少（最宽和别的页一样）。
+   不能写成从宽往窄缩：筛选会跟着缩掉一两个像素，最后一项就折到下一行，整页往下跳 */
+.clip-bar .lib-bar__search {
+  flex: 1000 1 140px;
+  max-width: 240px;
+}
+@media (max-width: 979px) {
+  .clip-bar .chips {
+    column-gap: 11px;
+  }
+}
+/* 比默认窗口（1120）窄时一展开搜索就放不下了：没在按分组看的话，先把"全部分组"让出来。日文的筛选最长，早一点让 */
+@media (max-width: 1119px) {
+  .clip-bar:has(.lib-bar__search) .clip-bar__group[data-idle] {
+    display: none;
+  }
+}
+@media (max-width: 1199px) {
+  .clip-bar:lang(ja):has(.lib-bar__search) .clip-bar__group[data-idle] {
+    display: none;
+  }
+}
+/* 英文的「New Snippet」长：点到「片段」时筛选会折成两行，整页往下跳。窗口不够宽就只留加号 */
+@media (max-width: 1099px) {
+  .clip-bar__new:lang(en) {
+    gap: 0;
+    padding: 0 10px;
+    font-size: 0;
+  }
+}
 .clip-page {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(320px, 1fr) minmax(300px, 380px);
-  border-top: 0.5px solid var(--cn-separator);
+  grid-template-columns: minmax(0, 1fr) clamp(280px, 40%, 400px);
+  gap: 24px;
+  padding: 0 var(--page-pad);
 }
+/* 一条都没有：不留右边那块空的 */
+.clip-page[data-blank] {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (max-width: 979px) {
+  .clip-page {
+    gap: 16px;
+  }
+}
+/* 6px：标题和截图库的在同一条线上（那边滚动区顶上留了 6px） */
+.clip-main {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-top: 6px;
+}
+/* 列只有半边宽，数量放不下时整段换到标题下面 */
+.clip-main .lib-group__head {
+  flex: none;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  padding-bottom: 14px;
+}
+/* 大标题不跟着滚，列表顶上盖一条渐变：滚上去的行淡出去，不是齐刷刷切一刀。
+   只是盖一层底色（和列表一样宽），不对整个列表用 mask，那样滚动时每帧都要重算一遍 */
+.clip-main__edge {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  height: 0;
+  pointer-events: none;
+}
+.clip-main__edge::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto -12px;
+  height: 14px;
+  background: linear-gradient(var(--cn-bg-base), transparent);
+  opacity: 0;
+  transition: opacity 150ms var(--cn-ease-out);
+}
+[data-scrolled='true'] > .clip-main__edge::before {
+  opacity: 1;
+}
+/* 悬停、选中的底色往左多出 12px，行里的图标正好和标题左边对齐 */
 .clip-list {
   position: relative;
+  flex: 1;
+  min-height: 0;
+  margin-left: -12px;
+  padding-bottom: var(--cn-space-6);
   overflow: auto;
-  padding: 6px 0;
   outline: none;
+  border-radius: var(--cn-radius-card);
+}
+/* 键盘焦点：有选中的画在那一行上，还没选就画在整个列表上 */
+.clip-list:focus-visible:not(:has(.clip-row[data-selected='true'])) {
+  outline: var(--cn-focus-width) solid var(--cn-accent);
+  outline-offset: calc(-1 * var(--cn-focus-width));
+}
+.clip-list:focus-visible .clip-row[data-selected='true'] {
+  box-shadow: inset 0 0 0 var(--cn-focus-width) var(--cn-accent);
+}
+.clip-list > .cn-empty {
+  min-height: min(420px, 100%);
 }
 .clip-row {
   position: absolute;
-  left: 8px;
-  right: 8px;
+  left: 0;
+  right: 0;
   display: flex;
   align-items: center;
-  gap: 10px;
-  height: 52px;
-  padding: 0 10px;
-  border-radius: var(--cn-radius-sm);
+  gap: 12px;
+  height: 60px;
+  padding: 0 12px;
+  border-radius: var(--cn-radius-card);
   cursor: default;
 }
 .clip-row:hover {
   background: var(--cn-bg-hover);
 }
-.clip-row[data-selected='true'] {
+.clip-row[data-selected='true'],
+.clip-row[data-selected='true']:hover,
+.clip-list .clip-row[data-picked='true'] {
   background: var(--cn-bg-selected);
 }
+/* 勾着几条时，淡蓝只给勾上的；右边正在看的那条没勾就用灰底，不然数起来多一条 */
+.clip-list:has(.clip-row[data-picked='true']) .clip-row[data-selected='true']:not([data-picked='true']) {
+  background: var(--cn-bg-hover);
+}
 .clip-row__icon {
-  width: 34px;
-  height: 34px;
+  width: 40px;
+  height: 40px;
   flex: none;
   display: grid;
   place-items: center;
-  border-radius: 7px;
-  background: var(--cn-fill-quaternary);
+  border-radius: var(--cn-radius-control);
+  background: var(--cn-control);
   color: var(--cn-label-secondary);
   overflow: hidden;
+}
+/* 选中的那行是淡蓝底，灰块压在上面发脏，换成白的 */
+.clip-row[data-selected='true'] .clip-row__icon,
+.clip-row[data-picked='true'] .clip-row__icon {
+  background: var(--cn-control-on-grouped);
+}
+/* 白底的图在白底上要看得出边 */
+.clip-row__icon:has(img) {
+  box-shadow: var(--cn-shadow-thumb);
 }
 .clip-row__icon img {
   width: 100%;
@@ -394,66 +759,165 @@ html[data-view='main'][data-glass='off'] body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.clip-row__title {
+  margin-right: 8px;
+  font-weight: 600;
+}
 .clip-row__sub {
   display: flex;
   align-items: center;
   gap: 6px;
   margin-top: 2px;
   font: var(--cn-text-footnote);
-  color: var(--cn-label-tertiary);
+  color: var(--cn-label-secondary);
+  white-space: nowrap;
 }
-.clip-row__sub img {
-  width: 12px;
-  height: 12px;
-}
-.clip-row__sub .device-icon {
+.clip-row__sub > * {
   flex: none;
 }
-.clip-detail__device {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+/* 应用名、备注太长时各自省略，不盖到右边的置顶、收藏标记上 */
+.clip-row__sub > .cn-truncate {
+  flex: 0 1 auto;
+  min-width: 2em;
 }
+/* 先缩备注，应用名尽量写全 */
+.clip-row__sub > .cn-truncate:last-child {
+  flex-shrink: 20;
+}
+.clip-row__sub img {
+  width: 14px;
+  height: 14px;
+}
+/* 隐藏内容、验证码后面的眼睛：和圆点对齐，点得到的地方有 26 高但不撑高这一行 */
+.clip-row .concealed-wrap {
+  align-items: center;
+  vertical-align: middle;
+}
+.clip-row .concealed__eye {
+  margin: -4px 0;
+  /* 焦点圈画在里面：外面那一圈会被这一行字的裁剪切掉上下 */
+  outline-offset: -5px;
+}
+.clip-detail .concealed__eye {
+  margin-top: -2px;
+}
+/* 片段的前移 / 后移：并排放，每个 28 见方好点（原来上下叠着，一个只有 18 高） */
+.clip-row .snippet-row__order {
+  flex-direction: row;
+  gap: 2px;
+}
+.clip-row .snippet-row__order button {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+/* 置顶、收藏只是标记，不用颜色 */
 .clip-row__flags {
   display: flex;
-  gap: 4px;
-  color: var(--cn-orange);
+  gap: 6px;
+  color: var(--cn-label-secondary);
 }
-.clip-detail {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  border-left: 0.5px solid var(--cn-separator);
+/* 暂停记录、顺序粘贴的提示：灰底一条，靠图标和字说清楚，不另外上颜色（底色写在剪贴板面板的 extras.css 里，这里盖掉） */
+.clip-main .clip-banner {
+  --cn-control: var(--cn-control-on-grouped);
+  flex: none;
+  gap: 10px;
+  margin: 0 0 10px;
+  padding: 8px 8px 8px 14px;
+  border-radius: var(--cn-radius-card);
+  font: var(--cn-text-callout);
   background: var(--cn-bg-grouped);
 }
-[data-glass='on'] .clip-detail {
-  background: transparent;
+.clip-main .clip-banner > svg {
+  flex: none;
+  color: var(--cn-label-secondary);
 }
-.clip-detail__content {
-  flex: 1;
+/* 灰底上的控件换成白底 */
+.clip-detail {
+  --cn-control: var(--cn-control-on-grouped);
+  --cn-field-bg: var(--cn-control-on-grouped);
+  min-width: 0;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 14px 0 var(--cn-space-6);
+  border-radius: var(--cn-radius-dialog);
+  background: var(--cn-bg-grouped);
+  overflow-y: auto;
+}
+.clip-detail > .cn-empty {
+  flex: 1;
+}
+/* 内容直接写在灰底上，长了在这一块里滚，底下淡出去；窗口很矮时至少留三四行，整块一起滚 */
+.clip-detail__content {
+  flex: 1 1 0;
+  min-height: 112px;
   overflow: auto;
-  margin: var(--cn-space-4);
-  padding: var(--cn-space-3);
-  border-radius: var(--cn-radius-lg);
-  background: var(--cn-bg-elevated);
-  box-shadow: var(--cn-shadow-sm);
+  padding: 20px;
+  -webkit-mask-image: linear-gradient(#000 calc(100% - 20px), transparent);
+  mask-image: linear-gradient(#000 calc(100% - 20px), transparent);
   font: var(--cn-text-body);
+  line-height: 22px;
   white-space: pre-wrap;
   word-break: break-word;
 }
-.clip-detail__content img {
-  max-width: 100%;
+.clip-detail__content > img {
   display: block;
+  max-width: 100%;
+  border-radius: var(--cn-radius-control);
+  box-shadow: var(--cn-shadow-thumb);
+}
+/* 一个文件一段：路径常常要折行，挨着分不清是几个 */
+.clip-detail__file + .clip-detail__file {
+  margin-top: 8px;
+}
+.clip-detail__color {
+  height: 120px;
+  border-radius: var(--cn-radius-control);
+}
+.clip-detail__translate {
+  margin-top: 16px;
+}
+/* 翻译面板那套样式里外层有内边距、占满高度，放在这里都不要；那边右边留给拖动窗口的空白也不要，
+   不然两个语言下拉都写不下 */
+.clip-detail__translate .tr-box {
+  height: auto;
+  padding: 0;
+}
+.clip-detail__translate .tr-box__spacer {
+  display: none;
+}
+.clip-detail__translate .cn-select-trigger {
+  padding: 0 10px;
+}
+/* 窄窗口里还是放不下：原文那个短，先保它写全，不要两个都只剩一个字 */
+.clip-detail__translate .tr-box__langs .cn-select-trigger:first-child {
+  flex-shrink: 0;
+  max-width: 50%;
+}
+.clip-detail__translate .tr-card {
+  background: var(--cn-control-on-grouped);
+}
+/* 看翻译时内容有好几段：不在小框里滚，整块一起滚，按钮留在底下 */
+.clip-detail[data-translating] .clip-detail__content {
+  flex: none;
+  overflow: visible;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+/* 按钮浮在滚动的内容上面：上沿淡出去，不把字横着切一刀 */
+.clip-detail[data-translating] .clip-detail__actions {
+  background: linear-gradient(transparent, var(--cn-bg-grouped) 16px);
 }
 .clip-detail__meta {
-  margin: 0 var(--cn-space-4);
+  flex: none;
+  padding: 6px 20px 0;
   font: var(--cn-text-callout);
 }
 .clip-detail__meta dl {
   display: grid;
   grid-template-columns: auto 1fr;
-  gap: 4px 12px;
+  gap: 6px 16px;
   margin: 0;
 }
 .clip-detail__meta dt {
@@ -465,41 +929,95 @@ html[data-view='main'][data-glass='off'] body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.clip-detail__device {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.clip-detail__note {
+  display: block;
+  min-height: 56px;
+  margin-top: 16px;
+}
 .clip-detail__actions {
+  position: sticky;
+  bottom: 0;
+  flex: none;
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  padding: var(--cn-space-4);
+  gap: 8px;
+  margin-top: auto;
+  padding: 16px 20px 20px;
+  background: var(--cn-bg-grouped);
 }
 
-/* ── 识字记录 ── */
+/* 窗口缩到最矮：详情压紧，备注和按钮不用滚就都看得见 */
+@media (max-height: 639px) {
+  .clip-detail__content {
+    min-height: 76px;
+    padding-top: 16px;
+  }
+  .clip-detail__color {
+    height: 40px;
+  }
+  .clip-detail__meta dl {
+    row-gap: 2px;
+  }
+  .clip-detail__note {
+    min-height: 40px;
+    margin-top: 10px;
+  }
+  .clip-detail__actions {
+    padding: 12px 20px 16px;
+  }
+}
+
+/* ── 识字记录、翻译记录 ── 不装在卡片里，靠留白和悬停的底色分开 */
+/* 空状态上面有大标题，别把页面撑出滚动条 */
+.page__body > .lib-group__head ~ .cn-empty {
+  min-height: min(420px, calc(100% - 118px));
+}
+/* 悬停的底色往两边多出 12px，缩略图和文字正好和标题左边对齐 */
 .ocr-list {
   display: flex;
   flex-direction: column;
-  gap: var(--cn-space-2);
+  gap: 4px;
+  margin: -8px -12px 0;
 }
 .ocr-item {
   display: flex;
-  gap: var(--cn-space-3);
-  padding: var(--cn-space-3);
-  border-radius: var(--cn-radius-lg);
-  background: var(--cn-bg-elevated);
-  box-shadow: var(--cn-shadow-sm), 0 0 0 0.5px var(--cn-separator);
+  align-items: center;
+  gap: 20px;
+  padding: 12px;
+  border-radius: var(--cn-radius-card);
   cursor: pointer;
-  transition: box-shadow var(--cn-duration-fast);
+  transition: background-color var(--cn-duration-fast);
 }
 .ocr-item:hover {
-  box-shadow: var(--cn-shadow-md), 0 0 0 0.5px var(--cn-separator);
+  background: var(--cn-bg-hover);
+}
+/* 勾上的：淡蓝底，不描边（描边写在剪贴板面板的 gestures.css 里，这里盖掉） */
+.ocr-list .ocr-item[data-picked='true'] {
+  background: var(--cn-bg-selected);
+  box-shadow: none;
+}
+/* 勾选框放在缩略图左上角，和截图库一样 */
+.ocr-list .ocr-item > .pick-check {
+  top: 20px;
+  left: 20px;
+  transform: none;
 }
 .ocr-item__thumb {
-  width: 120px;
-  height: 72px;
+  width: 136px;
+  height: 88px;
   flex: none;
-  border-radius: var(--cn-radius-sm);
+  border-radius: var(--cn-radius-card);
   overflow: hidden;
-  background: var(--cn-fill-quaternary);
+  background: var(--cn-control);
+  box-shadow: var(--cn-shadow-thumb);
 }
 .ocr-item__thumb img {
+  display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -511,175 +1029,322 @@ html[data-view='main'][data-glass='off'] body {
 }
 .ocr-item__text {
   font: var(--cn-text-body);
+  line-height: 22px;
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
   white-space: pre-wrap;
+  /* 认出来的字，不跟界面语言走（韩文界面按词换行，见 base.css） */
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .ocr-item__meta {
   margin-top: 6px;
   font: var(--cn-text-footnote);
-  color: var(--cn-label-tertiary);
+  color: var(--cn-label-secondary);
+}
+.trh-item {
+  align-items: flex-start;
+  gap: 16px;
+  padding: 14px 12px;
+  cursor: default;
+}
+.trh-source,
+.trh-result {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.trh-source {
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+  -webkit-line-clamp: 2;
+}
+.trh-result {
+  margin-top: 4px;
+  font: var(--cn-text-body);
+  line-height: 22px;
+  -webkit-line-clamp: 4;
+}
+.trh-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 5px;
+}
+.trh-langs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.trh-tools {
+  display: flex;
+  gap: 2px;
+  flex: none;
+}
+.trh-tools .cn-icon-btn {
+  opacity: 0;
+  transition: opacity var(--cn-duration-fast);
+}
+.trh-item:hover .cn-icon-btn,
+.trh-tools:focus-within .cn-icon-btn,
+.trh-tools .trh-fav {
+  opacity: 1;
+}
+/* 收藏只是个标记，和剪贴板页一样用灰的，不用主色 */
+.trh-tools .trh-fav {
+  color: var(--cn-label-secondary);
+}
+.trh-tools .trh-fav svg {
+  fill: currentColor;
 }
 
-/* ── 设置页：iOS 设置的分组卡片 ── */
+/* ── 设置页 ──
+   右边单列居中：每组一块浅灰底，组里没有描边、没有分隔线，靠底色和行高分开。
+   所有分类同一个宽度，换分类时左边线不跳 */
+.settings-main {
+  /* useHeadEdge 放在最顶上的哨兵要跟着内容滚 */
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  /* 一直留着滚动条那 10px：长页短页来回切，内容不会左右跳。滚不动时看不见它 */
+  overflow-y: scroll;
+  padding: 0 14px var(--cn-space-12) 24px;
+  /* 跳到某一组、用 Tab 走到某个控件时，别停在顶上那条玻璃底下 */
+  scroll-padding: calc(var(--head-h) + 28px) 0 24px;
+}
+/* 滚动条不钻到标题栏和 Windows 的关闭按钮底下 */
+.settings-main::-webkit-scrollbar-track {
+  margin-top: var(--bar-h);
+}
+/* 顶上那条玻璃（.edge-glass）：这里没有控件，只管让字滚上去时淡出去，不挡底下的点击。
+   标题栏那一条是满的，从它下沿往下 36px 慢慢淡掉：羽化短了，一行字的上半截看着还是像被切掉的 */
+.settings-edge {
+  --edge-drop: 24px;
+  height: calc(var(--bar-h) + 12px);
+  pointer-events: none;
+}
+/* 小标题：和右边那一列同一条左边线，离窗口顶 8 */
+.settings-edge > .bar-title {
+  position: absolute;
+  top: 8px;
+  left: max(24px, calc((100% - 660px) / 2));
+  line-height: 20px;
+}
+.settings-edge::before {
+  --fade: linear-gradient(#000 calc(100% - 36px), rgb(0 0 0 / 0.8) calc(100% - 25px), rgb(0 0 0 / 0.32) calc(100% - 11px), transparent);
+  -webkit-mask-image: var(--fade);
+  mask-image: var(--fade);
+}
 .settings {
-  max-width: 720px;
+  max-width: 660px;
   margin: 0 auto;
-  padding-bottom: var(--cn-space-10);
 }
-/* 设置页两栏：左边分类（彩色图标，像 macOS 的系统设置），右边只显示选中的那一类 */
-.settings-page {
-  flex-direction: row;
+.settings__title {
+  margin: 0;
+  /* 标题栏叠在页面上面，让开它再空 28，两个平台一样 */
+  padding-top: calc(var(--bar-h) + 28px);
+  font: 600 28px/36px var(--cn-font-sans);
+  letter-spacing: -0.3px;
 }
-.settings-side {
-  width: 216px;
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  padding: 0 10px var(--cn-space-4) 14px;
-  box-shadow: inset -0.5px 0 0 var(--cn-separator);
-  overflow-y: auto;
-}
-.settings-side__title {
-  margin: 4px 8px 12px;
-  font: var(--cn-text-large-title);
-  letter-spacing: -0.4px;
-}
-.settings-side__search {
-  margin: 0 4px 10px;
-}
-.settings-side__item[data-dim='true'] {
-  opacity: 0.4;
+.settings__sub {
+  margin: 4px 0 0;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
 }
 /* 搜索时对不上的行 / 分组 */
 .settings .set-miss {
   display: none;
 }
-.settings-side__list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.settings-side__item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  height: 34px;
-  padding: 0 8px;
-  border-radius: 8px;
-  font: 500 13px/1 var(--cn-font-sans);
-  color: var(--cn-label);
-  text-align: left;
-  transition: background-color var(--cn-duration-fast);
-}
-.settings-side__item:hover {
-  background: var(--cn-bg-hover);
-}
-.settings-side__item[data-active='true'] {
-  background: var(--cn-accent);
-  color: var(--cn-label-on-accent);
-}
-.set-icon {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  color: #fff;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--tile) 78%, #fff), var(--tile));
-  box-shadow:
-    inset 0 0 0 0.5px rgba(0, 0, 0, 0.1),
-    0 0.5px 1px rgba(0, 0, 0, 0.12);
-}
-.settings-side__item[data-active='true'] .set-icon {
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.35);
-}
-.set-icon--lg {
-  width: 48px;
-  height: 48px;
-  border-radius: 12px;
-  box-shadow:
-    inset 0 0 0 0.5px rgba(0, 0, 0, 0.1),
-    0 2px 6px rgba(0, 0, 0, 0.14);
-}
-.settings-main {
-  flex: 1;
-  min-width: 0;
-  overflow-y: auto;
-  padding: 6px var(--cn-space-6) var(--cn-space-8);
-}
-.settings-main__head {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  max-width: 720px;
-  margin: 0 auto;
-  padding: 2px 0 var(--cn-space-2);
-}
-.settings-main__head h2 {
-  margin: 0;
-  font: 700 22px/1.2 var(--cn-font-sans);
-  letter-spacing: -0.3px;
-}
-.settings-main__head p {
-  margin: 4px 0 0;
-  font: var(--cn-text-callout);
-  color: var(--cn-label-secondary);
-}
 .set-group {
-  margin-top: var(--cn-space-6);
-  scroll-margin-top: var(--cn-space-4);
+  margin-top: 24px;
+}
+.settings__title + .set-group,
+.settings__sub + .set-group {
+  margin-top: 16px;
+}
+.set-group__head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 28px;
+  margin-bottom: 6px;
+  padding-left: 4px;
 }
 .set-group__title {
-  margin: 0 0 8px 16px;
-  font: 600 11px/14px var(--cn-font-sans);
-  color: var(--cn-label-secondary);
-  letter-spacing: 0.04em;
+  margin: 0;
+  font: 600 14px/20px var(--cn-font-sans);
 }
-.set-card {
-  border-radius: var(--cn-radius-lg);
-  background: var(--cn-bg-elevated);
-  box-shadow: var(--cn-shadow-sm), 0 0 0 0.5px var(--cn-separator);
-  overflow: hidden;
+/* 恢复默认、添加这种管整组的按钮 */
+.set-group__action {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+/* 灰底上的控件换成白底，不然灰上叠灰看不清 */
+.set-rows {
+  --cn-control: var(--cn-control-on-grouped);
+  --cn-field-bg: var(--cn-control-on-grouped);
+  padding: 4px 16px;
+  border-radius: var(--cn-radius-card);
+  background: var(--cn-bg-grouped);
+}
+/* 分段控件里选中的那块本来就是白的，槽要比灰底再深一点 */
+.set-rows .cn-segmented {
+  background: var(--cn-bg-nav-active);
+}
+/* 里面的东西自己有底色，不再垫一层 */
+.set-rows--bare {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0;
+  background: none;
 }
 .set-row {
   position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--cn-space-4);
+  gap: 4px 16px;
   min-height: 44px;
-  padding: 8px 16px;
+  padding: 5px 0;
 }
-.set-row + .set-row::before {
+.set-row:where(:not(.set-row--stack)):has(> .set-row__label > .set-row__desc) {
+  min-height: 54px;
+  padding: 7px 0;
+}
+/* 两栏：放得下 256 就并排，放不下就一栏。里面的行不折行，英文标题长了自己折成两行 */
+.set-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(256px, 1fr));
+  column-gap: 32px;
+}
+.set-grid > .set-row {
+  flex-wrap: nowrap;
+}
+.set-grid > .set-row > .set-row__label {
+  flex: 1 1 0;
+}
+.set-grid > .set-row > .set-row__control {
+  flex: none;
+}
+/* 滑块旁边还有分段控件的也短一点，标题少占一点：窄窗口、别的语言里整行还排得进一行 */
+.set-row__label:has(+ .set-row__control > .cn-segmented):has(+ .set-row__control > .cn-slider) {
+  flex-basis: 112px;
+}
+.set-grid .cn-slider,
+.set-row__control:has(> .cn-segmented) > .cn-slider {
+  width: 108px;
+}
+@media (max-width: 979px) {
+  .set-grid .cn-slider {
+    width: 88px;
+  }
+}
+/* 「更多」：平时用不到的几行收在它下面 */
+.set-more__head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 40px;
+  border-radius: 8px;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.set-more__head:hover {
+  color: var(--cn-label);
+}
+.set-chevron {
+  flex: none;
+  transition: transform 160ms var(--cn-ease-out);
+}
+.set-chevron[data-open] {
+  transform: rotate(180deg);
+}
+/* 标题后面的「?」。图形只有 14，点得到的范围放大到 28 */
+.set-hint {
+  position: relative;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  vertical-align: middle;
+  /* 几乎每行都有一个，平时淡一点（对比度 3 以上），不和标题抢 */
+  color: color-mix(in srgb, var(--cn-label-tertiary) 84%, transparent);
+  transition: color var(--cn-duration-fast);
+}
+.set-hint::after {
   content: '';
   position: absolute;
-  top: 0;
-  left: 16px;
-  right: 0;
-  height: 0.5px;
-  background: var(--cn-separator);
+  inset: -4px;
 }
-.set-row__label {
-  flex: 1;
+.set-hint:hover,
+.set-hint[data-state='open'] {
+  color: var(--cn-label);
+}
+.cn-popover.set-hint__pop {
   min-width: 0;
+  max-width: 280px;
+  padding: 12px 14px;
+  font: var(--cn-text-callout);
+  color: var(--cn-label);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+  user-select: text;
+  transform-origin: var(--radix-popover-content-transform-origin);
+}
+.set-hint__pop b {
+  font-weight: 600;
+}
+/* 一个提示里说两件事：第二件和上面分开一点 */
+.set-hint__pop br + b {
+  display: inline-block;
+  margin-top: 8px;
+}
+/* 右边的控件太宽（别的语言里的分段控件）时换到下一行，不把标题挤成一竖条 */
+.set-row__label {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.set-row__label:has(> .set-row__desc) {
+  flex-basis: 240px;
 }
 .set-row__title {
   font: var(--cn-text-body);
 }
+/* 「?」跟在最后一个字后面：标题折成两行时它也在第二行的字后面，不会孤零零地停在右边。
+   它和一行字一样高（20），顶对齐正好居中 */
+.set-row__title .set-hint {
+  margin-left: 2px;
+  vertical-align: top;
+}
+.set-row__tail {
+  white-space: nowrap;
+}
 .set-row__desc {
-  margin-top: 2px;
-  font: var(--cn-text-callout);
+  margin-top: 1px;
+  font: var(--cn-text-footnote);
   color: var(--cn-label-secondary);
+  overflow-wrap: anywhere;
+  /* 别把最后一两个字单独甩到下一行 */
+  text-wrap: pretty;
 }
 .set-row__control {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--cn-space-2);
-  flex: none;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
 }
 .set-row__value {
   font: var(--cn-text-body);
@@ -689,73 +1354,152 @@ html[data-view='main'][data-glass='off'] body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 竖着排的一行：标题、切换按钮、下面一大块内容（AI 工具的配置示例） */
+/* 行里的按钮和旁边的下拉、输入框一样高，不用小号 */
+.set-row__control .cn-btn--sm,
+.gl-bar .cn-btn--sm,
+.gl-edit .cn-btn--sm {
+  height: 34px;
+  padding: 0 14px;
+  font-size: 14px;
+}
+/* 清空这种删东西的按钮：红字就够了，页面上不放一大块红 */
+.cn-btn--secondary.set-danger {
+  color: var(--cn-red-on-control);
+}
+/* 没有底色的按钮靠左边时，让字（不是看不见的边框）和上下行对齐。
+   靠右边的不用这种按钮：行尾一律用有底色的，不然悬停的底色会伸到右边线外面 */
+.set-row--stack .cn-btn--ghost {
+  margin-left: -12px;
+}
+/* 请求头、表单字段那种一行两个框：值那个占满剩下的宽度 */
+.set-pair__value {
+  flex: 1;
+}
+/* 竖着排的一行：标题（右边可以带控件）、下面一大块内容（工具条顺序、按钮样式、AI 工具的配置示例） */
 .set-row--stack {
   flex-direction: column;
+  flex-wrap: nowrap;
   align-items: stretch;
-  gap: var(--cn-space-3);
+  gap: 8px;
+  padding: 11px 0 12px;
+}
+.set-row--stack:has(> .set-row__top) {
+  padding-top: 5px;
+}
+.set-row--stack > .set-row__label {
+  flex: none;
+}
+.set-row__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  min-height: 34px;
+}
+/* 这种行的标题都短，右边多半是一长条分段控件：少占一点，窄窗口里也排得进一行 */
+.set-row__top > .set-row__label {
+  flex-basis: 96px;
+}
+.set-row--stack > .cn-segmented {
+  align-self: flex-start;
 }
 .mcp-snippet {
   position: relative;
 }
 .mcp-snippet pre {
   margin: 0;
-  padding: 12px 14px;
-  padding-right: 84px;
-  border-radius: var(--cn-radius-md);
-  background: var(--cn-fill-quaternary);
-  font: 12px/1.55 var(--cn-font-mono);
+  padding: 14px 16px;
+  padding-right: 96px;
+  border-radius: var(--cn-radius-control);
+  background: var(--cn-bg-base);
+  font: 12px/1.6 var(--cn-font-mono);
   color: var(--cn-label);
   white-space: pre-wrap;
   word-break: break-all;
 }
-.mcp-snippet .cn-btn,
-.mcp-snippet button {
+.mcp-snippet .cn-btn {
   position: absolute;
-  top: 8px;
-  right: 8px;
+  top: 9px;
+  right: 9px;
+  background: var(--cn-bg-nav-active);
 }
+/* 灰底上的红字用深一档的，浅的那个对比度不到 4.5 */
 .set-row__error {
   font: var(--cn-text-footnote);
-  color: var(--cn-red);
+  color: var(--cn-red-on-control);
 }
+/* 用了多少：一根细条，快满时变红 */
+.set-meter {
+  height: 4px;
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-switch-off);
+  overflow: hidden;
+}
+.set-meter > div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--cn-accent-solid);
+  transition: width 200ms var(--cn-ease-out);
+}
+.set-meter[data-warn] > div {
+  background: var(--cn-red);
+}
+/* 成功：主色的对勾加灰字（不用绿；整句用主色又会被当成链接） */
 .set-row__ok {
-  font: var(--cn-text-footnote);
-  color: var(--cn-green);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: var(--cn-text-body);
+  color: var(--cn-label-secondary);
+}
+.set-row__ok::before {
+  content: '';
+  flex: none;
+  width: 16px;
+  height: 16px;
+  background: var(--cn-accent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 .frame-swatches {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 .frame-swatch {
   position: relative;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   padding: 0;
   border: none;
   border-radius: 50%;
-  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.25);
+  /* 白色那颗在白底上要有个边 */
+  box-shadow: inset 0 0 0 1px var(--cn-edge);
   cursor: pointer;
 }
+/* 色块只有 20，点得到的范围放大到 28（正好是相邻两颗的间距） */
+.frame-swatch::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+}
 .frame-swatch[data-active] {
-  box-shadow: 0 0 0 2px var(--cn-bg-elevated), 0 0 0 3.5px var(--cn-accent);
+  box-shadow: 0 0 0 2px var(--cn-bg-grouped), 0 0 0 4px var(--cn-accent);
 }
 .frame-swatch--custom {
   background: conic-gradient(#ff3b30, #ffcc00, #34c759, #00c7be, #0a84ff, #af52de, #ff2d55, #ff3b30);
-  overflow: hidden;
 }
 .frame-preview {
   display: inline-block;
-  width: 44px;
-  height: 26px;
+  width: 48px;
+  height: 30px;
   margin-left: 6px;
-  background: linear-gradient(135deg, #8e8e93, #3a3a3c);
+  /* 框画在这一块里面，粗细怎么调右边都和别的行对齐 */
+  border: 0 solid;
+  background: linear-gradient(135deg, #8e8e93, #3a3a3c) border-box;
 }
 .frame-preview--corners {
   position: relative;
-  width: 48px;
-  height: 30px;
 }
 .frame-preview--corners i {
   position: absolute;
@@ -788,12 +1532,6 @@ html[data-view='main'][data-glass='off'] body {
   border-bottom-left-radius: var(--r);
 }
 
-/* 截图工具条按钮顺序：一条和真工具条一样的条，按住图标左右拖 */
-.set-row--stack {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 10px;
-}
 /* 一排能点选的小标签（"这些语言不弹"） */
 .set-chips {
   display: flex;
@@ -801,24 +1539,34 @@ html[data-view='main'][data-glass='off'] body {
   gap: 6px;
 }
 .set-chip {
-  height: 26px;
-  padding: 0 12px;
+  height: 30px;
+  padding: 0 13px;
   border-radius: 999px;
-  font: 500 12.5px/1 var(--cn-font-sans);
+  font: 500 13px/1 var(--cn-font-sans);
+  white-space: nowrap;
   color: var(--cn-label);
-  background: var(--cn-fill-tertiary);
+  background: var(--cn-control);
   transition: background-color var(--cn-duration-fast), color var(--cn-duration-fast);
 }
 .set-chip:hover:not(:disabled) {
-  background: var(--cn-bg-hover);
+  background: var(--cn-control-hover);
 }
-.set-chip[data-on] {
-  color: #fff;
-  background: var(--cn-accent);
+/* 能选好几个，用淡底：一排实底蓝太抢眼 */
+.set-chip[data-on],
+.set-chip[data-on]:hover:not(:disabled) {
+  color: var(--cn-accent-on-subtle);
+  background: var(--cn-accent-subtle);
 }
 .set-chip:disabled {
   opacity: 0.4;
 }
+/* 点一下就去掉的：末尾带个叉 */
+.set-chip > svg {
+  margin: 0 -3px 0 5px;
+  vertical-align: -1px;
+  color: var(--cn-label-secondary);
+}
+/* 截图工具条按钮顺序：一条和真工具条一样的条，按住图标左右拖 */
 .tb-order {
   display: flex;
   align-items: center;
@@ -834,10 +1582,9 @@ html[data-view='main'][data-glass='off'] body {
   max-width: 100%;
   row-gap: 2px;
   white-space: normal;
+  border-radius: var(--cn-radius-card);
   background: var(--cn-bg-elevated);
-  box-shadow:
-    0 2px 8px rgba(0, 0, 0, 0.12),
-    0 0 0 0.5px var(--cn-separator);
+  box-shadow: var(--cn-shadow-thumb);
   touch-action: none;
 }
 .tb-order__item {
@@ -866,9 +1613,9 @@ html[data-view='main'][data-glass='off'] body {
   flex-wrap: wrap;
   gap: 10px;
   flex: 1 1 100%;
-  padding: 8px 10px;
-  border-radius: 12px;
-  background: var(--cn-fill-quaternary);
+  padding: 10px 12px;
+  border-radius: var(--cn-radius-card);
+  background: var(--cn-bg-base);
   outline: 1.5px dashed transparent;
   outline-offset: -1.5px;
   transition:
@@ -881,24 +1628,23 @@ html[data-view='main'][data-glass='off'] body {
 }
 .tb-order__group[data-over] {
   outline-color: var(--cn-accent);
-  background: color-mix(in srgb, var(--cn-accent) 10%, var(--cn-fill-quaternary));
+  background: var(--cn-accent-subtle);
 }
 .tb-order__group-name {
   padding: 4px 6px;
   margin: -4px -2px;
   border-radius: 6px;
-  font: 600 12px/1 var(--cn-font-sans);
-  color: var(--cn-label-secondary);
+  font: 600 13px/1 var(--cn-font-sans);
+  color: var(--cn-label);
   cursor: text;
 }
 .tb-order__group-name:hover {
   background: var(--cn-bg-hover);
-  color: var(--cn-label);
 }
 .tb-order__empty {
   padding: 0 10px;
   font: var(--cn-text-footnote);
-  color: var(--cn-label-tertiary);
+  color: var(--cn-label-secondary);
 }
 /* 拖到这里新建按钮组 */
 .tb-order__new {
@@ -908,15 +1654,21 @@ html[data-view='main'][data-glass='off'] body {
   flex: 1 1 100%;
   min-height: 44px;
   padding: 0 14px;
-  border-radius: 12px;
-  border: 1px dashed var(--cn-separator);
-  font: var(--cn-text-footnote);
-  color: var(--cn-label-tertiary);
+  border-radius: var(--cn-radius-card);
+  /* 平时只是一块白底，拖着按钮能放进来时才亮出虚线框 */
+  border: 1.5px dashed transparent;
+  background: var(--cn-bg-base);
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
   transition:
     background-color 160ms var(--cn-ease-out),
     border-color 160ms var(--cn-ease-out),
     color 160ms var(--cn-ease-out),
     opacity 160ms var(--cn-ease-out);
+}
+/* 文字折成两行（日文）时图标不跟着缩 */
+.tb-order__new svg {
+  flex: none;
 }
 .tb-order__new[data-can-drop] {
   border-color: color-mix(in srgb, var(--cn-accent) 55%, transparent);
@@ -925,17 +1677,14 @@ html[data-view='main'][data-glass='off'] body {
 .tb-order__new[data-over] {
   border-style: solid;
   border-color: var(--cn-accent);
-  background: color-mix(in srgb, var(--cn-accent) 12%, transparent);
+  background: var(--cn-accent-subtle);
 }
 .tb-order__new[data-disabled] {
   opacity: 0.5;
 }
-.tb-order__bar--group {
-  box-shadow: 0 0 0 0.5px var(--cn-separator);
-}
 .tb-order__hint {
   font: var(--cn-text-footnote);
-  color: var(--cn-label-tertiary);
+  color: var(--cn-label-secondary);
 }
 .tb-order__item[data-hidden] {
   opacity: 0.3;
@@ -960,125 +1709,373 @@ html[data-view='main'][data-glass='off'] body {
     0 8px 20px rgba(0, 0, 0, 0.22),
     inset 0 0 0 1px color-mix(in srgb, var(--cn-accent) 45%, transparent);
 }
-/* AI 服务商：每个服务商一组行，组与组之间粗一点的分隔 */
-.ai-provider + .ai-provider,
-.ai-provider + .set-row {
-  border-top: 6px solid var(--cn-bg-grouped, var(--cn-fill-quaternary));
+/* ── AI 服务、翻译源、快捷提问共用的列表 ── 一行一个，整行点开在弹窗里设置（serviceParts.tsx） */
+.svc-list {
+  /* 悬停的底色往两边伸出去一点，里面的字还和上下的设置行对齐 */
+  margin: 0 -10px;
 }
-.ai-provider__name {
-  width: 200px;
-  font-weight: 600;
-}
-.ai-models {
+.svc {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 0 16px 12px;
-}
-.ai-model {
-  display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border: 0.5px dashed var(--cn-separator);
-  border-radius: var(--cn-radius-full);
-  background: transparent;
-  color: var(--cn-label-secondary);
-  font: var(--cn-text-footnote);
-  cursor: pointer;
+  gap: 10px;
+  /* 拖动排序按每行一样高算位置，不能让它变高 */
+  height: 48px;
+  padding: 0 10px;
+  border-radius: var(--cn-radius-control);
 }
-.ai-model:hover {
-  border-color: var(--cn-accent);
-  color: var(--cn-accent);
+.svc:has(> .svc__main:hover),
+.svc[data-state='open'] {
+  background: var(--cn-bg-hover);
 }
-.ai-model[data-added] {
-  border: none;
-  background: color-mix(in srgb, var(--cn-accent) 14%, transparent);
-  color: var(--cn-accent);
-  cursor: default;
-}
-.ai-model button {
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: none;
-  background: none;
-  color: inherit;
-  cursor: pointer;
-}
-.ai-textarea {
-  width: 340px;
-  padding: 6px 8px;
-  border: none;
-  border-radius: var(--cn-radius-md);
-  background: var(--cn-fill-tertiary);
-  color: var(--cn-label);
-  font: var(--cn-text-callout);
-  resize: vertical;
-}
-.ai-textarea:focus {
-  outline: 2px solid var(--cn-accent);
-}
-.ai-prompt {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--cn-space-2);
-  padding: 8px 16px;
-}
-.ai-prompt + .ai-prompt {
-  box-shadow: inset 0 0.5px 0 var(--cn-separator);
-}
-.ai-prompt__label {
-  width: 110px;
+.svc__logo {
+  display: inline-grid;
   flex: none;
 }
-.ai-prompt__text {
-  flex: 1;
-  width: auto;
+.svc__main {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  font: 500 14px/20px var(--cn-font-sans);
+  color: var(--cn-label);
 }
-/* 翻译源列表：可以按住把手拖动排序；点"设置"在行下面展开要填的东西 */
-.set-sortable {
-  position: relative;
-  border-radius: var(--cn-radius-md);
-  transition:
-    background-color 140ms var(--cn-ease-out),
-    box-shadow 140ms var(--cn-ease-out);
+/* 名字后面跟着一句灰字的（快捷提问）：名字占一样宽，灰字上下对齐 */
+.svc__main:has(~ .svc__text) {
+  flex: none;
+  min-width: 88px;
+  max-width: 220px;
 }
-.set-sortable[data-dragging] {
+/* 点得到的是整行，不只是名字 */
+.svc__main::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.svc__main:focus-visible {
+  outline: none;
+}
+.svc__main:focus-visible::after {
+  border-radius: var(--cn-radius-control);
+  box-shadow: inset 0 0 0 2px var(--cn-accent);
+}
+.svc__badge {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-accent-subtle);
+  color: var(--cn-accent-on-subtle);
+  font: var(--cn-text-caption);
+}
+.svc__text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.svc__state {
+  flex: none;
+  max-width: 50%;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: var(--cn-text-callout);
+  font-variant-numeric: tabular-nums;
+  color: var(--cn-label-secondary);
+}
+/* 还差一步没配好：用主色，提醒点进去接着填。不是出错，不用红 */
+.svc__state[data-todo] {
+  color: var(--cn-accent);
+}
+/* 开关浮在整行那个按钮上面 */
+.svc > .cn-switch {
   z-index: 1;
-  background: var(--cn-bg-elevated);
-  box-shadow:
-    0 6px 20px rgba(0, 0, 0, 0.16),
-    0 0 0 0.5px var(--cn-separator);
 }
-.set-grip {
+.svc__open {
+  flex: none;
+  margin: 0 -4px 0 -2px;
+  color: var(--cn-label-tertiary);
+}
+.svc.is-off > .svc__logo,
+.svc.is-off > .svc__main {
+  opacity: 0.5;
+}
+.svc__grip {
+  position: relative;
+  z-index: 1;
   display: grid;
   place-items: center;
-  width: 18px;
-  height: 22px;
-  margin-left: -6px;
-  padding: 0;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin: 0 -6px 0 -8px;
+  border-radius: 8px;
   color: var(--cn-label-tertiary);
   cursor: grab;
   touch-action: none;
 }
-.set-grip:hover,
-.set-grip:focus-visible {
-  background: var(--cn-fill-tertiary);
+.svc__grip:hover,
+.svc__grip:focus-visible {
+  background: var(--cn-control);
   color: var(--cn-label-secondary);
-  outline: none;
 }
-.set-sortable[data-dragging] .set-grip {
+/* 拖着时：别的行滑开让位，被拖的那行跟着指针走、浮起来；松手后（settle）自己滑到位 */
+.svc-list[data-sorting] .svc {
+  background: none;
+  transition: transform 160ms var(--cn-ease-out);
+}
+.svc-list[data-sorting] .svc[data-dragging] {
+  z-index: 2;
+  background: var(--cn-bg-elevated);
+  /* 只浮起一点点：用浮层那档的话，影子会把下面那行整个压灰 */
+  box-shadow: var(--cn-shadow-thumb);
+}
+.svc-list[data-sorting] .svc[data-dragging=''] {
+  transition: none;
+}
+.svc[data-dragging] .svc__grip {
   cursor: grabbing;
 }
+/* 「添加服务」菜单最后一项的加号：和上面 20 宽的标志占一样大，字才对得齐 */
+.cn-menu__item > .svc-menu__plus {
+  margin: 0 2px;
+}
+/* 一个都没有时：一块空状态，下面主按钮和教程链接 */
+.svc-empty .cn-empty {
+  padding: 28px 24px 30px;
+}
+.svc-empty__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 18px;
+  margin-top: 8px;
+}
+.svc-empty__actions .cn-btn {
+  margin: 0;
+}
+.svc-none {
+  padding: 12px 0;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+/* 行里的说明只写一行，长了省略（系统提示词的第一句） */
+.svc-line {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 弹窗里要填的一项：左边名字，右边占满，小字和报错写在框下面 */
+.svc-field {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  column-gap: 16px;
+  padding: 6px 0;
+}
+.svc-field__label {
+  padding: 7px 0;
+  font: var(--cn-text-body);
+  overflow-wrap: anywhere;
+}
+/* 「?」借用名字和输入框之间的空：名字刚好占满时，不会剩它自己掉到第二行 */
+.svc-field__label .set-hint {
+  margin-right: -14px;
+  vertical-align: top;
+}
+.svc-field__control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+}
+.svc-field__control > .cn-field {
+  flex: 1;
+  min-width: 0;
+}
+.svc-field__body > .set-row__desc,
+.svc-field__body > .set-row__error {
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
+.svc-intro {
+  margin: 0 0 8px;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+/* 多行的框和上下单行的框，字从同一条线开始（单行框里浏览器自己多垫了 2px） */
+.set-dialog .cn-textarea {
+  padding: 8px 14px;
+}
+.svc-code {
+  min-height: 64px;
+  font: 12px/1.5 var(--cn-font-mono);
+}
+.svc-prompt {
+  display: block;
+  min-height: 120px;
+  font: var(--cn-text-body);
+}
+.svc-prompt__note {
+  margin: 8px 0 4px;
+  font: var(--cn-text-footnote);
+  color: var(--cn-label-secondary);
+}
+/* 服务弹窗里的模型：标题一行、检测结果一句、一块自己滚的勾选列表、最下面手动填 */
+.svc-models {
+  padding: 10px 0 4px;
+}
+.svc-models__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.svc-models__title {
+  margin: 0;
+  font: 600 14px/20px var(--cn-font-sans);
+}
+.svc-models__count {
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.svc-models__head .cn-btn {
+  margin-left: auto;
+}
+.svc-models__result {
+  display: flex;
+  min-height: 8px;
+}
+.svc-models__result > * {
+  min-width: 0;
+  margin: 4px 0 8px;
+  /* 服务原样返回的报错里有很长的网址、一整段网页代码：折行，不伸到弹窗外面 */
+  overflow-wrap: anywhere;
+}
+.svc-models__result .set-row__ok {
+  font: var(--cn-text-callout);
+}
+.svc-models .cn-field--search {
+  margin-bottom: 8px;
+}
+.svc-models__list,
+.svc-models__empty {
+  border-radius: 12px;
+  background: var(--cn-bg-grouped);
+}
+.svc-models__list {
+  /* 弹窗里别的东西加起来约 360，再去掉头尾和窗口边：正好让列表自己滚，外面不用再滚一层 */
+  max-height: clamp(148px, 100vh - 580px, 230px);
+  padding: 4px;
+  overflow-y: auto;
+  /* 滚到头不带着外面的弹窗一起滚 */
+  overscroll-behavior: contain;
+}
+.svc-models__list:focus-visible {
+  outline: 2px solid var(--cn-accent);
+  outline-offset: 0;
+}
+.svc-models__empty,
+.svc-models__none {
+  padding: 26px 24px;
+  text-align: center;
+  text-wrap: balance;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.svc-model {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font: var(--cn-text-body);
+  cursor: pointer;
+  /* 聚合服务有几百个模型：屏幕外的行不排版 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 34px;
+}
+.svc-model:hover,
+.svc-models__list:focus-visible .svc-model[data-at] {
+  background: var(--cn-bg-hover);
+}
+.svc-models__list:focus-visible .svc-model[data-at] {
+  background: var(--cn-bg-active);
+}
+.svc-model__box {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  background: var(--cn-bg-base);
+  box-shadow: inset 0 0 0 1px var(--cn-label-quaternary);
+  color: var(--cn-label-on-accent);
+}
+.svc-model.is-on .svc-model__box {
+  background: var(--cn-accent-solid);
+  box-shadow: none;
+}
+.svc-model__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.svc-models__add {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.svc-models__add .cn-field {
+  flex: 1;
+  min-width: 0;
+}
+/* Antigravity：没有地址和密钥，换成装没装、登没登录 */
+.svc-agy {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 0 6px;
+}
+.svc-agy p {
+  margin: 0;
+}
+.svc-agy .mcp-snippet pre {
+  background: var(--cn-bg-grouped);
+}
+.svc-agy__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  font: var(--cn-text-body);
+}
+.svc-agy__head > span {
+  flex: 1;
+  min-height: 34px;
+  align-items: center;
+}
+.svc-agy__head > span:not(.set-row__ok) {
+  padding-top: 7px;
+}
+/* 点「调整」「单独清理」「设置」展开的几行：往里缩一点，看得出是上面那一行的 */
 .set-sub {
-  margin: 0 0 6px 28px;
-  padding-left: 12px;
-  border-left: 2px solid var(--cn-separator);
+  padding-left: 16px;
   animation: set-sub-in 180ms var(--cn-ease-out);
+}
+/* 搜索时上面那一行没对上、藏起来了：没有可以跟的，不缩 */
+.set-miss + .set-sub {
+  padding-left: 0;
 }
 @keyframes set-sub-in {
   from {
@@ -1088,56 +2085,129 @@ html[data-view='main'][data-glass='off'] body {
 }
 .set-textarea {
   width: 340px;
+  max-width: 100%;
   min-height: 64px;
-  padding: 6px 9px;
+  padding: 8px 12px;
   border: none;
-  border-radius: var(--cn-radius-md);
-  background: var(--cn-fill-quaternary);
-  box-shadow: inset 0 0 0 0.5px var(--cn-separator);
+  border-radius: var(--cn-radius-control);
+  background: var(--cn-control);
   color: var(--cn-label);
   font: 12px/1.5 var(--cn-font-mono, ui-monospace, monospace);
   resize: vertical;
   outline: none;
 }
 .set-textarea:focus {
-  box-shadow: inset 0 0 0 1.5px var(--cn-accent);
+  background: var(--cn-bg-base);
+  box-shadow: 0 0 0 3px var(--cn-accent-subtle), inset 0 0 0 1px var(--cn-accent);
 }
-.set-provider {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.set-provider__badge {
-  padding: 1px 6px;
-  border-radius: var(--cn-radius-full);
-  background: var(--cn-accent);
-  color: #fff;
-  font: 500 11px/16px var(--cn-font-sans);
-}
+/* 灰底下面的一句：不看会出事的后果 */
 .set-note {
-  margin: 8px 16px 0;
-  font: var(--cn-text-callout);
+  margin: 8px 0 0;
+  padding: 0 4px;
+  text-wrap: pretty;
+  font: var(--cn-text-footnote);
   color: var(--cn-label-secondary);
 }
+.set-note--page {
+  margin-top: 16px;
+}
+
+/* 下拉、菜单、取色器都挂在 body 上。设置的弹窗（1501）里也有它们，要比弹窗高，不然开在弹窗底下，看不见也点不到 */
+html[data-view='main'] .cn-menu,
+html[data-view='main'] .cn-popover {
+  z-index: 1600;
+}
+/* 窗口矮、按钮在中间时，上下都放不下一整个长菜单（「添加服务」有十一项）：菜单自己滚。
+   不限高的话最上面几项会伸到窗口外面，点不到。选项框（.cn-select-menu）自己限过了 */
+html[data-view='main'] .cn-menu:not(.cn-select-menu) {
+  max-height: var(--radix-dropdown-menu-content-available-height, var(--radix-context-menu-content-available-height));
+  overflow-y: auto;
+}
+/* ── 设置里的弹窗 ── 头尾固定，中间滚动 */
+.cn-dialog.set-dialog {
+  width: min(560px, calc(100vw - 48px));
+  max-height: min(720px, calc(100vh - 64px));
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  /* 比确认框背后那层压暗低一点（同是 1500，后开的在上面）：在这里再弹确认框时，这个弹窗也要跟着暗下去 */
+  z-index: 1500;
+}
+/* 打开时焦点先停在弹窗本身上，不用给整个弹窗画一圈 */
+.cn-dialog.set-dialog:focus-visible {
+  outline: none;
+}
+.set-dialog__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  min-height: 34px;
+  padding: 20px 24px 6px;
+}
+.set-dialog__title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: var(--cn-text-title-2);
+}
+.set-dialog .cn-scroll {
+  --cn-scroll-bg: var(--cn-bg-elevated);
+  --cn-scroll-fade: 20px;
+  /* 内容少时弹窗跟着矮，多了才滚 */
+  flex: 0 1 auto;
+}
+.set-dialog__body {
+  /* 一直留着滚动条那 10px，能不能滚右边都和「完成」对齐 */
+  overflow-y: scroll;
+  padding: 6px 14px 12px 24px;
+}
+.set-dialog__foot {
+  display: flex;
+  align-items: center;
+  gap: var(--cn-space-2);
+  flex: none;
+  padding: 12px 24px 20px;
+}
+
 .about {
   display: flex;
   align-items: center;
-  gap: var(--cn-space-4);
-  padding: var(--cn-space-5) 16px;
+  gap: 14px;
+  padding: 10px 0 8px;
 }
-.about__logo {
-  width: 56px;
-  height: 56px;
-  border-radius: 14px;
-  display: grid;
-  place-items: center;
-  background: radial-gradient(circle at 30% 15%, #2a2d36, #0c0d10);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3), inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+.about__name {
+  font: var(--cn-text-title-2);
 }
 
-/* ── 多端同步 ── */
+/* ── 多端同步 ── 行和分组就是设置里的那套；设备码、二维码在灰底上垫一块白，加入申请是一块淡蓝，一眼找得到 */
+/* 顶上那一行没有东西，按 36 的控件高度撑出来 */
+.sync-bar {
+  min-height: calc(var(--bar-h) + 36px + var(--cn-space-2));
+}
+/* 填表的页面和设置页同一列：660 宽、居中、左边线一样，标题也在这一列里。
+   写成内边距而不是给内容套一层：滚动条还在窗口右边，顶栏里的小标题用同一个数就对得齐 */
+.page--column {
+  --column: max(var(--page-pad), calc((100% - 660px) / 2));
+}
+.page--column > .page__body {
+  padding-left: var(--column);
+  padding-right: calc(var(--column) - 10px);
+}
+.page--column > .lib-bar {
+  padding-inline: var(--column);
+}
+.sync .lib-group__head {
+  padding-bottom: 8px;
+}
 .sync-intro {
-  margin-top: var(--cn-space-4);
+  margin: 0;
+  color: var(--cn-label-secondary);
+  text-wrap: pretty;
 }
 .sync-name {
   width: 220px;
@@ -1145,26 +2215,44 @@ html[data-view='main'][data-glass='off'] body {
 .sync-input {
   width: 300px;
 }
-.sync-code__value {
-  font: 600 26px/1 var(--cn-font-mono);
-  letter-spacing: 0.08em;
+/* 要念给别人听、和另一台电脑比对的数字：设备码、核对数字 */
+.sync-digits {
+  font: 600 28px/36px var(--cn-font-sans);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
   color: var(--cn-label);
   user-select: text;
 }
+/* 灰底上的白块，里面的控件再换回灰的。左右多伸出去 4px，圆角和外面那圈灰底同心 */
+.sync-code,
 .sync-web {
-  align-items: flex-start;
-  gap: var(--cn-space-5);
-  padding-top: 14px;
-  padding-bottom: 14px;
+  --cn-control: var(--cn-bg-nav-active);
+  margin: 4px -4px 8px;
+  border-radius: var(--cn-radius-control);
+  background: var(--cn-bg-base);
 }
+/* 选择器带上 .sync：设置里"有说明的行"那条规则（.set-row:has(…)）更具体，不然内边距会被它盖掉 */
+.sync .set-row.sync-code {
+  padding: 14px 12px 14px 16px;
+}
+.sync-code .set-row__control {
+  gap: 2px;
+}
+.sync .set-row.sync-web {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 24px;
+  padding: 20px;
+}
+/* 二维码要黑码白底才扫得出来，深色主题也一样 */
 .sync-qr {
   flex: none;
-  width: 148px;
-  height: 148px;
-  padding: 6px;
-  border-radius: 12px;
+  width: 164px;
+  height: 164px;
+  padding: 10px;
+  border-radius: var(--cn-radius-card);
   background: #fff;
-  box-shadow: 0 0 0 0.5px var(--cn-separator);
 }
 .sync-qr svg {
   display: block;
@@ -1176,38 +2264,56 @@ html[data-view='main'][data-glass='off'] body {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
   align-items: flex-start;
+}
+.sync-web__title {
+  font: var(--cn-text-title-3);
+}
+.sync-web__info > .cn-select-trigger {
+  margin-top: 8px;
 }
 .sync-url {
   display: flex;
   align-items: center;
   gap: 4px;
   max-width: 100%;
+  margin-top: 10px;
 }
 .sync-url code {
-  font: 12px/1.4 var(--cn-font-mono);
+  padding: 5px 12px;
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-control);
+  font: 13px/18px var(--cn-font-mono);
   color: var(--cn-label);
-  background: var(--cn-fill-quaternary);
-  border-radius: 6px;
-  padding: 4px 8px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   user-select: text;
 }
+.sync-peers {
+  margin: 0;
+  padding: 12px 0 2px;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
+}
+.set-row.sync-peer,
+.set-row.sync-request {
+  gap: 8px 14px;
+}
 .sync-peer__icon,
 .sync-request__icon {
   position: relative;
   flex: none;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--cn-radius-control);
   display: grid;
   place-items: center;
-  background: var(--cn-fill-tertiary);
+  background: var(--cn-control);
   color: var(--cn-label-secondary);
 }
+/* 在线：主色的点（不用绿） */
 .sync-peer__icon.is-online::after {
   content: '';
   position: absolute;
@@ -1216,210 +2322,228 @@ html[data-view='main'][data-glass='off'] body {
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  background: var(--cn-green);
-  box-shadow: 0 0 0 2px var(--cn-bg-elevated);
+  background: var(--cn-accent);
+  box-shadow: 0 0 0 2px var(--cn-bg-grouped);
 }
-.sync-request {
-  background: color-mix(in srgb, var(--cn-accent) 7%, transparent);
+/* 有设备要加入：淡蓝底一块，和下面的设置分得开。块里的控件用页面底色（浅色是白，深色比淡蓝更深） */
+.sync .set-row.sync-request {
+  --cn-control: var(--cn-bg-base);
+  padding: 14px 16px;
+  border-radius: var(--cn-radius-card);
+  background: var(--cn-accent-subtle);
 }
 .sync-request__icon {
-  background: var(--cn-accent);
-  color: #fff;
+  color: var(--cn-accent);
 }
 .sync-sas {
   display: flex;
   flex-direction: column;
   align-items: center;
-  font: var(--cn-text-caption);
+  padding: 0 8px;
+  font: var(--cn-text-footnote);
   color: var(--cn-label-secondary);
 }
-.sync-sas b,
-.sync-join__sas {
-  font: 700 20px/1.2 var(--cn-font-mono);
-  letter-spacing: 0.12em;
-  color: var(--cn-label);
-}
-.sync-join {
-  align-items: flex-start;
-  padding-top: 12px;
-  padding-bottom: 12px;
-}
-.sync-join__control {
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  max-width: 360px;
+.sync-sas .sync-digits {
+  line-height: 30px;
 }
 .sync-join__code {
-  width: 130px;
+  width: 128px;
 }
 .sync-join__code input {
-  font-family: var(--cn-font-mono);
-  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
 }
 .sync-join__addr {
-  width: 200px;
-  margin-top: 8px;
+  width: 150px;
 }
 .sync-join__state {
-  margin-top: 6px;
-  font: var(--cn-text-callout);
-  color: var(--cn-label);
+  flex: 1 0 100%;
+  font: var(--cn-text-body);
+  color: var(--cn-label-secondary);
+}
+.sync-join__state.set-row__error {
+  color: var(--cn-red-on-control);
+}
+.sync-join__state--sas {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 20px;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  border-radius: var(--cn-radius-card);
+  background: var(--cn-accent-subtle);
 }
 .sync-me {
   margin-left: 8px;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--cn-fill-tertiary);
-  font: 500 11px/16px var(--cn-font-sans);
+  padding: 2px 8px;
+  border-radius: var(--cn-radius-full);
+  background: var(--cn-control);
+  font: var(--cn-text-caption);
   color: var(--cn-label-secondary);
 }
-.sync-dav-hint {
+/* 选了哪家网盘之后的说明：紧跟在上一行下面 */
+.sync .set-row.sync-dav-hint {
+  display: block;
+  min-height: 0;
   margin: 0;
+  padding: 0 0 10px;
   font: var(--cn-text-callout);
   color: var(--cn-label-secondary);
+  text-wrap: pretty;
 }
 
 /* ── 检查更新 ── */
-.sidebar__dot {
-  margin-left: auto;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--cn-red);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--cn-red) 22%, transparent);
+/* 新版本那一块直接写在「更新和关于」最上面：版本号、一个跟着进度变的按钮、更新了什么 */
+.release {
+  padding: 12px 0;
 }
-.update-banner {
+.release__head {
   display: flex;
   align-items: center;
-  gap: 12px;
-  width: 100%;
-  margin-top: var(--cn-space-5);
-  padding: 12px 16px;
-  border-radius: var(--cn-radius-lg);
-  background: color-mix(in srgb, var(--cn-accent) 12%, var(--cn-bg-elevated));
-  box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--cn-accent) 35%, transparent);
-  color: var(--cn-accent);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color var(--cn-duration-fast);
+  gap: 16px;
 }
-.update-banner:hover {
-  background: color-mix(in srgb, var(--cn-accent) 18%, var(--cn-bg-elevated));
-}
-.update-banner__text {
+.release__label {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
 }
-.update-banner__text b {
-  font: 600 14px/1.3 var(--cn-font-sans);
-  color: var(--cn-label);
+.release__title {
+  font: 600 17px/24px var(--cn-font-sans);
 }
-.update-banner__text span {
-  font: var(--cn-text-callout);
-  color: var(--cn-label-secondary);
+.release__head .cn-btn {
+  flex: none;
 }
-.update-dialog {
-  width: min(460px, calc(100vw - 48px));
-}
-.update-dialog__head {
+.release__progress {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-bottom: var(--cn-space-4);
+  margin-top: 12px;
 }
-.update-dialog__icon {
+.release__progress .set-row__desc {
   flex: none;
-  width: 40px;
-  height: 40px;
-  border-radius: 10px;
-  display: grid;
-  place-items: center;
-  background: color-mix(in srgb, var(--cn-accent) 14%, transparent);
-  color: var(--cn-accent);
-}
-.update-dialog__title {
   margin: 0;
 }
-.update-dialog__meta {
-  margin-top: 2px;
-  font: var(--cn-text-callout);
-  color: var(--cn-label-secondary);
-}
-.update-notes {
-  max-height: 46vh;
-  overflow-y: auto;
-  margin-bottom: var(--cn-space-4);
-  padding: 4px 14px 2px;
-  border-radius: var(--cn-radius-md);
-  background: var(--cn-fill-quaternary);
-}
-.update-notes__section + .update-notes__section {
-  border-top: 0.5px solid var(--cn-separator);
-}
-.update-notes__title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 10px 0 4px;
-  font: 600 13px/1.3 var(--cn-font-sans);
-}
-.update-notes__title--added {
-  color: var(--cn-accent);
-}
-.update-notes__title--fixed {
-  color: var(--cn-green);
-}
-.update-notes__title--improved {
-  color: var(--cn-orange);
-}
-.update-notes ul {
-  margin: 0 0 10px;
-  padding-left: 20px;
-}
-.update-notes li {
-  margin: 3px 0;
-  font: var(--cn-text-body);
-  color: var(--cn-label);
-}
-.update-notes__plain {
-  margin: 10px 0;
-  font: var(--cn-text-body);
-}
-.update-progress {
-  margin-bottom: var(--cn-space-4);
-}
-.update-progress__bar {
-  height: 6px;
+.release__bar {
+  flex: 1;
+  height: 4px;
   border-radius: var(--cn-radius-full);
-  background: var(--cn-fill-tertiary);
+  background: var(--cn-switch-off);
   overflow: hidden;
-  margin-bottom: 6px;
 }
-.update-progress__bar div {
+.release__bar div {
   height: 100%;
   border-radius: inherit;
-  background: var(--cn-accent);
+  background: var(--cn-accent-solid);
   transition: width 200ms var(--cn-ease-out);
 }
-.update-progress__text {
-  font: var(--cn-text-callout);
+.release__note {
+  margin: 10px 0 0;
+  font: var(--cn-text-footnote);
+  color: var(--cn-label-secondary);
+  text-wrap: pretty;
+}
+.release__note.is-error {
+  color: var(--cn-red-on-control);
+}
+/* 更新内容是发版时写的，多半是中文，不跟界面语言走（韩文界面按词换行，见 base.css） */
+.release__notes {
+  margin-top: 16px;
+  word-break: normal;
+}
+.release__notes section + section {
+  margin-top: 14px;
+}
+.release__notes h3 {
+  margin: 0 0 2px;
+  font: 600 13px/20px var(--cn-font-sans);
   color: var(--cn-label-secondary);
 }
-.update-progress__text.is-error {
-  color: var(--cn-red);
+.release__notes ul {
+  margin: 0;
+  padding-left: 16px;
 }
-.update-dialog__actions {
+.release__notes li {
+  padding: 2px 0;
+  font: var(--cn-text-body);
+  line-height: 22px;
+}
+.release__notes li::marker {
+  color: var(--cn-label-tertiary);
+}
+.release__notes p {
+  margin: 0;
+  font: var(--cn-text-body);
+  line-height: 22px;
+  white-space: pre-wrap;
+}
+/* 平时用不到的动作：一行小字，不和上面的主按钮抢 */
+.release__skip,
+.release__skipped {
+  margin: 10px 0 0;
+  font: var(--cn-text-footnote);
+  color: var(--cn-label-secondary);
+}
+.release__skip {
+  /* 字小，点得到的地方要够大；往左收回看不见的那圈，字和上面对齐 */
+  height: 28px;
+  margin: 8px 0 -6px -8px;
+  padding: 0 8px;
+  border-radius: var(--cn-radius-control);
+  transition: background-color var(--cn-duration-fast);
+}
+.release__skip:hover {
+  color: var(--cn-label);
+  background: var(--cn-bg-hover);
+}
+
+/* ── 软件图标的配色 ── 一排图标，名字写在下面；选中的外面一圈主色，离图标留一条缝 */
+.icon-picker {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 4px;
+  padding: 14px 0 10px;
+}
+.icon-picker__item {
+  display: flex;
+  flex-direction: column;
   align-items: center;
+  gap: 9px;
+  padding: 5px 0 6px;
+  border-radius: var(--cn-radius-control);
 }
-.update-dialog__skip {
-  margin-left: -8px;
+.icon-picker__item:focus-visible {
+  outline: none;
+}
+.icon-picker__icon {
+  display: grid;
+  border-radius: 13px;
+  outline: 2px solid transparent;
+  outline-offset: 3px;
+  transition:
+    outline-color var(--cn-duration-fast),
+    transform var(--cn-duration-fast) var(--cn-ease-out);
+}
+.icon-picker__item:hover .icon-picker__icon {
+  transform: translateY(-1px);
+}
+.icon-picker__item[aria-checked='true'] .icon-picker__icon {
+  outline-color: var(--cn-accent);
+}
+.icon-picker__item:focus-visible .icon-picker__icon {
+  outline-color: var(--cn-accent);
+  /* 先垫一圈底色，图标和主色圈之间那条缝还是干净的 */
+  box-shadow:
+    0 0 0 3px var(--cn-bg-grouped),
+    0 0 0 8px var(--cn-accent-ring);
+}
+.icon-picker__name {
+  font: var(--cn-text-footnote);
   color: var(--cn-label-secondary);
+  text-align: center;
 }
-.update-dialog__spacer {
-  flex: 1;
+.icon-picker__item[aria-checked='true'] .icon-picker__name {
+  font-weight: 600;
+  color: var(--cn-label);
 }
 
 /* 智能推荐水珠的颜色：一排小水珠，选中的那颗外面一圈强调色 */
@@ -1446,17 +2570,12 @@ html[data-view='main'][data-glass='off'] body {
   gap: 16px 24px;
   align-items: flex-start;
 }
-.glass-preview {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-}
 .glass-preview__stage {
   position: relative;
+  flex: none;
   overflow: hidden;
-  border-radius: 10px;
-  box-shadow: 0 0 0 0.5px var(--cn-separator);
+  border-radius: var(--cn-radius-card);
+  box-shadow: var(--cn-shadow-thumb);
 }
 .glass-preview__sample {
   display: block;
@@ -1486,7 +2605,7 @@ html[data-view='main'][data-glass='off'] body {
   gap: 10px;
 }
 .glass-tune__name {
-  width: 64px;
+  width: 72px;
   flex: none;
   font: var(--cn-text-footnote);
   color: var(--cn-label-secondary);
@@ -1498,7 +2617,7 @@ html[data-view='main'][data-glass='off'] body {
   width: 28px;
   text-align: right;
   font: var(--cn-text-footnote);
-  color: var(--cn-label-tertiary);
+  color: var(--cn-label-secondary);
 }
 .glass-tune__sliders > button {
   align-self: flex-start;
@@ -1507,91 +2626,78 @@ html[data-view='main'][data-glass='off'] body {
 /* 纯色划词圆点的配色：一行颜色可能比较长，放不下就折行；"跟随主题"是一颗小胶囊 */
 .glass-tune__row .frame-swatches {
   flex-wrap: wrap;
-  row-gap: 6px;
+  gap: 6px 4px;
 }
 .solid-auto {
-  height: 22px;
+  height: 26px;
+  margin-right: 2px;
   padding: 0 8px;
 }
 
-/* AI 设置顶上的新手教程：一行标题，点开是几步说明，每步带网页链接 */
-.ai-guide {
-  border-bottom: 0.5px solid var(--cn-separator);
-  background: color-mix(in srgb, var(--cn-accent) 6%, transparent);
-}
-.ai-guide__head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 44px;
-  padding: 8px 16px;
-  border: none;
-  background: none;
-  color: var(--cn-accent);
-  font: var(--cn-text-body);
-  text-align: left;
-  cursor: pointer;
-}
-.ai-guide__title {
-  font-weight: 600;
-}
-.ai-guide__sub {
-  flex: 1;
-  color: var(--cn-label-secondary);
-  font: var(--cn-text-footnote);
-}
-.ai-guide__chev {
-  color: var(--cn-label-tertiary);
-  transition: transform 160ms var(--cn-ease-out);
-}
-.ai-guide[data-open] .ai-guide__chev {
-  transform: rotate(180deg);
-}
-.ai-guide__body {
-  padding: 0 16px 14px 39px;
-  color: var(--cn-label);
-  font: var(--cn-text-callout);
-  animation: cn-fade-in 160ms var(--cn-ease-out);
-}
+/* AI 的新手教程（弹窗里）：一段开场，几步说明，每步带网页链接 */
 .ai-guide__intro {
-  margin: 0 0 10px;
+  margin: 0 0 18px;
   color: var(--cn-label-secondary);
-  line-height: 1.6;
+  font: 400 13px/21px var(--cn-font-sans);
 }
 .ai-guide__steps {
-  margin: 0;
-  padding-left: 18px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  line-height: 1.6;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+  font: 400 13px/21px var(--cn-font-sans);
 }
-.ai-guide__steps li::marker {
-  color: var(--cn-accent);
-  font-weight: 600;
+.ai-guide__steps li {
+  position: relative;
+  padding-left: 34px;
+  counter-increment: step;
+}
+.ai-guide__steps li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--cn-accent-subtle);
+  color: var(--cn-accent-on-subtle);
+  font: 600 12px/1 var(--cn-font-sans);
 }
 .ai-guide__steps b {
   display: block;
-  font-weight: 600;
+  margin-bottom: 2px;
+  font: 600 14px/22px var(--cn-font-sans);
 }
 .ai-guide__steps span {
   color: var(--cn-label-secondary);
 }
 .ai-guide__link {
   display: inline-flex;
-  align-items: center;
+  /* 按字对齐，图标自己居中：图标在前面时（「+ 现在就添加」），整体居中会让这几个字比旁边的高一点 */
+  align-items: baseline;
   gap: 3px;
   margin-right: 10px;
   color: var(--cn-accent);
   text-decoration: none;
-  font-weight: 500;
+  font: 500 13px/21px var(--cn-font-sans);
   cursor: pointer;
+}
+.ai-guide__link > svg {
+  flex: none;
+  align-self: center;
 }
 .ai-guide__link:hover {
   text-decoration: underline;
 }
 .ai-guide__code {
+  /* 模型名从连字符断开的话，底色会被切成两截 */
+  white-space: nowrap;
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--cn-fill-tertiary);
@@ -1600,6 +2706,7 @@ html[data-view='main'][data-glass='off'] body {
   user-select: text;
 }
 .ai-guide__more {
-  margin: 12px 0 0;
+  margin: 18px 0 4px;
   color: var(--cn-label-secondary);
+  font: 400 13px/21px var(--cn-font-sans);
 }

@@ -36,10 +36,9 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamOutput,
     SCStreamOutputType,
 };
-use parking_lot::Mutex;
 
 use crate::error::{AppError, AppResult};
-use crate::platform::types::{MediaAccess, MediaKind};
+use crate::platform::types::{CameraSink, MediaAccess, MediaKind};
 
 /// 收到一段声音（或一帧摄像头画面）时调的回调
 pub type SampleSink = Arc<dyn Fn(&CMSampleBuffer) + Send + Sync>;
@@ -448,31 +447,31 @@ impl Drop for CaptureSource {
 /// 'lpcm'
 const LPCM: u32 = 0x6C70_636D;
 
-/// 摄像头：一直开着，最新一帧裁成正方形、缩到 `size`、左右镜像（像照镜子），录制那边随时取
+/// 有没有摄像头（只问系统有没有默认的视频设备，不打开）
+pub fn camera_present() -> bool {
+    media_type(MediaKind::Camera).is_ok_and(|t| {
+        // SAFETY: 媒体类型是视频；只查询设备
+        unsafe { AVCaptureDevice::defaultDeviceWithMediaType(t) }.is_some()
+    })
+}
+
+/// 摄像头：一直开着，每一帧裁成正方形、缩到 `size`、左右镜像（像照镜子）交给 `sink`；drop 时关掉。
+/// 拔掉了、被系统收走了不会报错，只是不再来帧
 pub struct Camera {
     _source: CaptureSource,
-    latest: Arc<Mutex<Option<RgbaImage>>>,
 }
 
 impl Camera {
-    pub fn start(size: u32) -> AppResult<Self> {
-        let latest = Arc::new(Mutex::new(None));
-        let slot = latest.clone();
+    pub fn start(size: u32, sink: CameraSink) -> AppResult<Self> {
         let size = size.clamp(16, 1024);
         let sink: SampleSink = Arc::new(move |buffer: &CMSampleBuffer| {
             if let Some(img) = square_frame(buffer, size) {
-                *slot.lock() = Some(img);
+                sink(img);
             }
         });
-        let source = CaptureSource::start(MediaKind::Camera, sink)?;
         Ok(Self {
-            _source: source,
-            latest,
+            _source: CaptureSource::start(MediaKind::Camera, sink)?,
         })
-    }
-
-    pub fn latest(&self) -> Option<RgbaImage> {
-        self.latest.lock().clone()
     }
 }
 

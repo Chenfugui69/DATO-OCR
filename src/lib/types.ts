@@ -38,10 +38,16 @@ export interface Settings {
     offlineMode: boolean;
     /** 看过（或跳过了）首次启动引导；false 时主窗口盖一层引导 */
     onboarded: boolean;
+    /** 普通鼠标滚轮的平滑滚动（只有 macOS 用；触控板不受影响） */
+    smoothScroll: boolean;
+    /** 平滑滚动的速度（百分比，50–200） */
+    scrollSpeed: number;
   };
   appearance: {
     theme: 'system' | 'light' | 'dark';
     glassEffect: 'auto' | 'on' | 'off';
+    /** 软件图标的配色 */
+    appIcon: AppIconId;
   };
   hotkeys: {
     capture: string;
@@ -55,6 +61,8 @@ export interface Settings {
     inputTranslate: string;
     /** 顺序粘贴：粘贴队列里的下一条（默认不设） */
     pasteNext: string;
+    /** 开始 / 停止录制：录制框在屏幕上时才占用，平时不注册 */
+    record: string;
   };
   capture: CaptureSettings;
   longshot: {
@@ -165,9 +173,12 @@ export interface Settings {
   /** 给 AI 工具用的 MCP 服务 */
   mcp: { enabled: boolean; port: number; allowWrite: boolean };
   record: RecordSettings;
+  codes: CodeSettings;
   update: {
     /** 自动检查更新（启动后一次，之后每 6 小时） */
     autoCheck: boolean;
+    /** 发现新版本后在后台静默下载好（默认关）；只下载，绝不自动重启 */
+    autoDownload: boolean;
     /** cn = 国内（Gitee），global = 国外（GitHub） */
     channel: 'cn' | 'global';
     /** 点了"不显示更新提示"的版本 */
@@ -180,6 +191,26 @@ export interface Settings {
     /** 存储总量上限（GB）：0 = 不限。超过时自动删最旧的、没被用户留下的，删到上限的九成以下 */
     maxTotalGb?: number;
   };
+}
+
+/** 软件图标的几款配色（和 settings.rs 的 APP_ICONS 一致）。default = 跟着安装包里的默认图标走 */
+export const APP_ICONS = ['default', 'blue', 'black', 'white', 'yellow', 'orange', 'pink', 'purple', 'wine'] as const;
+export type AppIconId = (typeof APP_ICONS)[number];
+
+/** 验证码：输入框旁边提示的小条。打码、自动删这些老设置还在 `clipboard` 里 */
+export interface CodeSettings {
+  /** 总开关；关了照旧进剪贴板，只是不弹小条 */
+  hintEnabled: boolean;
+  /** 提示收到的验证码（短信、邮件、别的设备同步来的） */
+  hintReceived: boolean;
+  /** 提示两步验证的验证码 */
+  hintTotp: boolean;
+  /** 先用星号盖住，点眼睛才显示 */
+  hintMask: boolean;
+  /** 鼠标停在输入框上（没点进去）也提示 */
+  hintHover: boolean;
+  /** 不提示的网站 / 程序，都是小写，新加的在最后（后端最多留 200 个，超了丢最早的） */
+  blockedSites: string[];
 }
 
 /** 设置 → 存储里能清理的几类 */
@@ -216,8 +247,26 @@ export interface UpdateStatus {
   lastCheck: number | null;
   error: string | null;
   available: UpdateInfo | null;
-  stage: 'downloading' | 'verifying' | 'installing' | 'ready' | null;
+  phase: UpdatePhase;
+  /** 0–1；不知道总大小时是 null */
   progress: number | null;
+  /** 下载、换成新版本时出的错（上面的 error 只管检查） */
+  downloadError: string | null;
+  /** 这次下载是用户点的，不是自动更新起的 */
+  byUser: boolean;
+  /** 有值 = 这份程序不能自己换新，只能去下载页 */
+  manualReason: string | null;
+  /** 侧栏那一行显示不显示。只由后端算，页面不自己判断 */
+  sidebar: boolean;
+}
+
+/** 更新走到哪一步了。ready = 下好了，等用户点「重启更新」；applying = 点了，正在换 */
+export type UpdatePhase = 'idle' | 'available' | 'downloading' | 'failed' | 'ready' | 'applying';
+
+/** 点了「重启更新」被挡住：busy = 等做完再点；unsaved = 会丢东西，点头才继续（一行一条） */
+export interface UpdateBlocked {
+  kind: 'busy' | 'unsaved';
+  what: string;
 }
 
 /** 多端同步（规格 09）。密码不在这里（在 Rust 那边加密保存）。 */
@@ -286,8 +335,9 @@ export interface DavDevice {
 }
 
 export interface PopupStyle {
+  /** 宽、高都是面板本身的，不含窗口四周留给阴影的边 */
   width: number;
-  /** 0 = 自动 */
+  /** 最高多高，译文短时会矮一些；0 = 自动 */
   height: number;
   fontSize: number;
   opacity: number;
@@ -295,6 +345,7 @@ export interface PopupStyle {
   showSource: boolean;
   /** 问 AI 时对话区怎么出来 */
   aiLayout: 'drawer' | 'side';
+  /** 抽屉里的对话最高多高，再长就在里面滚 */
   drawerHeight: number;
   /** 毛玻璃 */
   blur: boolean;
@@ -304,10 +355,10 @@ export interface PopupStyle {
 /** upload：上传到图床并复制链接（没设置上传接口时不显示） */
 export type TailAction = 'undo' | 'save' | 'upload' | 'pin' | 'cancel' | 'done';
 export const TAIL_ACTIONS: TailAction[] = ['undo', 'save', 'upload', 'pin', 'cancel', 'done'];
-/** 中间那一组 */
-export type MidAction = 'ocr' | 'translate' | 'qr' | 'table' | 'formula' | 'redact' | 'ai' | 'longshot' | 'gif' | 'video';
-/** 中间那一组新装时的顺序（二维码、表格、公式在「识别」组里） */
-export const MID_ACTIONS: string[] = ['ocr', 'translate', 'group:recognize', 'redact', 'ai', 'longshot', 'record'];
+/** 中间那一组（自动打码不在这儿，在「马赛克」的二级菜单里） */
+export type MidAction = 'ocr' | 'translate' | 'qr' | 'table' | 'formula' | 'ai' | 'longshot' | 'collage' | 'gif' | 'video';
+/** 中间那一组新装时的顺序（二维码、表格、公式在「识别」组里）。和 settings.rs 的 DEFAULT_ACTIONS 一致，要改一起改 */
+export const MID_ACTIONS: string[] = ['ocr', 'translate', 'group:recognize', 'ai', 'longshot', 'collage', 'record'];
 /** 新装时的按钮组 */
 export const DEFAULT_GROUPS = [{ id: 'recognize', name: '', items: ['qr', 'table', 'formula'] }];
 /** 绘制工具 */
@@ -326,6 +377,21 @@ export interface FrameStyle {
 }
 
 export type HandleStyle = 'bar' | 'halfBar' | 'dot';
+
+/** 多选框拼图：框和框之间空出来的地方怎么填。只有一个框时都不起作用 */
+export interface CollageSettings {
+  fill: 'transparent' | 'color';
+  /** 底色 #RRGGBB（fill = color 时用） */
+  color: string;
+  /** 四周多留一圈（逻辑像素，0–64），颜色和空处一样 */
+  padding: number;
+}
+
+/** 多选框拼图里的一块（本屏局部物理坐标），随 `capture_finish` 传给后端。shape：自由画的轮廓，矩形的为 null */
+export interface CollageFrame {
+  rect: PhysicalRect;
+  shape: [number, number][] | null;
+}
 
 export interface CaptureSettings {
   maskOpacity: number;
@@ -372,6 +438,8 @@ export interface CaptureSettings {
   jpgQuality: number;
   /** 自动打码识别哪几类（phone | email | idCard | bankCard | ipv4 | secret），默认全开 */
   redactKinds: string[];
+  /** 多选框拼图 */
+  collage: CollageSettings;
   /** 截图上传（自定义 HTTP 图床）；令牌不在这里，在密钥表里 */
   upload: UploadSettings;
 }
@@ -387,7 +455,7 @@ export interface VisualCapabilities {
   powerSaver: boolean;
 }
 
-export type HotkeyAction = 'capture' | 'longshot' | 'ocr' | 'clipboard' | 'translate' | 'instant' | 'ai' | 'pinClipboard' | 'inputTranslate' | 'pasteNext';
+export type HotkeyAction = 'capture' | 'longshot' | 'ocr' | 'clipboard' | 'translate' | 'instant' | 'ai' | 'pinClipboard' | 'inputTranslate' | 'pasteNext' | 'record';
 
 export interface HotkeyStatus {
   action: HotkeyAction;
@@ -525,11 +593,138 @@ export interface LongshotAuto {
 /** 识别出来的一个二维码 / 条码，位置按物理像素 */
 export interface ScannedCode {
   kind: string;
+  /** 码里的字。两步验证的这里是空的：原文里就是密钥，后端不给页面 */
   text: string;
   x: number;
   y: number;
   width: number;
   height: number;
+  /** 是两步验证的二维码：名字在这里，加的时候交 token */
+  otp?: OtpScan;
+}
+
+/** 二维码里的两步验证（后端 `totp::OtpView`）。密钥留在后端，十分钟内拿 `token` 去加 */
+export interface OtpScan {
+  token: string;
+  entries: OtpEntry[];
+  /** 认得出、但加不进来的，和为什么 */
+  skipped: { name: string; reason: string }[];
+  /** 谷歌验证器导出的分了好几张：[第几张, 共几张]。这里面有好几张时没有，看 `missing` */
+  batch?: [number, number];
+  /** 分了好几张的，这里面少了第几张（从 1 数）、一共几张。不缺就没有 */
+  missing?: { pages: number[]; total: number }[];
+}
+/** 从图片里认的结果（后端 `totp::images::Found`） */
+export interface OtpFound {
+  /** 认到的；一个都没有是 null */
+  scan: OtpScan | null;
+  failed: OtpFailed[];
+}
+/** 没认出来的一张和原因。粘贴的图没有名字，是空的 */
+export interface OtpFailed {
+  name: string;
+  why: 'notImage' | 'tooBig' | 'unreadable' | 'heic' | 'noCode' | 'otherCode' | 'tooMany';
+}
+/** 往主窗口拖文件：一共几个、看着像图片的几个（路径留在后端）。拖的不是文件时 `files` 是 0 */
+export interface TotpDrag {
+  kind: 'enter' | 'leave' | 'drop';
+  files: number;
+  images: number;
+}
+export interface OtpEntry {
+  issuer: string;
+  account: string;
+  kind: TotpKind;
+  digits: number;
+  period: number;
+  /** 已经加过了 */
+  duplicate: boolean;
+  /** 猜它用在哪些网站 */
+  hosts: string[];
+}
+
+/** 按时间变 / 按一次变一次 */
+export type TotpKind = 'totp' | 'hotp';
+
+/** 两步验证的一条（后端 `totp::Brief`），不含密钥和验证码 */
+export interface TotpAccount {
+  id: number;
+  issuer: string;
+  account: string;
+  kind: TotpKind;
+  digits: number;
+  period: number;
+  hosts: string[];
+  apps: string[];
+  /** 这台电脑打不开它的密钥 */
+  locked: boolean;
+  lastUsedAt: number | null;
+  deletedAt: number | null;
+}
+export interface TotpList {
+  items: TotpAccount[];
+  /** 「最近删除」，留 30 天 */
+  trash: TotpAccount[];
+  /** 有打不开的，而且是系统这会儿不肯给密钥（钥匙串弹框里点了拒绝），还能再试 */
+  refused: boolean;
+  /** 导出过备份文件没有；`stale` = 导出之后又加了新的 */
+  backup: 'none' | 'stale' | 'ok';
+}
+/** 用户点了「显示」的那一条的当前验证码。`validUntilMs` 是到哪一刻换下一个，按次数的没有 */
+export interface TotpCode {
+  id: number;
+  code: string;
+  validUntilMs: number | null;
+}
+export interface TotpAddResult {
+  ids: number[];
+  added: number;
+  existing: number;
+}
+/** 输入框旁边的验证码小条要显示什么（后端 `code_hint::View`）。只有名字，没有验证码 */
+export interface CodeHint {
+  /** 第几次弹出的，之后每个命令都要带上 */
+  token: number;
+  /** 小条四周给阴影留的边 */
+  margin: number;
+  /** 现在是哪个网站 / 程序 */
+  place: string;
+  isApp: boolean;
+  /** 输入框嵌在谁家的网页里（和 `place` 不是一家时才有） */
+  framed: string | null;
+  /** 列出对得上的 / 收到的码是给别的网站的 / 没给这里存过 */
+  kind: 'choices' | 'bound' | 'unmatched';
+  items: CodeHintItem[];
+  bound: string | null;
+  /** 先用星号盖住 */
+  mask: boolean;
+}
+export interface CodeHintItem {
+  /** `t:3` 两步验证，`r:5` 收到的 */
+  id: string;
+  title: string;
+  subtitle: string;
+  digits: number;
+  /** 两步验证：多久换一个。收到的是 null */
+  periodSecs: number | null;
+  /** 收到的：什么时候收到、到什么时候 */
+  atMs: number | null;
+  untilMs: number | null;
+  /** 从「选一个…」里挑的：它平时用在哪个网站（和现在这个不是一家） */
+  usual: string | null;
+}
+
+/** 手动输入的一条 */
+export interface TotpManual {
+  issuer: string;
+  account: string;
+  secret: string;
+  kind: TotpKind;
+  algorithm: 'SHA1' | 'SHA256' | 'SHA512';
+  digits: number;
+  period: number;
+  counter: number;
+  hosts: string[];
 }
 
 /** 贴图里识别出来的一段文字，外接框按图片物理像素 */
@@ -541,12 +736,44 @@ export interface PinText {
   height: number;
 }
 
-export interface PinInfo {
-  imageId: string;
+/** 贴图的四个角（拖它等比缩放） */
+export type PinCorner = 'nw' | 'ne' | 'sw' | 'se';
+
+/** 贴图现在的样子。位置、大小、动画都由 Rust 管（pin_live.rs），页面照着摆上面的文字层和按钮 */
+export interface PinState {
+  /** 原始大小的几倍 */
+  zoom: number;
+  opacity: number;
+  /** 鼠标穿透中 */
+  through: boolean;
+  /** 收成小圆点了 */
+  collapsed: boolean;
+  /** 正在缩放：这时大小一直在变，上面的东西先藏起来 */
+  zooming: boolean;
+  /** 正在淡出，马上就关 */
+  closing: boolean;
+  /** 图片由原生图层画着；false = 页面自己画 */
+  native: boolean;
+  /** 图片（收起时是小圆点）在窗口里的位置和大小，CSS 像素 */
+  x: number;
+  y: number;
   width: number;
   height: number;
-  scale: number;
+  /** 这次变化要不要亮一下读数 */
+  hud: 'zoom' | 'opacity' | null;
+  /** 读数放在窗口里的哪，CSS 像素；null = 图的左上角 */
+  hudAt: [number, number] | null;
+}
+
+export interface PinInfo {
+  imageId: string;
+  /** 图片物理像素 */
+  width: number;
+  height: number;
+  /** 图里没有透明的地方 */
+  opaque: boolean;
   margin: number;
+  state: PinState;
 }
 
 export interface EditorDoc {
@@ -855,14 +1082,36 @@ export interface AiSettings {
   saveHistory: boolean;
   /** 历史对话留多少天（按最后聊的时间），0 = 一直留着 */
   historyDays: number;
-  panel: { fontSize: number; width: number; height: number; layout: 'bubble' | 'plain' };
+  panel: {
+    fontSize: number;
+    /** 划词面板侧边模式的大小；独立窗口没记过大小时也用它 */
+    width: number;
+    height: number;
+    /** 独立窗口被用户拖成多大，0 = 还没记过 */
+    windowWidth: number;
+    windowHeight: number;
+    layout: 'bubble' | 'plain';
+  };
 }
 
 /** 思考深度：auto = 不指定，用模型自己的默认 */
 export type ThinkingLevel = 'auto' | 'low' | 'medium' | 'high' | 'max';
 export const THINKING_LEVELS: ThinkingLevel[] = ['auto', 'low', 'medium', 'high', 'max'];
 
-export type ChatImage = { kind: 'store'; id: string } | { kind: 'file'; path: string };
+/** w / h 用来先占好位置（图加载出来时列表不跳）、判断是不是长图；旧历史里没有 */
+export type ChatImage = { w?: number; h?: number } & ({ kind: 'store'; id: string } | { kind: 'file'; path: string });
+
+/** 跟着第一条提问一起带上的文字：选中的文字、识字结果、剪贴板里的一条 */
+export interface ChatQuote {
+  text: string;
+  source?: AiContext['source'];
+}
+
+/** 输入框里打了一半、还没发出去的：字和加的图 */
+export interface ChatDraft {
+  input: string;
+  images: ChatImage[];
+}
 
 export interface ChatMessage {
   role: 'user' | 'assistant';
@@ -883,7 +1132,14 @@ export type ChatEvent =
   | { type: 'reasoning'; text: string }
   | { type: 'notice'; message: string }
   | { type: 'done' }
-  | { type: 'error'; message: string };
+  /** message 是一句人话；detail 是服务给的原文（`401 Unauthorized: …`），没有就不带 */
+  | { type: 'error'; code: ChatErrorCode; message: string; detail?: string };
+
+/**
+ * 对话失败的原因，决定报错下面给什么按钮。offline = 开着离线模式；network = 连不上或超时；
+ * setup = 还没发出去就不行，要去设置里处理（没有可用的模型、读不到密钥、本机的 Antigravity 没装或没登录）
+ */
+export type ChatErrorCode = 'auth' | 'not_found' | 'rate' | 'service' | 'network' | 'offline' | 'setup' | 'other';
 
 export interface AiContext {
   text?: string | null;
@@ -893,7 +1149,11 @@ export interface AiContext {
   history?: ChatTurn[];
   /** 带过来的对话在历史里是哪一段（接着存进同一段） */
   chatId?: string | null;
+  /** 还没发出去的草稿（从划词面板挪到独立窗口时带过去） */
+  draft?: ChatDraft | null;
   seq: number;
+  /** 打开时窗口已经在屏幕上：只带了图的话，接着放进还没发出去的那份草稿 */
+  append?: boolean;
 }
 
 /** 对话里的一条（AiChat 内部格式，跨窗口原样传递）。 */
@@ -903,13 +1163,19 @@ export interface ChatTurn {
   content: string;
   sent?: string;
   images?: ChatImage[];
+  /** 这一问带着的文字（只有第一条提问会有） */
+  quote?: ChatQuote;
   template?: string;
   model?: string;
   /** 模型的思考过程（服务给了才有） */
   reasoning?: string;
   /** 回答之外的一句提示 */
   notice?: string;
+  /** 没答成：一句人话 */
   error?: string;
+  errorCode?: ChatErrorCode;
+  /** 服务给的原文，点「详情」才看 */
+  errorDetail?: string;
   streaming?: boolean;
   /** 这一条是什么时候说的（毫秒），存历史用 */
   at?: number;
@@ -986,9 +1252,8 @@ export interface ProviderField {
   secret: boolean;
   required: boolean;
   hint: string;
+  /** 填过没有。填的是什么要另外问（translate.fieldValues） */
   set: boolean;
-  /** 密钥类的是打码后的样子，其余的是原样 */
-  value: string | null;
 }
 
 export interface ProviderInfo {
@@ -1018,8 +1283,10 @@ export type ToastAction =
   | 'openOcrSettings'
   | 'openStorageSettings'
   | 'openSync'
+  | 'openUpdate'
   | 'openLogs'
-  | 'retryOcr';
+  | 'retryOcr'
+  | 'blockCodeHintSite';
 
 export interface ClipChanged {
   id: number;
@@ -1240,6 +1507,8 @@ export interface RecordEffects {
 
 export type MediaKind = 'microphone' | 'camera';
 export type MediaAccess = 'granted' | 'denied' | 'notDetermined' | 'unsupported';
+/** 摄像头现在能不能用：出得来画面 / 没有摄像头 / 没有权限 / 有设备但没有画面（被占用、镜头盖着） */
+export type CameraProbe = 'ready' | 'noDevice' | 'denied' | 'noPicture';
 
 /** 录完待剪辑的一段（GIF 或视频） */
 export interface RecordEditInfo {

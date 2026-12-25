@@ -1,23 +1,31 @@
-// 截图库：每次截图都会存一份，按日期分组浏览；双击用编辑器打开。
+// 截图库：每次截图都会存一份，按天分组浏览；双击用编辑器打开。
+// 顶上一行是筛选、搜索、新截图；页面标题就是日期，一张都没有时才写"截图库"三个字。
 
-import { CloudUpload, Copy, Download, FolderOpen, Images, PenLine, Pin, ScanText, Star, Trash2 } from 'lucide-react';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { CloudUpload, Copy, Crop, Download, FolderOpen, Images, PenLine, Pin, ScanText, Star, Trash2 } from 'lucide-react';
+import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { dayGroup, formatBytes, formatDateTime } from '@/lib/format';
-import { editor, library, upload } from '@/lib/ipc';
-import { assetUrl, modKey } from '@/lib/platform';
+import { dayLabel, formatBytes, formatDateTime } from '@/lib/format';
+import { capture, editor, library, upload } from '@/lib/ipc';
+import { accelLabel, assetUrl, modKey } from '@/lib/platform';
 import { useShots } from '@/lib/queries';
+import { useSettings } from '@/lib/settings';
 import type { Shot } from '@/lib/types';
-import { Button, EmptyState, SearchField, Spinner } from '@/ui/controls';
+import { Button, EmptyState, Spinner } from '@/ui/controls';
 import { ContextMenu, confirmDialog, notify, Tooltip } from '@/ui/overlays';
 import { useCardDrag, useKeyHeld, useMultiPick } from '@/views/clipboard-panel/cardGestures';
 import { ghostItem, PickBar, PickCheck, usePickKeys } from '@/views/clipboard-panel/PickBar';
+
+import { PageSearch } from './PageSearch';
+import { BarTitle } from './PageTitle';
+import { useHeadEdge, useTopOnChange } from './useHeadEdge';
 
 type Filter = 'all' | 'favorite' | 'longshot' | 'gif';
 
 export function LibraryPage() {
   const { t } = useTranslation();
+  /** 现在的截图快捷键：空状态里告诉人按哪个键，清空了就换一种说法 */
+  const captureKey = useSettings()?.hotkeys.capture;
   const [keyword, setKeyword] = useState('');
   const [debounced, setDebounced] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
@@ -37,18 +45,23 @@ export function LibraryPage() {
     kind: filter === 'longshot' || filter === 'gif' ? filter : null,
   });
   const shots = useMemo(() => query.data?.pages.flatMap((p) => p.items) ?? [], [query.data]);
-  const total = query.data?.pages[0]?.total ?? 0;
 
   const groups = useMemo(() => {
     const out: { title: string; items: Shot[] }[] = [];
     for (const s of shots) {
-      const title = dayGroup(s.createdAt);
+      const title = dayLabel(s.createdAt);
       const last = out[out.length - 1];
       if (last?.title === title) last.items.push(s);
       else out.push({ title, items: [s] });
     }
     return out;
   }, [shots]);
+
+  // 每天几张。最后一天的可能还没全拉出来，数不准就先不写
+  const counts = useMemo(
+    () => new Map((query.hasNextPage ? groups.slice(0, -1) : groups).map((g) => [g.title, t('library.dayCount', { count: g.items.length })])),
+    [groups, query.hasNextPage, t],
+  );
 
   useEffect(() => {
     const el = sentinel.current;
@@ -62,8 +75,23 @@ export function LibraryPage() {
 
   const run = (p: Promise<unknown>) => void p.catch(notify.error);
 
-  // 多选（按住 Ctrl 点选 / 框选）、复制、拖出窗口粘贴，和剪贴板一样（见 cardGestures）
+  // 顶栏盖在列表上面，滚起来之后底下垫一条玻璃（见 useHeadEdge）
+  const pageRef = useRef<HTMLElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  useHeadEdge(pageRef, barRef, bodyRef);
+  useTopOnChange(bodyRef, `${filter} ${debounced}`, query.isPlaceholderData);
+
+  // 第一屏的图错开着浮上来；放完（最晚一张 240ms 开始、放 240ms）就摘掉，之后滚出来的、换筛选换出来的直接显示
+  const [intro, setIntro] = useState(true);
+  const hasShots = shots.length > 0;
+  useEffect(() => {
+    if (!intro || !hasShots) return;
+    const id = window.setTimeout(() => setIntro(false), 600);
+    return () => window.clearTimeout(id);
+  }, [intro, hasShots]);
+
+  // 多选（按住 Ctrl 点选 / 框选）、复制、拖出窗口粘贴，和剪贴板一样（见 cardGestures）
   const { picked, toggle: togglePick, clear: clearPicks } = useMultiPick(bodyRef, true);
   const ctrlHeld = useKeyHeld('Control');
   const pickMode = ctrlHeld || picked.size > 0;
@@ -110,39 +138,52 @@ export function LibraryPage() {
   );
 
   return (
-    <section className="page">
-      <div className="page__head">
-        <div>
-          <h1 className="page__title">{t('nav.library')}</h1>
-          <div className="page__sub">{t('library.count', { count: total })}</div>
-        </div>
-        <PickBar count={picked.size} onCopy={copyPicked} onClear={clearPicks} />
-        <span className="page__spacer" />
-        <div className="chips">
-          {(['all', 'favorite', 'longshot', 'gif'] as Filter[]).map((f) => (
-            <button key={f} type="button" className="chip" data-active={filter === f} onClick={() => setFilter(f)}>
-              {t(`library.filter.${f}`)}
-            </button>
-          ))}
-        </div>
-        <SearchField value={keyword} onChange={setKeyword} placeholder={t('library.search')} style={{ width: 220 }} />
+    <section ref={pageRef} className="page page--under" aria-label={t('nav.library')}>
+      <div ref={barRef} className="lib-bar lib-bar--below edge-glass" data-tauri-drag-region>
+        {picked.size > 0 ? (
+          <PickBar count={picked.size} onCopy={copyPicked} onClear={clearPicks} />
+        ) : (
+          <div className="chips">
+            {(['all', 'favorite', 'longshot', 'gif'] as Filter[]).map((f) => (
+              <button key={f} type="button" className="chip" data-active={filter === f} aria-pressed={filter === f} onClick={() => setFilter(f)}>
+                {t(`library.filter.${f}`)}
+              </button>
+            ))}
+          </div>
+        )}
+        <span className="page__spacer" data-tauri-drag-region />
+        <PageSearch value={keyword} onChange={setKeyword} placeholder={t('library.search')} />
+        <Button variant="primary" icon={Crop} onClick={() => run(capture.start('normal'))}>
+          {t('library.new')}
+        </Button>
+        <CurrentDay scroller={bodyRef} head={barRef} groups={groups} counts={counts} />
       </div>
-      <div ref={bodyRef} className="page__body page__body--pickable" onClick={() => setSelected(null)}>
+      <div ref={bodyRef} className="page__body page__body--pickable" data-intro={intro} onClick={() => setSelected(null)}>
         {query.isLoading ? (
           <div className="load-more">
             <Spinner size={20} />
           </div>
         ) : shots.length === 0 ? (
-          <EmptyState
-            icon={Images}
-            title={debounced ? t('library.noMatch') : t('library.empty')}
-            description={debounced ? t('library.noMatchDesc') : t('library.emptyDesc')}
-          />
+          <>
+            {/* 没有日期可写，标题就是页面的名字：和另外三个记录页一样高，切过来空状态不会上下跳 */}
+            <header className="lib-group__head">
+              <h1 className="page__title">{t('nav.library')}</h1>
+            </header>
+            <EmptyState
+              icon={Images}
+              // 只是这个筛选下没有（比如还没收藏过）：不说「还没有截图」
+              title={debounced || filter !== 'all' ? t('library.noMatch') : t('library.empty')}
+              description={debounced ? t('library.noMatchDesc') : filter !== 'all' ? undefined : captureKey ? t('library.emptyDesc', { key: accelLabel(captureKey) }) : t('library.emptyDescNoKey')}
+            />
+          </>
         ) : (
           groups.map((g) => (
             <div key={g.title} className="lib-group">
-              <div className="lib-group__title">{g.title}</div>
-              <div className="lib-grid">
+              <header className="lib-group__head">
+                <h2 className="page__title">{g.title}</h2>
+                {counts.has(g.title) && <span className="cn-numeric">{counts.get(g.title)}</span>}
+              </header>
+              <div className="lib-grid" data-day={g.title}>
                 {g.items.map((s, i) => (
                   <ShotCard
                     key={s.id}
@@ -167,6 +208,66 @@ export function LibraryPage() {
       </div>
     </section>
   );
+}
+
+/** 小日期那一行伸到顶栏下面多少（main.css 的 .bar-title[data-below]） */
+const DAY_BELOW = 20;
+
+/**
+ * 大标题滚走之后，顶栏底下写着现在看的是哪天。大标题正从那里经过时没有，免得两个日期叠在一起。
+ * 单独一个组件：换天时只有这一行重新渲染，不带上整页的卡片
+ */
+function CurrentDay({
+  scroller,
+  head,
+  groups,
+  counts,
+}: {
+  scroller: RefObject<HTMLDivElement | null>;
+  head: RefObject<HTMLDivElement | null>;
+  groups: { title: string }[];
+  counts: ReadonlyMap<string, string>;
+}) {
+  const [day, setDay] = useState('');
+  useEffect(() => {
+    const body = scroller.current;
+    const bar = head.current;
+    if (!body || !bar) return;
+    let io: IntersectionObserver | undefined;
+    const watch = () => {
+      io?.disconnect();
+      // 只盯小日期下沿那一条线：哪天的图压着它，看的就是哪天
+      const line = bar.offsetHeight + DAY_BELOW;
+      const hit = new Set<Element>();
+      io = new IntersectionObserver(
+        (entries) => {
+          for (const e of entries) {
+            if (e.isIntersecting) hit.add(e.target);
+            else hit.delete(e.target);
+          }
+          const [grid] = hit;
+          setDay((grid instanceof HTMLElement && grid.dataset.day) || '');
+        },
+        { root: body, rootMargin: `${-line}px 0px ${Math.min(0, line + 1 - body.clientHeight)}px 0px` },
+      );
+      for (const grid of body.querySelectorAll('.lib-grid')) io.observe(grid);
+    };
+    // 窗口变大变小、筛选折成两行，那条线就挪了地方。挂上时也会先来一次，不用另外调
+    const resized = new ResizeObserver(watch);
+    resized.observe(body);
+    resized.observe(bar);
+    // 筛得一张都不剩：没有东西可盯，不会再有回调
+    if (groups.length === 0) setDay('');
+    return () => {
+      resized.disconnect();
+      io?.disconnect();
+    };
+  }, [scroller, head, groups]);
+
+  // 淡出的时候字还留着上一个，不是先没了再淡
+  const shown = useRef('');
+  if (day) shown.current = day;
+  return <BarTitle title={shown.current} count={counts.get(shown.current)} below on={!!day} />;
 }
 
 /** 卡片回调（不变的一个对象，见 LibraryPage 里的 actions） */
@@ -241,45 +342,44 @@ const ShotCard = memo(function ShotCard({
         onPointerDown={(e) => actions.pointerDown(e, s.id)}
         onMouseEnter={s.kind === 'gif' ? () => actions.hover(s.id, true) : undefined}
         onMouseLeave={s.kind === 'gif' ? () => actions.hover(s.id, false) : undefined}
-        title={formatDateTime(s.createdAt)}
+        title={`${formatDateTime(s.createdAt)} · ${s.width}×${s.height} · ${formatBytes(s.sizeBytes)}`}
       >
         {pickMode && <PickCheck checked={picked} onToggle={() => actions.togglePick(s.id)} />}
         <div className="shot__thumb">
           {/* GIF 平时是第一帧的缩略图，鼠标移上去才播（一页动图一起播太吵，也费电） */}
           <img src={assetUrl(playing ? s.filePath : (s.thumbPath ?? s.filePath))} alt="" loading="lazy" decoding="async" draggable={false} />
+          <div className="shot__badge">
+            {s.kind === 'longshot' && <span>{t('library.longshot')}</span>}
+            {s.kind === 'gif' && <span>GIF</span>}
+            {s.favorite && (
+              <span>
+                <Star size={12} fill="currentColor" strokeWidth={0} />
+              </span>
+            )}
+          </div>
+          {/* 空的 title：停在按钮上时只出按钮自己的提示，不再叠一个整张图的 */}
+          <div className="shot__hover" title="" onClick={(e) => e.stopPropagation()}>
+            <Tooltip content={t('library.copy')}>
+              <button type="button" aria-label={t('library.copy')} onClick={() => actions.run(library.copy(s.id))}>
+                <Copy size={14} strokeWidth={2} />
+              </button>
+            </Tooltip>
+            <Tooltip content={t('library.pin')}>
+              <button type="button" aria-label={t('library.pin')} onClick={() => actions.run(library.pin(s.id))}>
+                <Pin size={14} strokeWidth={2} />
+              </button>
+            </Tooltip>
+            <Tooltip content={t('library.ocr')}>
+              <button type="button" aria-label={t('library.ocr')} onClick={() => actions.run(library.ocr(s.id))}>
+                <ScanText size={14} strokeWidth={2} />
+              </button>
+            </Tooltip>
+          </div>
         </div>
+        {/* 存下来的文件名是一串随机字符，写出来没用：写是从哪个应用截的，不知道来源的写它是什么 */}
         <div className="shot__meta">
-          <span>{s.sourceApp ?? formatDateTime(s.createdAt).slice(11)}</span>
-          <span className="cn-numeric">
-            {s.width}×{s.height}
-          </span>
-          <span>{formatBytes(s.sizeBytes)}</span>
-        </div>
-        <div className="shot__badge">
-          {s.kind === 'longshot' && <span>{t('library.longshot')}</span>}
-          {s.kind === 'gif' && <span>GIF</span>}
-          {s.favorite && (
-            <span>
-              <Star size={10} fill="currentColor" strokeWidth={0} />
-            </span>
-          )}
-        </div>
-        <div className="shot__hover" onClick={(e) => e.stopPropagation()}>
-          <Tooltip content={t('library.copy')}>
-            <button type="button" onClick={() => actions.run(library.copy(s.id))}>
-              <Copy size={13} strokeWidth={1.75} />
-            </button>
-          </Tooltip>
-          <Tooltip content={t('library.pin')}>
-            <button type="button" onClick={() => actions.run(library.pin(s.id))}>
-              <Pin size={13} strokeWidth={1.75} />
-            </button>
-          </Tooltip>
-          <Tooltip content={t('library.ocr')}>
-            <button type="button" onClick={() => actions.run(library.ocr(s.id))}>
-              <ScanText size={13} strokeWidth={1.75} />
-            </button>
-          </Tooltip>
+          <span className="cn-truncate">{s.sourceApp ?? (s.kind === 'gif' ? 'GIF' : t(s.kind === 'longshot' ? 'library.longshot' : 'nav.capture'))}</span>
+          <span className="cn-numeric">{formatDateTime(s.createdAt).slice(11)}</span>
         </div>
       </div>
     </ContextMenu>

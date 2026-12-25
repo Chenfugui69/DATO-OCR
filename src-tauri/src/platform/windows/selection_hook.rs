@@ -1,14 +1,17 @@
 //! 划词监听：常驻的 `WH_MOUSE_LL` 钩子，认出"像是刚选了一段文字"的鼠标手势。
 //!
 //! 判定：左键拖动超过一小段距离，或双击 / 三击；并且按下或松开时光标是文本光标（I 形）。
-//! 拖窗口、拖文件、点桌面图标时光标不是 I 形，不会误触发。按住 Alt / Ctrl 选字是明确
+//! 拖窗口、拖文件、点桌面图标时光标不是 I 形，不会误触发。按住"直接翻译"的那个键选字是明确
 //! 的意图，不要求 I 形光标。
 //!
 //! 悬浮按钮的点击在这里直接吞掉：按钮窗口不抢焦点，被吞的点击也到不了任何窗口，
 //! 所以原程序的焦点和选区都还在，上层随后模拟 Ctrl+C 就能取到文字。
 //!
 //! 和长截图的钩子一样：专用线程 + 消息循环，回调里只做轻量判断和一次 channel 发送。
+//! 开了"这些语言不弹"或者按钮跟着文段时，要问那个程序选中了什么、在哪（UI Automation）：
+//! 另起一条线程问完再上报，回调里不等。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -28,10 +31,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::error::{AppError, AppResult};
-use crate::platform::{PhysicalRect, SelectionEvent};
+use crate::platform::asking::{Answer, Asking};
+use crate::platform::{PhysicalRect, SelectedText, SelectionEvent, SelectionOptions};
 
 /// 拖动距离达到这么多物理像素才算"拖选"（150% 缩放下约 6 个逻辑像素）
 const DRAG_MIN: i32 = 9;
+
+/// 松开鼠标后隔多久问一次选中了什么（毫秒，从松手算）：程序更新选区有快有慢，浏览器类程序的无障碍树
+/// 刚被叫醒时头一两次还问不到
+const ASK_AT: [u64; 3] = [40, 130, 260];
+
+/// 鼠标按下的次数（哪个键都算），见 `platform::selection_presses`
+static PRESS: AtomicU64 = AtomicU64::new(0);
+
+/// 上一次选的字的指纹，见 `Asking`
+static LAST_TEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Down {
     at: POINT,
@@ -50,6 +64,7 @@ struct HookState {
     button: Option<PhysicalRect>,
     /// 吞掉了按钮上的按下，对应的抬起也要吞
     swallow_up: bool,
+    options: SelectionOptions,
 }
 
 static STATE: Mutex<HookState> = Mutex::new(HookState {
@@ -58,6 +73,7 @@ static STATE: Mutex<HookState> = Mutex::new(HookState {
     last_click: None,
     button: None,
     swallow_up: false,
+    options: SelectionOptions::NONE,
 });
 
 pub struct Guard {
@@ -129,6 +145,15 @@ pub fn set_button_rect(rect: Option<PhysicalRect>) {
     }
 }
 
+pub fn set_options(options: SelectionOptions) {
+    STATE.lock().options = options;
+}
+
+/// 见 `platform::selection_presses`
+pub fn presses() -> u64 {
+    PRESS.load(Ordering::SeqCst)
+}
+
 fn is_ibeam_cursor() -> bool {
     // SAFETY: 只读查询；系统共享光标句柄不需要释放。
     unsafe {
@@ -166,6 +191,63 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// 上报"选了字"。按着直接翻译的键、或者用不着知道选中了什么（没开语言过滤、按钮也不跟着文段）：
+/// 松手就报，一点不多等。
+fn report(st: &HookState, selected: SelectedText, direct: bool) {
+    let options = st.options;
+    if direct || !(options.need_language || options.want_bounds) {
+        send(st, SelectionEvent::Selected(selected));
+        return;
+    }
+    let Some(tx) = st.tx.clone() else { return };
+    let unasked = selected.clone();
+    let asking = std::thread::Builder::new()
+        .name("selection-ask".into())
+        .spawn(move || ask(selected, options, &tx));
+    if asking.is_err() {
+        send(st, SelectionEvent::Selected(unasked));
+    }
+}
+
+/// 问那个程序选中了什么字、在哪，问完再上报；中途又按下了鼠标就不报了
+fn ask(mut selected: SelectedText, options: SelectionOptions, tx: &Sender<SelectionEvent>) {
+    use super::window_enum::{foreground_window, is_own_window};
+    // 在我们自己的窗口里选字，上层本来就不弹，不去问自己
+    if foreground_window().is_some_and(is_own_window) {
+        return;
+    }
+    let released = Instant::now();
+    let mut asking = Asking::new(options.need_language, &LAST_TEXT);
+    // 问位置要从两头一个字一个字地看，多等一会儿
+    let wait = Duration::from_millis(if options.want_bounds { 250 } else { 120 });
+    let (x, y) = selected.end;
+    for at in ASK_AT {
+        std::thread::sleep(Duration::from_millis(at).saturating_sub(released.elapsed()));
+        if PRESS.load(Ordering::SeqCst) != selected.press {
+            return;
+        }
+        let got = super::elements::selection(x, y, options.need_language, options.want_bounds, wait);
+        let settled = asking.settled(got.text.as_deref().map_or(Answer::Unknown, Answer::Text));
+        // 这一次没问到的，留着上一次问到的
+        selected.text = got.text.or(selected.text);
+        selected.text_rect = got.bounds.or(selected.text_rect);
+        let placed = !options.want_bounds || selected.text_rect.is_some();
+        // 字都问不到的，位置更问不到，别再等
+        if (settled || !options.need_language) && (placed || (settled && selected.text.is_none())) {
+            break;
+        }
+    }
+    tracing::debug!(
+        asked = ?selected.text.as_ref().map(|t| t.chars().count()),
+        placed = selected.text_rect.is_some(),
+        elapsed_ms = released.elapsed().as_millis() as u64,
+        "划词手势"
+    );
+    if PRESS.load(Ordering::SeqCst) == selected.press {
+        let _ = tx.send(SelectionEvent::Selected(selected));
+    }
+}
+
 /// 返回 true = 吞掉这个事件。
 fn handle(msg: u32, pt: POINT) -> bool {
     let mut st = STATE.lock();
@@ -183,6 +265,7 @@ fn handle(msg: u32, pt: POINT) -> bool {
             if st.button.is_some() {
                 send(&st, SelectionEvent::Dismiss);
             }
+            PRESS.fetch_add(1, Ordering::SeqCst);
             // SAFETY: 纯查询。
             let (dbl_ms, dbl_w, dbl_h) = unsafe {
                 (
@@ -231,27 +314,29 @@ fn handle(msg: u32, pt: POINT) -> bool {
             }
             let alt = down.alt || key_down(VK_MENU.0);
             let ctrl = down.ctrl || key_down(VK_CONTROL.0);
-            if down.ibeam || alt || ctrl || is_ibeam_cursor() {
+            let direct = st.options.direct_held(alt, ctrl);
+            if direct || down.ibeam || is_ibeam_cursor() {
                 let (x0, x1) = (down.at.x.min(pt.x), down.at.x.max(pt.x));
                 let (y0, y1) = (down.at.y.min(pt.y), down.at.y.max(pt.y));
-                let anchor = PhysicalRect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
-                send(
-                    &st,
-                    SelectionEvent::Selected {
-                        anchor,
-                        end: (pt.x, pt.y),
-                        alt,
-                        ctrl,
-                        text: None,
-                        text_rect: None,
-                    },
-                );
+                let selected = SelectedText {
+                    anchor: PhysicalRect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32),
+                    end: (pt.x, pt.y),
+                    alt,
+                    ctrl,
+                    clicks: down.clicks,
+                    press: PRESS.load(Ordering::SeqCst),
+                    text: None,
+                    text_rect: None,
+                };
+                report(&st, selected, direct);
             }
         }
         WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             st.down = None;
             if msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL {
                 send(&st, SelectionEvent::PointerDown);
+                // 选完马上点右键（要复制）：还在问选中了什么的那一次也作废，不然圆点晚冒出来，盖在菜单上
+                PRESS.fetch_add(1, Ordering::SeqCst);
             }
             if st.button.is_some() {
                 send(&st, SelectionEvent::Dismiss);
@@ -262,8 +347,9 @@ fn handle(msg: u32, pt: POINT) -> bool {
     false
 }
 
-/// 调试版：Windows 的划词判断不问系统，没什么可看的
+/// 调试版：现在问有焦点的程序"选中了什么"的结果
 #[cfg(debug_assertions)]
 pub fn probe() -> String {
-    "Windows 上不问系统选中的文字".into()
+    let got = super::elements::selection(0, 0, true, true, Duration::from_millis(250));
+    format!("{:?} {:?}", got.text, got.bounds)
 }

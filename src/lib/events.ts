@@ -10,6 +10,7 @@ import type {
   EditorDoc,
   GifProgress,
   GifStateEvent,
+  HotkeyStatus,
   LongshotAuto,
   LongshotLive,
   LongshotProgress,
@@ -28,6 +29,8 @@ import type {
 export interface EventMap {
   'settings-changed': Settings;
   'visuals-changed': VisualCapabilities;
+  /** 全局快捷键重新注册过了、哪个占不上了 */
+  'hotkeys-status': HotkeyStatus[];
   'capture-session-start': { sessionId: number };
   'capture-session-end': null;
   'capture-hotkey': 'normal' | 'ocr' | 'longshot' | 'translate';
@@ -49,15 +52,24 @@ export interface EventMap {
   'record-prep': { active: boolean; monitorId: number };
   /** 录制准备时的鼠标（遮罩穿透了收不到）：位置（本屏局部物理坐标，不在这块屏上是 null）、按着的键、这一拍滚了多少 */
   'record-prep-pointer': { at: [number, number] | null; buttons: number; scroll: number };
+  /** 录制准备时按了 Esc（全局监听看到的）。`foreground`：按的时候遮罩是前台窗口，页面自己多半也收到了这一下 */
+  'record-prep-esc': { seq: number; foreground: boolean };
+  /** 录制准备时按了开始录制的快捷键（正在倒数就是取消）。收到要回一声，见 ipc 的 `gif.startAck` */
+  'record-prep-start': { seq: number };
+  /** 录制时摄像头没打开 / 断开了（false） */
+  'record-camera': boolean;
   /** 自己画的右键菜单：要显示的菜单项（菜单窗口收）/ 选了哪一项（要菜单的窗口收） */
-  'popmenu-items': { owner: string; items: PopItem[] };
+  'popmenu-items': { seq: number; owner: string; items: PopItem[] };
   'popmenu-select': string;
   /** 输入翻译那条输入框弹出来了（拿焦点、选中上次的字） */
   'spotlight-show': null;
+  /** 鼠标按在了浮层外面，或者切到了别的程序（Rust 的 outside.rs 报的，不看焦点） */
+  'spotlight-outside': null;
+  'clipboard-outside': null;
   /** 自己画的菜单没选就关了（点别处、Esc） */
   'popmenu-closed': null;
-  /** 贴图的鼠标穿透被（托盘菜单）取消了 */
-  'pin-click-through': boolean;
+  /** 贴图变了：缩放、不透明度、收起、鼠标穿透（只发给那张贴图；缩放途中一秒最多 20 次） */
+  'pin-state': import('./types').PinState;
   'clipboard-changed': ClipChanged;
   'clipboard-panel-show': { style: 'bottom' | 'vertical'; reserve: number };
   /** 剪贴板暂停 / 恢复记录了、顺序粘贴的队列变了 */
@@ -78,6 +90,16 @@ export interface EventMap {
   'clip-native-drag-begin': null;
   /** 系统原生拖拽卡片结束（macOS）：有没有程序收下、松手时在不在面板里 */
   'clip-native-drag-end': { accepted: boolean; inside: boolean; x: number; y: number };
+  /** 两步验证加了、改了、删了，重新拉一次 */
+  'totp-changed': null;
+  /** 往主窗口拖文件：进来 / 离开 / 松手（两步验证页认图里的二维码） */
+  'totp-drag': import('./types').TotpDrag;
+  /** 输入框旁边的验证码小条：要显示什么 / 收起 / 鼠标在第几块上（null = 不在上面）/ 点了第几块（Windows）/ 在等下一个码 */
+  'code-hint-show': import('./types').CodeHint;
+  'code-hint-hide': { token: number };
+  'code-hint-hover': { token: number; area: number | null };
+  'code-hint-press': { token: number; area: number | null };
+  'code-hint-waiting': { token: number };
   /** 多端同步的状态变了，重新拉一次 */
   'sync-changed': null;
   'update-status': UpdateStatus;
@@ -93,7 +115,10 @@ export interface EventMap {
   'ocr-batch-drag': OcrBatchDrag;
   toast: ToastPayload;
   navigate: string;
-  'translate-request': { text: string; reserve?: number; preview?: boolean; input?: boolean };
+  /** fresh：面板原来收着，这次是重新弹出；seq：第几次弹出，收起时带回去；width / height：面板本身摆成了多大 */
+  'translate-request': { text: string; width?: number; height?: number; reserve?: number; preview?: boolean; input?: boolean; fresh?: boolean; seq?: number };
+  /** 翻译面板已经淡出、马上要藏起来（第几次弹出）：把内容清掉 */
+  'translate-hidden': number;
   /** 在翻译面板外面按了鼠标；按在面板窗口上时是按下的点（相对窗口，CSS 像素），页面自己看是不是按在面板上 */
   'translate-outside': [number, number] | null;
   'translate-preview-closed': null;

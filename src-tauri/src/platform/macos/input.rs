@@ -12,6 +12,7 @@ use super::ffi;
 use super::util::{handle_pid, handle_window, on_main, own_pid};
 use super::{geometry, permissions, window_enum};
 use crate::error::{AppError, AppResult};
+use crate::platform::fields::Typed;
 use crate::platform::WindowHandle;
 
 pub fn cursor_position() -> Option<(i32, i32)> {
@@ -141,7 +142,8 @@ pub fn synthesize_scroll(
 }
 
 /// 发一个像素单位的滚轮事件。必须带滚动阶段（开始 / 进行 / 结束）：不带阶段的连续滚动事件，
-/// 新版 macOS 上网页（Safari、本程序自己的 WebView）一概不理，自动滚动会"滚不动"
+/// 新版 macOS 上网页（Safari、本程序自己的 WebView）一概不理，自动滚动会"滚不动"。
+/// 这说的是经系统发出去的（`CGEventPost`）。在自己进程里直接派给窗口的不带阶段也认，`wheel` 的平滑就是那样做的
 fn post_scroll(location: ffi::CGPoint, delta: i32, phase: i64) -> AppResult<()> {
     *LAST_SYNTH_SCROLL.lock() = Some(std::time::Instant::now());
     // SAFETY: 事件在本段内创建、发送、释放。
@@ -219,6 +221,81 @@ fn send_command(key: u16) -> AppResult<()> {
 
 pub fn send_paste() -> AppResult<()> {
     send_command(ffi::kVK_ANSI_V)
+}
+
+/// 见 `platform::fields::type_code`。用小键盘的键：主键盘上那排数字在法语之类的布局里要按着 Shift，
+/// 中文输入法开着候选框时还会拿去选字；小键盘的数字在哪都是数字。
+pub fn type_code(code: &str, still_there: &mut dyn FnMut() -> bool) -> AppResult<Typed> {
+    // 按下到松开、松开到下一个。太快的话六格那种来不及把焦点挪到下一格
+    const HOLD: Duration = Duration::from_millis(4);
+    const GAP: Duration = Duration::from_millis(11);
+    // 这里不弹系统的授权框：能走到这一步说明刚才还有权限，没了就是用户自己关的
+    if !permissions::accessibility_granted() {
+        return Err(AppError::msg("没有「辅助功能」权限，填不进去"));
+    }
+    // SAFETY: 来源在本函数内创建并释放，事件在 press_digit 里创建并释放。
+    unsafe {
+        let source = ffi::CGEventSourceCreate(ffi::kCGEventSourceStateCombinedSessionState);
+        if !source.is_null() {
+            // 同 send_command：打的这一小会儿里用户按键盘不会插进来
+            ffi::CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+                source,
+                ffi::kCGEventFilterMaskPermitLocalMouseEvents
+                    | ffi::kCGEventFilterMaskPermitSystemDefinedEvents,
+                ffi::kCGEventSuppressionStateSuppressionInterval,
+            );
+        }
+        let mut result = Ok(Typed::All);
+        for (at, digit) in code.bytes().enumerate() {
+            if !still_there() {
+                result = Ok(Typed::Stopped(at));
+                break;
+            }
+            if let Err(err) = press_digit(source, digit, HOLD) {
+                result = Err(err);
+                break;
+            }
+            std::thread::sleep(GAP);
+        }
+        if !source.is_null() {
+            ffi::CFRelease(source.cast_const());
+        }
+        result
+    }
+}
+
+unsafe fn press_digit(source: ffi::CGEventSourceRef, digit: u8, hold: Duration) -> AppResult<()> {
+    let key = digit
+        .checked_sub(b'0')
+        .and_then(|d| ffi::kVK_ANSI_Keypad.get(usize::from(d)))
+        .ok_or_else(|| AppError::msg("这个验证码的样子不对，没有填"))?;
+    // SAFETY: 两个事件都在这里创建、发送、释放；字符指针只在调用期间用。
+    unsafe {
+        let events = [true, false].map(|down| ffi::CGEventCreateKeyboardEvent(source, *key, down));
+        let ok = events.iter().all(|e| !e.is_null());
+        if ok {
+            let text = [u16::from(digit)];
+            for (i, e) in events.iter().enumerate() {
+                if i > 0 {
+                    std::thread::sleep(hold);
+                }
+                ffi::CGEventKeyboardSetUnicodeString(*e, text.len(), text.as_ptr());
+                // 不带修饰键：用户手上正按着 ⌘ 的话会变成 ⌘+数字（切标签页）
+                ffi::CGEventSetFlags(*e, 0);
+                ffi::CGEventPost(ffi::kCGSessionEventTap, *e);
+            }
+        }
+        for e in events {
+            if !e.is_null() {
+                ffi::CFRelease(e.cast_const());
+            }
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(AppError::msg("创建按键事件失败"))
+        }
+    }
 }
 
 /// 在鼠标现在的位置点一下左键（拖卡片粘贴：松手的地方先点一下，那个窗口拿到焦点、光标落到那儿）
