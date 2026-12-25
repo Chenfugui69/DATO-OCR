@@ -374,10 +374,14 @@ function toLab(c: Rgb): Rgb {
 /** 看着有多亮，0–1 */
 export const lightness = (c: Rgb) => toLab(c)[0];
 
-/** 明暗挪 `k`（0–1）。深底要多挪一点，看着才一样多 */
-export function shade(c: Rgb, k: number, up: boolean): Rgb {
+/** 挪 `k`（0–1）是亮度加减多少。深底往亮里挪，要多挪一点，看着才一样多 */
+export const liftOf = (k: number, up: boolean) => (up ? k * 1.25 : -k);
+export const shade = (c: Rgb, k: number, up: boolean) => lighten(c, liftOf(k, up));
+
+/** 亮度加 `lift`（负的变暗） */
+export function lighten(c: Rgb, lift: number): Rgb {
   const [L0, a, b] = toLab(c);
-  const L = clamp(L0 + (up ? k * 1.25 : -k), 0, 1);
+  const L = clamp(L0 + lift, 0, 1);
   const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
   const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
   const s = (L - 0.0894841775 * a - 1.291485548 * b) ** 3;
@@ -401,11 +405,15 @@ export function softShade(t: Tone, v: number, height: number): number {
 /** 「方格」的三档深浅 */
 export const cellShades = (t: Tone): [number, number, number] => (t.flat ? [0.034, 0.054, 0.076] : [0.02, 0.038, 0.058]);
 
-/** 方格一格多大（物理像素）：一行字高的条排两行，大块的一格 14 点上下 */
-export function cellSize(shortSide: number, scale: number): number {
-  const rows = Math.max(shortSide < 14 * scale ? 1 : 2, Math.round(shortSide / (14 * scale)));
-  return Math.max(2, shortSide / rows);
-}
+/** 方格一格多大（逻辑像素） */
+const CELL = 10;
+/**
+ * 方格一格多大（图上的像素）。固定的，从图的左上角排起，像一张铺在图上的网：框只是露出网的一块。按框的大小来定的话，
+ * 拖着画时框每变一个像素，每一格的大小、位置都变，整片跟着跳。代价是框边上会剩半格，马赛克本来就是这样
+ */
+export const cellSize = (scale: number) => Math.max(2, Math.round(CELL * scale));
+/** 每隔这么多格重复一遍（一千多点，看不出来）：只用算一次，画的时候整张贴。得是 3 和 2 的倍数，起伏才接得上 */
+export const CELL_PERIOD = 120;
 
 /** 整数混合 → [0, 1)。只用 32 位整数运算，两个平台、预览和导出算出来都一样 */
 function hash(seed: number, x: number, y: number): number {
@@ -415,13 +423,18 @@ function hash(seed: number, x: number, y: number): number {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-/** 第 (i, j) 格是三档里的哪一档：一小半是连成片的起伏，剩下是每格自己的随机数。和底下写了什么没有关系 */
-export function cellLevel(seed: number, i: number, j: number): 0 | 1 | 2 {
+/** 图上第 (i, j) 格是三档里的哪一档：一小半是连成片的起伏，剩下是每格自己的随机数。和底下写了什么、框在哪都没有关系 */
+export function cellLevel(seed: number, column: number, row: number): 0 | 1 | 2 {
+  const wrap = (v: number, n: number) => ((v % n) + n) % n;
+  const i = wrap(column, CELL_PERIOD);
+  const j = wrap(row, CELL_PERIOD);
   const x = Math.floor(i / 3);
   const y = Math.floor(j / 2);
+  const right = wrap(x + 1, CELL_PERIOD / 3);
+  const below = wrap(y + 1, CELL_PERIOD / 2);
   const a = smooth(i / 3 - x);
   const b = smooth(j / 2 - y);
-  const drift = (hash(seed, x, y) * (1 - a) + hash(seed, x + 1, y) * a) * (1 - b) + (hash(seed, x, y + 1) * (1 - a) + hash(seed, x + 1, y + 1) * a) * b;
+  const drift = (hash(seed, x, y) * (1 - a) + hash(seed, right, y) * a) * (1 - b) + (hash(seed, x, below) * (1 - a) + hash(seed, right, below) * a) * b;
   const n = clamp((0.35 * drift + 0.65 * hash(seed + 9, i, j) - 0.12) / 0.76, 0, 1);
   return Math.round(n * 2) as 0 | 1 | 2;
 }

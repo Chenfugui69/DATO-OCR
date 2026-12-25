@@ -24,6 +24,7 @@ import {
   type Rect,
 } from '@/views/capture/geometry';
 
+import { MaskFades } from './maskFade';
 import { DEFAULT_FILL_OPACITY, newId, type Annotation, type TextStyle, type Tool, type ToolOptions, type Watermark } from './model';
 import {
   annotationBounds,
@@ -33,10 +34,12 @@ import {
   isMask,
   LABEL_REVEAL_MS,
   maskGroups,
+  maskTurned,
   measureText,
   placeMagnifier,
   releaseVeils,
   type Backdrop,
+  type Mask,
   type PaintEnv,
 } from './render';
 import { instantiate, listTemplates } from './templates';
@@ -106,9 +109,15 @@ function nearPath(points: readonly Point[], p: Point, dist: number): boolean {
   return false;
 }
 
+/** 系统开着"减少动画"（见 lib/theme.ts、base.css）：打码换颜色直接到位。单测里没有网页，也直接到位 */
+const still = () =>
+  typeof document === 'undefined' || document.documentElement.dataset.reducedMotion === 'true' || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
 const newSeed = () => crypto.getRandomValues(new Int32Array(1))[0]!;
 
 const inRect = (r: Rect, p: Point, pad = 0) => p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad;
+
+const inside = (r: Rect, o: Rect) => r.x >= o.x && r.y >= o.y && r.x + r.width <= o.x + o.width && r.y + r.height <= o.y + o.height;
 
 /** 平移一个标注（返回新对象，不改原来的）。 */
 function translated(a: Annotation, dx: number, dy: number): Annotation {
@@ -211,6 +220,10 @@ export class AnnotationEngine {
   private anglePending = false;
   /** 打码花纹的种子：同一张图里不变（撤销、滚动、拖动都不闪），换图才换 */
   private veilSeed = newSeed();
+  /** 打码换颜色时缓着走，走到哪了 */
+  private fades = new MaskFades(still);
+  /** 和正在画的那块挨着、靠它取过颜色的打码（id）：那块挪开以后还得再看它们一次 */
+  private stirred = new Set<string>();
   /** 排在下一帧的重画：'draft' 正在画的那一笔，'committed' 已画好的那一层 */
   private pending: { raf: number; draft: boolean; committed: boolean } = { raf: 0, draft: false, committed: false };
   /** 橡皮擦正按着：拖过的标注都擦掉，整次拖动算一步撤销 */
@@ -236,6 +249,8 @@ export class AnnotationEngine {
     this.stopReveal();
     this.cancelPending();
     releaseVeils();
+    this.fades.clear();
+    this.stirred.clear();
     this.veilSeed = newSeed();
     this.lockedGroups.clear();
     this.annotations = [];
@@ -277,6 +292,7 @@ export class AnnotationEngine {
   }
 
   setBackdrop(b: Backdrop) {
+    if (b.pixels !== this.backdrop.pixels) this.fades.clear();
     this.backdrop = b;
     this.renderCommitted();
     this.renderDraft();
@@ -308,6 +324,11 @@ export class AnnotationEngine {
   undo() {
     const prev = this.history.pop();
     if (!prev) return;
+    // 退回去的打码一下子就换了地方，颜色也直接到位；旁边跟着换色的照旧缓着走
+    for (const a of prev) {
+      const now = isMask(a) && this.find(a.id);
+      if (now && JSON.stringify(annotationBounds(a)) !== JSON.stringify(annotationBounds(now))) this.fades.forget(a.id);
+    }
     this.annotations = prev;
     if (this.selected && !this.find(this.selected)) this.selected = null;
     this.renderCommitted();
@@ -466,7 +487,7 @@ export class AnnotationEngine {
     p.raf = requestAnimationFrame(() => {
       const { draft, committed } = p;
       this.cancelPending();
-      if (committed) this.renderCommitted();
+      if (committed || (draft && this.stirs())) this.renderCommitted();
       if (draft) this.renderDraft();
     });
   }
@@ -478,6 +499,12 @@ export class AnnotationEngine {
     p.raf = 0;
     p.draft = false;
     p.committed = false;
+  }
+
+  /** 草稿没有了，不用再画它。已画好的那层排着的照旧：可能正有打码在换颜色，取消了就停在半路 */
+  private dropDraftFrame() {
+    this.pending.draft = false;
+    if (!this.pending.committed) this.cancelPending();
   }
 
   /** 画完一笔。太小的（误触）丢掉。 */
@@ -499,7 +526,7 @@ export class AnnotationEngine {
       this.changed();
       return;
     }
-    this.cancelPending();
+    this.dropDraftFrame();
     this.anglePending = false;
     this.draft = null;
     this.start = null;
@@ -513,8 +540,8 @@ export class AnnotationEngine {
       (d.kind === 'magnifier' && (d.source.width < min || d.source.height < min)) ||
       ((d.kind === 'arrow' || d.kind === 'distance') && Math.hypot(d.to.x - d.from.x, d.to.y - d.from.y) < min + 1);
     if (tiny) {
-      // 拖聚光灯时草稿是画在已提交那层上的，丢掉的话要把那层重画回去
-      if (d.kind === 'spotlight') this.renderCommitted();
+      // 拖聚光灯时草稿是画在已提交那层上的，丢掉的话要把那层重画回去；挨着打码的也可能让旁边的换过颜色
+      if (d.kind === 'spotlight' || isMask(d)) this.renderCommitted();
       this.changed();
       return;
     }
@@ -535,9 +562,9 @@ export class AnnotationEngine {
 
   /** 扔掉正在画的那一笔（Esc） */
   cancelDraft() {
-    // 聚光灯的草稿是画在已提交那层上的，丢掉的话要把那层重画回去
-    const spot = this.draft?.kind === 'spotlight';
-    this.cancelPending();
+    // 聚光灯的草稿是画在已提交那层上的，丢掉的话要把那层重画回去；打码的可能让旁边的换过颜色
+    const spot = !!this.draft && (this.draft.kind === 'spotlight' || isMask(this.draft));
+    this.dropDraftFrame();
     this.draft = null;
     this.start = null;
     this.anglePending = false;
@@ -1156,6 +1183,8 @@ export class AnnotationEngine {
     const c = this.committed;
     const ctx = c?.getContext('2d');
     if (!c || !ctx) return;
+    // 现在就画，排在下一帧的那次不用了
+    this.pending.committed = false;
     const list = extra ? [...this.annotations, extra] : this.annotations;
     // 拖选区时每动一下都会走到这里（裁剪区变了）。画布和屏幕一样大，哪怕只是清空一遍，
     // 浏览器也得把整块画布重新提交给合成器；上面本来就是空的、也没有要画的，就什么都别做
@@ -1166,7 +1195,44 @@ export class AnnotationEngine {
     ctx.clearRect(0, 0, c.width, c.height);
     this.committedEmpty = empty;
     this.useImageSpace(ctx);
+    this.fades.begin(performance.now());
     this.withClip(ctx, () => this.drawAll(ctx, list, true, this.onCanvas(c)));
+    this.fades.sweep(this.draft?.id);
+    // 有打码在换颜色：接着画下一帧，走完就停
+    if (this.fades.moving) this.schedule('committed');
+  }
+
+  /** 正在画的那块打码 */
+  private get maskDraft(): Mask | null {
+    return this.draft && isMask(this.draft) ? this.draft : null;
+  }
+
+  /**
+   * 正在画的那块打码挨近、离开了已画好的：挨着的几块一起取色，那几块的颜色、角也要跟着变。等到松手才变的话，松手那一下
+   * 会跳。返回已画好的那层要不要重画
+   */
+  private stirs(): boolean {
+    const d = this.maskDraft;
+    const c = this.committed;
+    if (!d || !c || !this.annotations.some(isMask)) return false;
+    const env = this.screenEnv(this.annotations, this.onCanvas(c));
+    // 看得到的一圈有多宽，见 render.ts 的 lookOf
+    const m = 10 * this.scale;
+    const b = annotationBounds(d);
+    const around = { x: b.x - m, y: b.y - m, width: b.width + m * 2, height: b.height + m * 2 };
+    const near = new Set<string>();
+    let turned = false;
+    for (const a of env.masks) {
+      const group = env.groups.get(a.id);
+      if (a === d || !group) continue;
+      if (group.masks.includes(d) || intersect(group.area, around)) near.add(a.id);
+      else if (!this.stirred.has(a.id)) continue;
+      // 整个压在正在画的框底下的看不到，不用为它重画那一层
+      if (d.kind === 'mosaicRect' && inside(annotationBounds(a), d.rect)) continue;
+      turned ||= maskTurned(a, env);
+    }
+    this.stirred = near;
+    return turned;
   }
 
   /** 这块画布上看得到的范围（图像坐标） */
@@ -1176,7 +1242,15 @@ export class AnnotationEngine {
     return (this.clip && !this.ghostOutside && intersect(all, this.clip)) || all;
   }
 
-  private paintEnv(list: readonly Annotation[], visible: Rect, live = false): PaintEnv {
+  /** 画到屏幕上用的：正在画的那块打码也算上（已画好的要照着它换颜色），换颜色缓着走 */
+  private screenEnv(list: readonly Annotation[], visible: Rect): PaintEnv {
+    const d = this.maskDraft;
+    const env = this.paintEnv(d ? [...list, d] : list, visible);
+    return { ...env, live: !!d || !!this.transform?.moved, fades: this.fades, drafting: d };
+  }
+
+  /** 直接就是该有的颜色。导出、对照图用 */
+  private paintEnv(list: readonly Annotation[], visible: Rect): PaintEnv {
     const masks = list.filter(isMask);
     const px = this.backdrop.pixels;
     const whole = px ? { x: 0, y: 0, width: px.width, height: px.height } : visible;
@@ -1186,7 +1260,7 @@ export class AnnotationEngine {
       return rect ? [{ ...c, rect }] : [];
     });
     const frame = kept.length ? kept : [{ rect: whole }];
-    return { bg: this.backdrop, masks, groups: maskGroups(masks, this.scale), frame, visible, scale: this.scale, seed: this.veilSeed, live };
+    return { bg: this.backdrop, masks, groups: maskGroups(masks, this.scale), frame, visible, scale: this.scale, seed: this.veilSeed };
   }
 
   /**
@@ -1196,7 +1270,7 @@ export class AnnotationEngine {
   private drawAll(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, list: Annotation[], animate: boolean, visible: Rect) {
     const spots = list.filter(isSpotlight);
     if (spots.length && this.clip) drawSpotlights(ctx, spots, this.clip);
-    const env = this.paintEnv(list, visible);
+    const env = animate ? this.screenEnv(list, visible) : this.paintEnv(list, visible);
     for (const a of list) if (a.kind === 'label') drawAnnotation(ctx, a, env, animate && this.reveal ? this.revealProgress(a) : 1);
     for (const a of list) if (a.kind !== 'label') drawAnnotation(ctx, a, env);
     // 水印压在所有标注上面
@@ -1223,8 +1297,10 @@ export class AnnotationEngine {
     ctx.clearRect(x, y, Math.ceil(dirty.width * k) + 5, Math.ceil(dirty.height * k) + 5);
     this.useImageSpace(ctx);
     this.lastDraftBounds = b;
-    const env = this.paintEnv([...this.annotations, d], this.onCanvas(c), true);
+    const env = this.screenEnv(this.annotations, this.onCanvas(c));
+    this.fades.begin(performance.now());
     this.withClip(ctx, () => drawAnnotation(ctx, d, env), { x: b.x - 2, y: b.y - 2, width: b.width + 4, height: b.height + 4 });
+    if (this.fades.moving) this.schedule('draft');
   }
 
   private get visible(): Annotation[] {

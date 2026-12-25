@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { Rect } from '@/views/capture/geometry';
 
 import { rgbaSource } from './pixels';
-import { cellLevel, cellShades, cellSize, clusterBoxes, colorAt, lightness, NEUTRAL, PATCH, rimPatches, shade, softShade, strokeRects, toneOf, type MaskShape, type Tone } from './veil';
+import { CELL_PERIOD, cellLevel, cellShades, cellSize, clusterBoxes, colorAt, lightness, NEUTRAL, PATCH, rimPatches, shade, softShade, strokeRects, toneOf, type MaskShape, type Tone } from './veil';
 
 type Rgb = [number, number, number];
 const WHITE: Rgb = [255, 255, 255];
@@ -181,12 +181,12 @@ describe('明暗', () => {
     for (const level of [0, 1, 2]) expect(grid(7).filter((l) => l === level).length).toBeGreaterThan(40);
   });
 
-  it('格子大小：一行字两行格，大块一格 14 点上下', () => {
-    expect(cellSize(20, 1)).toBe(10);
-    expect(cellSize(40, 2)).toBe(20);
-    expect(cellSize(10, 1)).toBe(10);
-    expect(cellSize(560, 2)).toBe(28);
-    expect(cellSize(60, 1)).toBe(15);
+  it('格子大小是固定的，各种缩放下都是整数个像素；整张网可以一张接一张地铺', () => {
+    for (const scale of [1, 1.25, 1.5, 2]) {
+      expect(Number.isInteger(cellSize(scale))).toBe(true);
+      expect(Math.abs(cellSize(scale) / scale - cellSize(1))).toBeLessThan(0.5);
+    }
+    for (const [i, j] of [[0, 0], [7, 119], [119, 40], [-1, -5]] as const) expect(cellLevel(7, i + CELL_PERIOD, j - CELL_PERIOD)).toBe(cellLevel(7, i, j));
   });
 });
 
