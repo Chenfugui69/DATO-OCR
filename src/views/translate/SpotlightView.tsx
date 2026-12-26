@@ -17,6 +17,7 @@ import { useEscape } from '@/lib/hooks';
 
 import { TranslateBox } from './TranslateBox';
 import { useTranslateHistory } from './useTranslateHistory';
+import { windowFit, type WindowFit } from './windowFit';
 
 /** 四周给阴影留的透明边（CSS 像素），和 Rust 那边窗口宽度里算的一致 */
 const PAD = 24;
@@ -33,6 +34,7 @@ export default function SpotlightView() {
   const [query, setQuery] = useState('');
   const input = useRef<HTMLInputElement>(null);
   const panel = useRef<HTMLDivElement>(null);
+  const sizer = useRef<WindowFit | null>(null);
 
   const focusInput = useCallback(() => {
     const el = input.current;
@@ -42,6 +44,8 @@ export default function SpotlightView() {
   }, []);
   useEffect(focusInput, [focusInput]);
   useEvent('spotlight-show', () => {
+    // Rust 每次显示前都把窗口改回一条输入框高，面板还是上次那么高：马上调回去，不然译文被切掉
+    sizer.current?.refit();
     // 窗口刚显示：等一帧再拿焦点（不然偶尔落空）
     requestAnimationFrame(focusInput);
   });
@@ -73,19 +77,21 @@ export default function SpotlightView() {
   useLayoutEffect(() => {
     const el = panel.current;
     if (!el) return;
-    let last = 0;
-    const fit = () => {
-      const h = Math.ceil(el.getBoundingClientRect().height) + PAD * 2;
-      if (h === last) return;
-      last = h;
-      void getCurrentWindow()
-        .setSize(new LogicalSize(WIDTH, h))
-        .catch(() => undefined);
-    };
-    fit();
-    const ro = new ResizeObserver(fit);
+    const size = windowFit(
+      () => Math.ceil(el.getBoundingClientRect().height) + PAD * 2,
+      (h) =>
+        void getCurrentWindow()
+          .setSize(new LogicalSize(WIDTH, h))
+          .catch(() => undefined),
+    );
+    sizer.current = size;
+    size.fit();
+    const ro = new ResizeObserver(size.fit);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      sizer.current = null;
+    };
   }, []);
 
   // 译文区最多多高（超出在里面滚）：屏幕可用高度的六成

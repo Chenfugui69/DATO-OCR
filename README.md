@@ -140,7 +140,7 @@ Tauri v2 + React + TypeScript + Rust。Windows 是主平台；macOS 版已移植
 ### 环境要求
 
 - Node 20+（自带 corepack，不需要全局装 pnpm；版本锁在 `package.json` 的 `packageManager`）
-- Rust 1.82+（Windows 上用 MSVC 工具链）
+- Rust 1.93+（Windows 上用 MSVC 工具链）
 - Windows 10 2004+（`WDA_EXCLUDEFROMCAPTURE` 和 WGC 抓屏都要求这个版本）
 - 或 macOS 13+，装了 Xcode 或命令行工具。**项目别放在 exFAT / FAT 的盘上编译**，至少编译产物不能
   （原因和绕法见交接文档 9.4）
@@ -153,7 +153,7 @@ corepack pnpm fetch-ocr      # 下载识字引擎 RapidOCR-json 到 src-tauri/re
 ```
 
 `fetch-ocr` 会校验每个文件的 SHA-256；GitHub 慢的话用环境变量 `CHENOCR_OCR_URL` 指向镜像。
-**不先跑它，`tauri build` 会因为找不到资源目录而失败**，`tauri dev` 下识字会退回系统 OCR。
+**Windows 上要先跑它**：没有 `src-tauri/resources/ocr/` 这个目录，`cargo check`、`cargo test`、`tauri dev`、`tauri build` 都会失败。
 macOS 不用跑 `fetch-ocr`：识字用系统自带的 Vision，包里不带引擎。
 
 ### 日常
