@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { ensureMedia } from '@/lib/media';
+import { videoLengthOptions, videoQualityRange } from '@/lib/recordOptions';
 import type { MediaKind, Settings } from '@/lib/types';
 import { Segmented, Select, Switch } from '@/ui/controls';
 
@@ -32,7 +33,7 @@ export function RecordPage({ settings, set }: SettingsPageProps) {
         </Grid>
       </Group>
 
-      <Group id="record" title={t('settings.page.gif')}>
+      <Group id="record" title={t('settings.page.gif')} hint={t('settings.record.animationLimit')}>
         <Row title={t('settings.page.sharpness')} hint={t('settings.record.gifResolutionDesc')} search={t('settings.record.gifResolution')}>
           <Segmented
             value={rec.gifResolution}
@@ -87,12 +88,12 @@ export function RecordPage({ settings, set }: SettingsPageProps) {
           />
         </Row>
         <Row title={t('settings.page.imageQuality')} hint={t('settings.record.qualityDesc')} search={t('settings.record.quality')}>
-          <ValueSlider value={rec.quality} min={10} max={100} step={5} onChange={(v) => set((d) => void (d.record.quality = v))} />
+          <ValueSlider value={rec.quality} {...videoQualityRange} format={(v) => `${v}%`} onChange={(v) => set((d) => void (d.record.quality = v))} />
         </Row>
         <Row title={t('settings.record.maxSeconds')}>
           <Select
             value={String(rec.maxSeconds)}
-            options={[60, 180, 300, 600, 1800, 3600].map((v) => ({ value: String(v), label: t('settings.record.minutes', { count: v / 60 }) }))}
+            options={videoLengthOptions(rec.maxSeconds, (count) => t('settings.record.minutes', { count }))}
             onChange={(v) => set((d) => void (d.record.maxSeconds = Number(v)))}
           />
         </Row>

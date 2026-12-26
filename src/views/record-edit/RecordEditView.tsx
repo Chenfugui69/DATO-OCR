@@ -17,42 +17,53 @@ import { Button, Segmented, Spinner } from '@/ui/controls';
 import { confirmDialog, notify } from '@/ui/overlays';
 import { TitleBar } from '@/ui/TitleBar';
 
+import { editTime as fmt, moveTrimHandle, type TrimRange } from './timeline';
+
 import './record-edit.css';
 
 const SPEEDS = ['0.5', '1', '1.5', '2', '4'] as const;
-/** 选段最短多长 */
-const MIN_SPAN = 200;
-
-function fmt(ms: number) {
-  const s = Math.max(0, ms) / 1000;
-  const m = Math.floor(s / 60);
-  return `${String(m).padStart(2, '0')}:${(s - m * 60).toFixed(1).padStart(4, '0')}`;
-}
 
 export default function RecordEditView() {
   const { t } = useTranslation();
   const [info, setInfo] = useState<RecordEditInfo | null>(null);
-  const [range, setRange] = useState<[number, number]>([0, 0]);
+  const [range, setRange] = useState<TrimRange>([0, 0]);
   const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>('1');
   const [at, setAt] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [useThumbs, setUseThumbs] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
   const strip = useRef<HTMLDivElement>(null);
+  const at0 = useRef(0);
+  const request = useRef<symbol | null>(null);
+  const endDrag = useRef<() => void>(() => {});
 
   const load = useCallback(() => {
+    const ticket = Symbol();
+    request.current = ticket;
     record
       .editInfo()
       .then((i) => {
+        if (ticket !== request.current) return;
+        endDrag.current();
         setInfo(i);
         setRange([0, i.durationMs]);
+        at0.current = 0;
         setAt(0);
+        setSpeed('1');
+        setUseThumbs(false);
         setPlaying(false);
         setSaving(false);
       })
-      .catch(notify.error);
+      .catch((err) => { if (ticket === request.current) notify.error(err); });
   }, []);
-  useEffect(load, [load]);
+  useEffect(() => {
+    load();
+    return () => {
+      request.current = null;
+      endDrag.current();
+    };
+  }, [load]);
   useEvent('record-edit', load);
 
   const duration = info?.durationMs ?? 0;
@@ -64,10 +75,13 @@ export default function RecordEditView() {
     if (!playing || !info) return;
     let raf = 0;
     let last = performance.now();
+    let active = true;
     const v = video.current;
     if (info.format === 'mp4' && v) {
       v.playbackRate = rate;
-      void v.play().catch(() => setPlaying(false));
+      void v.play().catch(() => {
+        if (active) setUseThumbs(true);
+      });
     }
     const tick = (now: number) => {
       let next: number;
@@ -75,7 +89,7 @@ export default function RecordEditView() {
       else next = at0.current + (now - last) * rate;
       last = now;
       at0.current = next;
-      if (next >= end) {
+      if (next >= end || v?.ended) {
         setPlaying(false);
         seek(start);
         return;
@@ -85,14 +99,13 @@ export default function RecordEditView() {
     };
     raf = requestAnimationFrame(tick);
     return () => {
+      active = false;
       cancelAnimationFrame(raf);
       v?.pause();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, info, rate, end, start]);
+  }, [playing, info, rate, end, start, useThumbs]);
 
-  // GIF 播放时用的"现在"（不随渲染重置）
-  const at0 = useRef(0);
   const seek = (ms: number) => {
     const clamped = Math.min(Math.max(ms, 0), duration);
     at0.current = clamped;
@@ -104,17 +117,16 @@ export default function RecordEditView() {
     if (!playing && (at < start || at >= end - 30)) seek(start);
     setPlaying((p) => !p);
   };
-  const setIn = (ms: number) => setRange(([, e]) => [Math.min(Math.max(0, ms), e - MIN_SPAN), e]);
-  const setOut = (ms: number) => setRange(([s]) => [s, Math.max(Math.min(duration, ms), s + MIN_SPAN)]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as Element).closest('input, textarea')) return;
+      if (!info || saving || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      if (e.target instanceof Element && e.target.closest('input, textarea, [role="dialog"], [role="alertdialog"]')) return;
       if (e.key === ' ') {
         e.preventDefault();
         togglePlay();
-      } else if (e.key.toLowerCase() === 'i') setIn(at);
-      else if (e.key.toLowerCase() === 'o') setOut(at);
+      } else if (e.key.toLowerCase() === 'i') setRange(moveTrimHandle(range, 'in', at, duration));
+      else if (e.key.toLowerCase() === 'o') setRange(moveTrimHandle(range, 'out', at, duration));
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -123,30 +135,40 @@ export default function RecordEditView() {
   // 时间轴上按下：拖把手改选段，其他地方拖动 = 拖播放头
   const drag = (e: React.PointerEvent, what: 'in' | 'out' | 'head') => {
     const el = strip.current;
-    if (!el || !duration) return;
+    if (!el || !duration || saving || e.button !== 0) return;
+    endDrag.current();
+    el.setPointerCapture(e.pointerId);
     e.preventDefault();
     e.stopPropagation();
     setPlaying(false);
     const box = el.getBoundingClientRect();
-    const msAt = (x: number) => ((x - box.left) / box.width) * duration;
+    // 把手宽 12px，抓在边缘和抓在中间都从原剪辑点算位移，长录像才不会一按就跳好几秒。
+    const anchor = what === 'in' ? start : end;
+    const msAt = (x: number) => what === 'head'
+      ? ((x - box.left) / box.width) * duration
+      : anchor + ((x - e.clientX) / box.width) * duration;
     const apply = (x: number) => {
       const ms = msAt(x);
-      if (what === 'in') {
-        setIn(ms);
-        seek(Math.min(Math.max(0, ms), end - MIN_SPAN));
-      } else if (what === 'out') {
-        setOut(ms);
-        seek(Math.max(Math.min(duration, ms), start + MIN_SPAN));
-      } else seek(ms);
+      if (what === 'head') return seek(ms);
+      const next = moveTrimHandle(range, what, ms, duration);
+      setRange(next);
+      seek(next[what === 'in' ? 0 : 1]);
     };
     apply(e.clientX);
-    const move = (ev: PointerEvent) => apply(ev.clientX);
-    const up = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId === e.pointerId) apply(ev.clientX);
     };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
+    const up = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('lostpointercapture', up);
+      window.removeEventListener('blur', up);
+      if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+      endDrag.current = () => {};
+    };
+    endDrag.current = up;
+    el.addEventListener('pointermove', move);
+    el.addEventListener('lostpointercapture', up);
+    window.addEventListener('blur', up);
   };
 
   // GIF 预览：时间上不晚于播放头的最后一张缩略图
@@ -199,11 +221,12 @@ export default function RecordEditView() {
       <div className="re-preview">
         {!info ? (
           <Spinner size={20} />
-        ) : info.format === 'mp4' ? (
-          <video ref={video} src={convertFileSrc(info.path)} preload="auto" playsInline onLoadedMetadata={() => seek(start)} />
+        ) : info.format === 'mp4' && !useThumbs ? (
+          <video key={info.id} ref={video} src={convertFileSrc(info.path)} preload="metadata" playsInline onLoadedMetadata={() => seek(start)} onError={() => setUseThumbs(true)} />
         ) : (
           frame && <img src={frame.url} alt="" draggable={false} />
         )}
+        {useThumbs && <span role="status" className="re-thumb-hint">{t('recordEdit.thumbnailPreview')}</span>}
         {saving && (
           <div className="re-saving">
             <Spinner size={18} />

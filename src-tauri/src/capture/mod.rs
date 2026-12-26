@@ -1194,6 +1194,8 @@ pub fn cancel_current(app: &AppHandle) {
 #[serde(rename_all = "camelCase")]
 pub enum FinishAction {
     Copy,
+    /// 拼图按「完成」或 Enter：先在编辑窗口里排版。明确按复制、保存、贴图等仍直接输出。
+    Arrange,
     Save,
     Pin,
     Ocr,
@@ -1328,13 +1330,20 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
         };
         let pieces: Vec<imaging::CollagePiece> =
             frames.iter().map(|f| (f.rect, f.shape.as_deref())).collect();
-        let (image, at) = imaging::collage(
-            &shot.image,
-            &pieces,
-            layer.as_ref().map(|(img, at)| (img, *at)),
-            look.rgba(),
-            (f64::from(look.padding) * monitor.scale_factor).round() as u32,
-        )?;
+        let layer = layer.as_ref().map(|(img, at)| (img, *at));
+        let pad = (f64::from(look.padding) * monitor.scale_factor).round() as u32;
+        if meta.action == FinishAction::Arrange {
+            let parts = crate::editor::Collage::prepare(&shot.image, &pieces, layer, look.rgba(), pad)?;
+            end_session(app, session.id, false);
+            return crate::editor::open_collage(
+                app,
+                parts,
+                monitor,
+                session.source_app.clone(),
+                annotated,
+            );
+        }
+        let (image, at) = imaging::collage(&shot.image, &pieces, layer, look.rgba(), pad)?;
         let global = PhysicalRect::new(
             monitor.bounds.x + at.x,
             monitor.bounds.y + at.y,
@@ -1343,6 +1352,9 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
         );
         (image, global)
     } else {
+        if meta.action == FinishAction::Arrange {
+            return Err(AppError::msg("选区为空"));
+        }
         let mut image = imaging::crop_opaque(&shot.image, meta.rect)?;
         if let Some((ax, ay)) = meta.annotation_at.filter(|_| annotated) {
             imaging::composite_png(
@@ -1531,8 +1543,11 @@ pub(crate) fn perform(
             // 这里是 `finish` 自己开的线程（不在异步运行时上），可以就地等上传完
             crate::upload::upload_image_blocking(app, &image)?;
         }
-        FinishAction::Longshot | FinishAction::Gif | FinishAction::Video | FinishAction::Record => {
-        }
+        FinishAction::Arrange
+        | FinishAction::Longshot
+        | FinishAction::Gif
+        | FinishAction::Video
+        | FinishAction::Record => {}
     }
     Ok(())
 }

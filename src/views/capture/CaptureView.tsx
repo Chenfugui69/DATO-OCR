@@ -14,7 +14,7 @@ import { useTranslation } from 'react-i18next';
 
 import i18n from '@/i18n';
 import { broadcast, on } from '@/lib/events';
-import { canvasToBlob, context2d, createCanvas } from '@/lib/canvas';
+import { glassOf } from './toolbarGlass';
 import { formatColor, readableOn } from '@/lib/format';
 import { CONTENT_INTERVAL, useElementSize, useThrottled } from '@/lib/hooks';
 import { capture, gif, redact as redactIpc, reportError, system } from '@/lib/ipc';
@@ -30,7 +30,9 @@ import { canPick, handleCursor, SelectionOverlay, toolCursor } from '@/views/ann
 import { TextEditor, useEngineVersion } from '@/views/annotate/TextEditor';
 import { ACTION_ICONS, GroupBar, SubToolbar, TOOL_KEYS, Toolbar, useGroupAnchor, useToolAnchor, type ActionIcon, type ActionId, type ToolbarGroup } from '@/views/annotate/Toolbar';
 import { buildLabels, lineColors, TRANSLATION_GROUP } from '@/views/annotate/translateLayer';
-import { cancelRedact, runRedact, useRedactBusy } from '@/views/annotate/autoRedact';
+import { blockDuringRedact, cancelRedact, runRedact, useChatRedact, useRedactBusy } from '@/views/annotate/autoRedact';
+import { useRedactProfile } from '@/views/annotate/redactProfiles';
+import type { ChatLayout } from '@/views/annotate/chatRedact';
 
 import {
   HANDLES,
@@ -69,7 +71,7 @@ import { activate, activeFrame, addFrame, frameAt, inFrames, MAX_FRAMES, MIN_FRA
 import { CollageBar, MultiMask } from './CollageUI';
 import { cameraForRecord, recordKey, rightClickAction } from './recordGuard';
 import { EffectsPreview, LiveCapturable, LiveDrawRegion } from './RecordPreview';
-import { CameraFrame, Countdown, KeyHud, MoveHandle, PrepEdges, RecordHints, RecordToolbar, resetRegions, sendGlyphs, setRegion } from './RecordUI';
+import { CameraFrame, Countdown, KeyHud, MoveHandle, PrepEdges, RecordHints, RecordToolbar, recordWrites, resetRegions, sendGlyphs, setRegion } from './RecordUI';
 import { rememberSelection, SelectionPanel } from './SelectionPanel';
 import { saveTemplate } from '@/views/annotate/templates';
 import { GifUI } from './GifUI';
@@ -476,24 +478,6 @@ async function loadPixels(sessionId: number, imageId: string) {
   }
 }
 
-/**
- * 磨砂玻璃工具条的底：冻结画面缩小 8 倍、模糊、提饱和度。工具条用它当背景、按自己在屏幕上的位置对齐，
- * 看起来就是把底下的画面模糊了。遮罩窗口是透明的、画面在底下另一个原生窗口里，CSS 的 backdrop-filter
- * 够不着；以前垫系统的毛玻璃窗口，挪它要过进程，拖动时跟不上只能先撤掉。
- */
-async function glassOf(bmp: ImageBitmap): Promise<string> {
-  const w = Math.max(1, Math.round(bmp.width / 8));
-  const h = Math.max(1, Math.round(bmp.height / 8));
-  const canvas = createCanvas(w, h);
-  const ctx = context2d(canvas);
-  if (!ctx) throw new Error('no 2d context');
-  ctx.filter = 'blur(4px) saturate(1.8)';
-  // 画得比画布大一圈：模糊到边上取的还是画面，不会从四周渗进透明、发灰
-  const m = 8;
-  ctx.drawImage(bmp, -m, -m, w + m * 2, h + m * 2);
-  return URL.createObjectURL(await canvasToBlob(canvas, 'image/png'));
-}
-
 function endSession() {
   resetRegions();
   // 倒数到一半会话被收掉（截图热键、托盘菜单）：别接着数，数完会去录下一次的会话
@@ -731,14 +715,14 @@ function intentAction(intent: CaptureIntent): FinishAction {
 }
 
 async function finish(action: FinishAction | 'cancel'): Promise<boolean> {
-  const { session, selection, busy, multi } = get();
+  const { session, selection, shape, busy, multi } = get();
   if (!session) return false;
   // 取消排在"忙"前面：正在出结果（识字、导出卡住）时点工具条的取消也得能退出
   if (action === 'cancel') {
     cancel();
     return true;
   }
-  if (busy) return false;
+  if (busy || blockDuringRedact()) return false;
   if (!selection) return false;
   if ((action === 'longshot' || action === 'record') && refuseInCollage()) return false;
   if (engine.text) engine.commitText();
@@ -758,7 +742,7 @@ async function finish(action: FinishAction | 'cancel'): Promise<boolean> {
         rect: frames ? unionOf(frames) : selection,
         action,
         annotationAt: layer?.at ?? null,
-        shape: frames ? null : (get().shape?.map((q): [number, number] => [q.x, q.y]) ?? null),
+        shape: frames ? null : (shape?.map((q): [number, number] => [q.x, q.y]) ?? null),
         ...(frames && {
           frames: frames.map((f) => ({ rect: f.rect, shape: f.shape ? thinOutline(f.shape).map((q): [number, number] => [q.x, q.y]) : null })),
           collage: collageLook(),
@@ -780,7 +764,10 @@ async function finish(action: FinishAction | 'cancel'): Promise<boolean> {
 function onAction(id: ActionId) {
   const s = get().session;
   if (!s) return;
-  if (id === 'done') void finish(s.intent === 'translate' ? 'copy' : intentAction(s.intent));
+  if (id === 'done') {
+    const multi = get().multi;
+    void finish(multi && multi.frames.length > 1 ? 'arrange' : s.intent === 'translate' ? 'copy' : intentAction(s.intent));
+  }
   else if (id === 'translate') void translateInPlace();
   else if (id === 'qr') void scanCodes();
   else if (id === 'table' || id === 'formula') void recognizeStructure(id);
@@ -790,31 +777,37 @@ function onAction(id: ActionId) {
   else void finish(id === 'cancel' ? 'cancel' : id === 'save' ? 'save' : id);
 }
 
+/** 已在导出或用原图识别时，也不能反过来启动打码。 */
+const imageInUse = (s: ReturnType<typeof get>) => s.busy || s.translating || s.scanning || s.structured?.status === 'running';
+
 /**
  * 自动打码（「马赛克」的二级菜单里）：识选区里的字，手机号、邮箱、身份证号这些原地盖上打码块（和框选的是同一种标注，
  * 能单独删、拖、改，整批算一步撤销）。正在识的时候再点一下取消
  */
-async function autoRedact() {
+async function autoRedact(kinds: readonly string[], chat?: () => ChatLayout) {
   const { session, selection, multi } = get();
-  if (!session || !selection) return;
+  if (!session || !selection || imageInUse(get())) return;
   const sel = multi ? unionOf(multi.frames) : { ...selection };
   // 拼图时一块一块识，挨着的几块一起识（见 readAreas）；字不在任何一个框里的不要，盖了也看不见
   const frames = multi?.frames.map((f) => f.rect);
   const areas = multi ? readAreas(multi.frames, 8 * scale()) : [sel];
   const added = await runRedact({
     engine,
-    fetch: async () => {
+    chat,
+    fetch: async (current) => {
       const found = [];
       // 识字引擎只有一个，同时发过去也是排队
-      for (const r of areas) found.push(...(await redactIpc.captureBlocks(session.sessionId, MONITOR_ID, r)));
+      for (const r of areas) {
+        if (!current()) break;
+        found.push(...(await redactIpc.captureBlocks(session.sessionId, MONITOR_ID, r)));
+      }
       return frames ? found.filter((b) => frames.some((f) => intersect(f, b))) : found;
     },
-    // 设置窗口里刚改的勾选也算上（会话里那份是开始截图时的）
-    kinds: useSettingsStore.getState().settings?.capture.redactKinds ?? session.settings.redactKinds,
+    kinds,
     clip: sel,
     scale: scale(),
     mosaic: () => get().options.mosaic,
-    stillValid: () => get().session?.sessionId === session.sessionId && !!get().selection,
+    stillValid: () => get().session?.sessionId === session.sessionId && get().selection === selection && get().multi === multi,
   });
   // 切回框选：涂抹时点不中已有的打码块，框选时每一块都能直接点选、拖、删
   const o = get().options;
@@ -823,12 +816,10 @@ async function autoRedact() {
 
 /** 点了「录制」：先进录制准备（工具条换成录制的、下面一条录制栏），点开始才录 */
 function enterRecordPrep() {
-  if (refuseInCollage()) return;
+  if (refuseInCollage() || blockDuringRedact()) return;
   if (engine.text) engine.commitText();
   engine.select(null);
   // 译文是照着冻结的画面盖上去的，录制时底下是活的：留着会一直浮在上面、还会录进去，录制的工具条上又没有地方去掉它。
-  // 还在识字的自动打码也不等了，结果回来时画面已经变了
-  cancelRedact(true);
   engine.removeGroup(TRANSLATION_GROUP);
   set({ trLoading: null, showOriginal: false, compare: false, moveLabels: false, translatedBlocks: [] });
   set({ recordPrep: true, recordQuiet: true, tool: null, toolbarGroup: null, codes: null, structured: null, sizePanel: false, recordPanel: null });
@@ -930,7 +921,17 @@ function startRecording() {
   const st = get();
   // recordGo：已经点过、正在开始（连点两下、点完又按回车）。再来一次会报"已经在录了"，
   // 失败的那次把准备时的提示、摄像头框又放出来，正好录进开头几帧
-  if (!st.recordPrep || st.recordGo || st.countdown != null) return;
+  if (!st.session || !st.recordPrep || st.recordGo || st.countdown != null) return;
+  const sessionId = st.session.sessionId;
+  const waitForSettings = recordWrites.beforeStart();
+  const isStarting = () => get().session?.sessionId === sessionId && get().recordPrep && get().recordGo;
+  const begin = async () => {
+    const saved = await waitForSettings();
+    // 写入时可能已取消或换了一次截图。写失败也不能拿旧的声音、时长等设置开始录。
+    if (!isStarting()) return;
+    const ok = saved && await finish('record');
+    if (!ok && isStarting()) set({ recordGo: false });
+  };
   const settings = useSettingsStore.getState().settings;
   // 播放时间用的字形先给 Rust（它画进动图时用）
   if (settings?.record.progress === 'time') sendGlyphs();
@@ -938,10 +939,7 @@ function startRecording() {
     window.clearInterval(countdownTimer);
     // 选区里准备时才有的东西（格式提示、效果预览、摄像头的位置框）先撤掉、画到屏上，再开始录：一帧也别录进去
     flushSync(() => set({ countdown: null, recordPanel: null, recordGo: true }));
-    requestAnimationFrame(() =>
-      // 没开成、还在准备状态：把提示放回来（已经在录了就别动）
-      requestAnimationFrame(() => void finish('record').then((ok) => !ok && get().recordPrep && set({ recordGo: false }))),
-    );
+    requestAnimationFrame(() => requestAnimationFrame(() => void begin()));
   };
   const n = settings?.record.countdown ?? 0;
   if (n <= 0) return go();
@@ -968,7 +966,7 @@ function saveCurrentTemplate(): boolean {
 /** 识别选区里的二维码 / 条码，结果显示在选区旁边的卡片里 */
 async function scanCodes() {
   const { session, selection, scanning, multi } = get();
-  if (!session || !selection || scanning) return;
+  if (!session || !selection || scanning || blockDuringRedact()) return;
   const area = multi ? unionOf(multi.frames) : selection;
   set({ scanning: true, codes: null });
   try {
@@ -999,7 +997,7 @@ async function scanCodes() {
  */
 async function recognizeStructure(kind: 'table' | 'formula', wanted?: 'local' | 'ai') {
   const { session, selection, structured } = get();
-  if (!session || !selection || structured?.status === 'running' || refuseInCollage()) return;
+  if (!session || !selection || structured?.status === 'running' || refuseInCollage() || blockDuringRedact()) return;
   if (engine.text) engine.commitText();
   // 和原位翻译盖在同一块地方：先把译文去掉
   if (engine.hasGroup(TRANSLATION_GROUP)) {
@@ -1145,7 +1143,7 @@ const revealDelay = (y: number, sel: Rect) => Math.round(Math.min(1, Math.max(0,
  *  翻完：占位条从上往下化开，译文一行行由虚到实浮上来（TranslateLoading + engine.revealGroup）。 */
 async function translateInPlace() {
   const { session, selection, translating, multi } = get();
-  if (!session || !selection || translating) return;
+  if (!session || !selection || translating || blockDuringRedact()) return;
   // 拼图没有"原来的位置"可以盖：拼好的整张拿去识字窗口里翻（打过码的地方已经盖在图上了）
   if (multi) return void (await finish('translate'));
   if (engine.text) engine.commitText();
@@ -1672,7 +1670,7 @@ function onKeyDown(e: KeyboardEvent) {
     // 拼图时新框才画到一半：等松手
     if (st.multi && st.phase !== 'editing') return;
     if (st.phase === 'detect' && st.hover) enterEditing(st.hover);
-    if (get().selection) void finish(st.session.intent === 'translate' ? 'copy' : intentAction(st.session.intent));
+    if (get().selection) onAction('done');
     return;
   }
   if ((key === 'Delete' || key === 'Backspace') && st.phase === 'editing' && (engine.selected || st.multi)) {
@@ -2474,6 +2472,11 @@ function Toolbars({
   const multi = useOverlay((x) => x.multi);
   const collage = !!multi;
   const redacting = useRedactBusy();
+  const usingImage = useOverlay(imageInUse);
+  const session = useOverlay((x) => x.session);
+  const profile = useRedactProfile(useSettings()?.capture ?? session?.settings, session?.sessionId);
+  const chat = useChatRedact(pixelsReady ? pixels : null, profile.kinds, s, session, rect, multi);
+  useEffect(() => () => cancelRedact(true), [session, rect, multi]);
   const barRef = useRef<HTMLDivElement>(null);
   const subRef = useRef<HTMLDivElement>(null);
   const bar = useElementSize(barRef, { width: 540, height: 40 });
@@ -2596,6 +2599,7 @@ function Toolbars({
         disabledActions={disabledActions}
         activeAction={collage ? 'collage' : null}
         redacting={redacting}
+        chatHint={chat.hint}
         hotkeys={hotkeys}
         maxWidth={viewport.width}
         onDragStart={dragBar}
@@ -2603,7 +2607,7 @@ function Toolbars({
     ),
     // version：撤销栈、选中的标注变了工具条上的状态可能跟着变
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [barClass, tool, canUndo, tools, mid, order, groups, openGroup, recognize.icon, recognize.hints.length, recognize.direct, pixelsReady, translating, scanning, redacting, ocrKey, longshotKey, collage, version, viewport.width],
+    [barClass, tool, canUndo, tools, mid, order, groups, openGroup, recognize.icon, recognize.hints.length, recognize.direct, pixelsReady, translating, scanning, redacting, chat.hint, ocrKey, longshotKey, collage, version, viewport.width],
   );
   // 进出拼图时工具条要挪到屏幕底下 / 挪回选区旁边：滑过去，看得出它去了哪。别的时候跟着选区走，不能有过渡
   const wasCollage = useRef(collage);
@@ -2637,7 +2641,7 @@ function Toolbars({
           group={group}
           tool={tool}
           hidden={hidden}
-          hints={recognize.hints}
+          hints={chat.hint ? [...recognize.hints, 'mosaic'] : recognize.hints}
           disabledActions={disabledActions}
           activeAction={collage ? 'collage' : null}
           redacting={redacting}
@@ -2660,7 +2664,7 @@ function Toolbars({
             else if (picked && pickedTool) engine.applyOptions(o);
             set({ options: o });
           }}
-          redact={{ busy: redacting, disabled: !pixelsReady && !redacting, onRun: () => void autoRedact() }}
+          redact={{ ...profile, hint: chat.hint, busy: redacting, disabled: (!pixelsReady || usingImage) && !redacting, onRun: () => void autoRedact(profile.kinds, chat.read) }}
           onSaveTemplate={saveCurrentTemplate}
         />
       )}

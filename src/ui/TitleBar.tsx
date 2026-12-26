@@ -78,14 +78,19 @@ export function TitleBar({
   }, []);
 
   const win = getCurrentWindow();
+  const brand = !isMac && win.label !== 'main';
   return (
     <header className="cn-titlebar" data-tauri-drag-region>
       {leading && <div className="cn-titlebar__leading">{leading}</div>}
-      {title && (
+      {brand ? (
+        <div className="cn-wordmark" data-tauri-drag-region title={typeof title === 'string' ? title : undefined}>
+          DATO OCR
+        </div>
+      ) : title ? (
         <div className="cn-titlebar__title" data-tauri-drag-region>
           {title}
         </div>
-      )}
+      ) : null}
       <div className="cn-titlebar__spacer" data-tauri-drag-region />
       {extra && <div className="cn-titlebar__extra">{extra}</div>}
       {!isMac && (

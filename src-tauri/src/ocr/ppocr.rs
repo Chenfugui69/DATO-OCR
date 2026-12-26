@@ -91,7 +91,7 @@ pub async fn install(
     let result = async {
         for asset in [&DET, &REC] {
             let path = staging.join(asset.name);
-            latex::fetch_ranges(&client, asset.url, asset.size, &path, &progress).await?;
+            net::while_online(app, latex::fetch_ranges(&client, asset.url, asset.size, &path, &progress)).await?;
             latex::verify(&path, asset.size, asset.sha256)?;
         }
         match (latex::installed_dir(paths), latex::runtime()) {
@@ -100,7 +100,7 @@ pub async fn install(
             }
             (None, Some(Runtime::TarGz { url, size, sha256 })) => {
                 let archive = staging.join("runtime.tgz");
-                latex::fetch_ranges(&client, url, *size, &archive, &progress).await?;
+                net::while_online(app, latex::fetch_ranges(&client, url, *size, &archive, &progress)).await?;
                 latex::verify(&archive, *size, sha256)?;
                 extracting();
                 let out = staging.join(LIB);

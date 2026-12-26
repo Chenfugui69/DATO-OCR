@@ -48,6 +48,9 @@ pub async fn settings_set(app: AppHandle, mut settings: Settings) -> AppResult<S
         let _guard = SETTINGS_LOCK.lock();
         let before = st.settings();
         let next = st.update_settings(&app, settings)?;
+        if next.general.offline_mode && !before.general.offline_mode {
+            crate::net::disconnect();
+        }
         (before, next)
     };
 
@@ -95,7 +98,7 @@ pub async fn settings_set(app: AppHandle, mut settings: Settings) -> AppResult<S
         let ui = app.clone();
         std::thread::spawn(move || crate::mcp::reconfigure(&ui));
     }
-    if before.sync != next.sync {
+    if before.sync != next.sync || before.general.offline_mode != next.general.offline_mode {
         // 开关局域网、换端口、改设备名、网盘间隔…：按新设置重开（起服务、mDNS 都可能慢一点，别卡住保存）
         let ui = app.clone();
         std::thread::spawn(move || crate::sync::reconfigure(&ui));

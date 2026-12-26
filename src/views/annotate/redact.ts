@@ -1,4 +1,4 @@
-// 截图自动打码：从识字结果里找出敏感内容（手机号、邮箱、身份证号、银行卡号、IP、密钥），算出要盖马赛克的矩形。
+// 截图自动打码：从识字结果里找出敏感内容（手机号、邮箱、身份证号、银行卡号、IP、密钥、网址），算出要盖马赛克的矩形。
 //
 // 纯函数，不碰界面和引擎：输入识字出来的文字块（一行字 + 外接框，可能带逐字框），输出矩形。
 // 原则是"宁可少打也别乱打"：每一类都要过格式校验（身份证校验位、银行卡 Luhn、IP 每段 0–255），
@@ -6,10 +6,13 @@
 
 import type { Rect } from '@/views/capture/geometry';
 
-export type RedactKind = 'phone' | 'email' | 'idCard' | 'bankCard' | 'ipv4' | 'secret';
+import type { PixelSource } from './pixels';
+
+type TextKind = 'phone' | 'email' | 'idCard' | 'bankCard' | 'ipv4' | 'secret' | 'url';
+export type RedactKind = TextKind | 'avatar' | 'nickname' | 'preview' | 'message';
 
 /** 设置里的顺序，也是默认全开的那一份 */
-export const REDACT_KINDS: RedactKind[] = ['phone', 'email', 'idCard', 'bankCard', 'ipv4', 'secret'];
+export const REDACT_KINDS: RedactKind[] = ['avatar', 'nickname', 'preview', 'phone', 'email', 'idCard', 'bankCard', 'ipv4', 'secret', 'url', 'message'];
 
 /** 识字出来的一块字：整行的外接框；有逐字框时 `chars[i]` 对应 `text` 的第 i 个 UTF-16 码元 */
 export interface TextBlock {
@@ -22,7 +25,7 @@ export interface TextBlock {
 }
 
 export interface SensitiveMatch {
-  kind: RedactKind;
+  kind: TextKind;
   /** 在 text 里的范围（UTF-16 下标，左闭右开） */
   start: number;
   end: number;
@@ -143,7 +146,7 @@ function mixed(s: string): boolean {
 
 type Finder = (text: string) => SensitiveMatch[];
 
-function scan(text: string, re: RegExp, kind: RedactKind, accept: (m: RegExpExecArray, start: number, end: number) => [number, number] | null): SensitiveMatch[] {
+function scan(text: string, re: RegExp, kind: TextKind, accept: (m: RegExpExecArray, start: number, end: number) => [number, number] | null): SensitiveMatch[] {
   const out: SensitiveMatch[] = [];
   re.lastIndex = 0;
   for (let m = re.exec(text); m; m = re.exec(text)) {
@@ -167,6 +170,27 @@ const findEmail: Finder = (text) =>
     // 顶级域名后面紧跟着数字（a@b.com123）：不是一个完整的地址
     if (isAlnum(text[end])) return null;
     return [s, end];
+  });
+
+// 没写协议或 www. 时，只认常见域名后缀。左边界避开邮箱，右边界避开文件名和未写完的域名。
+// 路径、查询参数和片段一并遮住，解析完全在本地进行。
+const LINK = /(?:^|[^\w.@-])((?:https?:\/\/(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[\da-f:.]+\])|www\.(?:[a-z0-9-]+\.)+[a-z]{2,24}|(?:[a-z0-9-]+\.)+(?:com|cn|org|net|edu|gov|co|io|me|cc|ai|dev|info|xyz|hk|tw|jp|uk))(?::\d{1,5})?(?![\w@-]|\.[\w-])(?:[/?#][\w./~%?&=+#:@!$()*\u3400-\u9fff-]*)?)/gi;
+const findUrl: Finder = (text) =>
+  scan(text, LINK, 'url', (m, _start, end) => {
+    const raw = m[1]!;
+    const start = end - raw.length;
+    // 句尾的标点和外层括号留给正文，链接自身的成对括号保留。
+    const url = raw.replace(/[.!?]+$/, '');
+    end = start + url.length;
+    let extra = (url.match(/\)/g)?.length ?? 0) - (url.match(/\(/g)?.length ?? 0);
+    while (extra-- > 0 && text[end - 1] === ')') end--;
+    try {
+      const host = new URL(/^https?:/i.test(url) ? url : 'https://' + url).hostname;
+      if (host.split('.').some((part) => !part || part.startsWith('-') || part.endsWith('-'))) return null;
+      return [start, end];
+    } catch {
+      return null;
+    }
   });
 
 // 中国大陆手机号：可带 +86 / 0086 / (+86) / "86 "，号段 13–19，可用空格或连字符分成 3-4-4
@@ -260,8 +284,9 @@ const findSecret: Finder = (text) => {
   return [...prefixed, ...long];
 };
 
-const FINDERS: Record<RedactKind, Finder> = {
+const FINDERS: Record<TextKind, Finder> = {
   email: findEmail,
+  url: findUrl,
   secret: findSecret,
   idCard: findIdCard,
   bankCard: findBankCard,
@@ -270,7 +295,7 @@ const FINDERS: Record<RedactKind, Finder> = {
 };
 
 /** 重叠时谁优先（同样长时）：邮箱里的数字不单独算手机号，身份证号不当银行卡号 */
-const PRIORITY: RedactKind[] = ['email', 'secret', 'idCard', 'bankCard', 'phone', 'ipv4'];
+const PRIORITY: TextKind[] = ['email', 'url', 'secret', 'idCard', 'bankCard', 'phone', 'ipv4'];
 
 /** 一行字里的敏感内容，按位置排好，互不重叠（重叠的留长的，一样长按 PRIORITY） */
 export function findSensitive(text: string, kinds: readonly RedactKind[] = REDACT_KINDS): SensitiveMatch[] {
@@ -306,12 +331,63 @@ export function charWeight(ch: string): number {
 }
 
 export interface RectOptions {
+  /** 用于校正只有整行外框的行内网址。 */
+  pixels?: Pick<PixelSource, 'pixels' | 'width' | 'height'> | null;
   /** 左右各往外扩多少（以行高为单位），默认 0.4：横向位置是按字宽估的，中英混排时能差出半个数字，多盖一点 */
   padX?: number;
   /** 上下各往外扩多少（以行高为单位），默认 0.1 */
   padY?: number;
   /** 至少扩多少像素 */
   minPad?: number;
+}
+
+/**
+ * RapidOCR 会把链接两旁的空格吃掉。按整行字宽估算再外扩会挡住相邻正文。
+ * 只认字形之间足够宽、两边确实有字的竖向留白。找不到时保留原保护范围。
+ */
+function inlineUrlRect(b: TextBlock, m: SensitiveMatch, opts: RectOptions, fallback: Rect): Rect {
+  const src = opts.pixels;
+  if (!src || b.chars?.length || b.height < 10 || b.height > 256 || (!m.start && m.end === b.text.length)) return fallback;
+  const estimated = matchRect(b, m.start, m.end, { minPad: 0, padX: 0, padY: 0 });
+  const y = Math.max(0, Math.floor(b.y)), height = Math.min(src.height, Math.ceil(b.y + b.height)) - y;
+  if (height < 10) return fallback;
+  const snap = (edge: number, left: boolean, original: number) => {
+    const radius = Math.ceil(height * 0.52);
+    const x = Math.max(0, Math.floor(edge) - radius);
+    const width = Math.min(src.width, Math.ceil(edge) + radius) - x;
+    if (width < 5) return original;
+    const data = src.pixels({ x, y, width, height });
+    let firstInk = -1, best = 0, result = original;
+    for (let col = 0; col < width; col++) {
+      let lo = 255, hi = 0;
+      for (let row = 0; row < height; row++) {
+        const p = data[row * width + col]!;
+        const lum = ((p & 255) + 2 * ((p >>> 8) & 255) + ((p >>> 16) & 255)) / 4;
+        lo = Math.min(lo, lum);
+        hi = Math.max(hi, lum);
+      }
+      if (hi - lo < 28) continue;
+      const gap = col - firstInk - 1;
+      const middle = x + col - gap / 2;
+      if (firstInk >= 0 && gap >= Math.max(3, height * 0.17) && gap > best && Math.abs(middle - edge) <= height * 0.28) {
+        // 遮到空隙靠正文一侧，给链接首尾保留抗锯齿余量。
+        result = left ? x + firstInk + 2 : x + col - 1;
+        best = gap;
+      }
+      firstInk = col;
+    }
+    return result;
+  };
+  try {
+    const left = m.start ? snap(estimated.x, true, fallback.x) : fallback.x;
+    const right = m.end < b.text.length
+      ? snap(estimated.x + estimated.width, false, fallback.x + fallback.width)
+      : fallback.x + fallback.width;
+    if (right - left < estimated.width * 0.94) return fallback;
+    return { ...fallback, x: left, width: right - left };
+  } catch {
+    return fallback;
+  }
 }
 
 /** 命中的那一段在框里的位置：有逐字框用逐字框，没有就按字宽比例估 */
@@ -332,8 +408,8 @@ export function matchRect(block: TextBlock, start: number, end: number, opts: Re
   const total = weights.reduce((s, w) => s + w, 0) || 1;
   const before = weights.slice(0, start).reduce((s, w) => s + w, 0);
   const inside = weights.slice(start, end).reduce((s, w) => s + w, 0);
-  // 差不多是一整行的就盖整行（估算的那点偏差别让行首行尾漏出一截）
-  const whole = inside / total > 0.85;
+  // 链接或密钥再长也保留旁边的正文。只在行首或行尾剩余空白、标点时贴边。
+  const whole = inside / total > 0.85 && !/[\p{L}\p{N}]/u.test(block.text.slice(0, start) + block.text.slice(end));
   const x0 = whole ? block.x : block.x + (block.width * before) / total;
   const x1 = whole ? block.x + block.width : block.x + (block.width * (before + inside)) / total;
   const left = Math.max(block.x - padX, x0 - padX);
@@ -357,7 +433,8 @@ export function redactRegions(blocks: readonly TextBlock[], kinds: readonly Reda
   for (const b of blocks) {
     if (!b.text || b.width <= 0 || b.height <= 0) continue;
     for (const m of findSensitive(b.text, kinds)) {
-      const r = clipRect(matchRect(b, m.start, m.end, opts), opts.clip);
+      const box = matchRect(b, m.start, m.end, opts);
+      const r = clipRect(m.kind === 'url' ? inlineUrlRect(b, m, opts, box) : box, opts.clip);
       if (!r) continue;
       const x = Math.floor(r.x);
       const y = Math.floor(r.y);
@@ -370,5 +447,6 @@ export function redactRegions(blocks: readonly TextBlock[], kinds: readonly Reda
 /** 设置里存的类别（字符串）→ 认识的那几类；没给就是全开 */
 export function redactKindsOf(list: readonly string[] | null | undefined): RedactKind[] {
   if (!list) return [...REDACT_KINDS];
-  return REDACT_KINDS.filter((k) => list.includes(k));
+  const legacy = list.includes('chat');
+  return REDACT_KINDS.filter((k) => list.includes(k) || (legacy && (k === 'avatar' || k === 'nickname' || k === 'preview' || k === 'message')));
 }

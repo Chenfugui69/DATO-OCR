@@ -13,10 +13,10 @@
 import '@/views/annotate/annotate.css';
 
 import { FolderPlus, RotateCcw } from 'lucide-react';
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { DEFAULT_GROUPS, MID_ACTIONS, TAIL_ACTIONS, TOOL_ORDER, type CaptureSettings } from '@/lib/types';
+import { DEFAULT_GROUPS, DEFAULT_TOOLS, MID_ACTIONS, TAIL_ACTIONS, TOOL_ORDER, type CaptureSettings } from '@/lib/types';
 import { Button } from '@/ui/controls';
 import { popupMenu } from '@/ui/nativeMenu';
 import { promptDialog } from '@/ui/overlays';
@@ -27,7 +27,7 @@ type ListKey = 'toolbarTools' | 'toolbarActions' | 'toolbarOrder';
 const LISTS: ListKey[] = ['toolbarTools', 'toolbarActions', 'toolbarOrder'];
 /** 这两个不能藏：没有它们就完不成 / 退不出截图 */
 const ALWAYS_SHOWN = ['done', 'cancel'];
-const DEFAULTS = { toolbarTools: TOOL_ORDER as string[], toolbarActions: MID_ACTIONS, toolbarOrder: TAIL_ACTIONS as string[] };
+const DEFAULTS = { toolbarTools: DEFAULT_TOOLS, toolbarActions: MID_ACTIONS, toolbarOrder: TAIL_ACTIONS as string[] };
 const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 
 type Full = { toolbarTools: string[]; toolbarActions: string[]; toolbarOrder: string[]; toolbarHidden: string[]; toolbarGroups: ToolbarGroup[] };
@@ -158,7 +158,7 @@ function makeGhost(el: HTMLElement, r: DOMRect): HTMLElement {
   return g;
 }
 
-export function ToolbarOrder({ value, onChange }: { value: Order; onChange: (next: Order) => void }) {
+export function ToolbarOrder({ value, onChange }: { value: Order & Pick<CaptureSettings, 'toolbarStyle'>; onChange: (next: Order) => void }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<Full | null>(null);
   const [dragging, setDragging] = useState<string | null>(null);
@@ -422,14 +422,16 @@ export function ToolbarOrder({ value, onChange }: { value: Order; onChange: (nex
       : t('settings.toolbarGroups.cannotGroup');
 
   return (
-    <div ref={rootRef} className="tb-order">
-      <div ref={barRef} className="an-toolbar tb-order__bar">
-        {LISTS.map((list, gi) => (
-          <Fragment key={list}>
-            {gi > 0 && <span className="an-sep" />}
-            {order[list].map((id) => button(id, list))}
-          </Fragment>
-        ))}
+    <div ref={rootRef} className="tb-order" data-toolbar-style={value.toolbarStyle ?? 'flat'}>
+      <div className="tb-order__preview">
+        <div ref={barRef} className="an-toolbar cn-glass tb-order__bar">
+          {LISTS.map((list, gi) => (
+            <div className="tb-order__cluster" key={list}>
+              {gi > 0 && <span className="an-sep" />}
+              {order[list].map((id) => button(id, list))}
+            </div>
+          ))}
+        </div>
       </div>
       <Button
         size="sm"
@@ -438,7 +440,7 @@ export function ToolbarOrder({ value, onChange }: { value: Order; onChange: (nex
         disabled={isDefault}
         onClick={() => {
           setExpanded(null);
-          emit({ toolbarTools: [...TOOL_ORDER], toolbarActions: [...MID_ACTIONS], toolbarOrder: [...TAIL_ACTIONS], toolbarHidden: [], toolbarGroups: DEFAULT_GROUPS });
+          emit({ toolbarTools: [...DEFAULT_TOOLS], toolbarActions: [...MID_ACTIONS], toolbarOrder: [...TAIL_ACTIONS], toolbarHidden: [], toolbarGroups: DEFAULT_GROUPS });
         }}
       >
         {t('settings.capture.toolbarOrderReset')}
@@ -454,7 +456,7 @@ export function ToolbarOrder({ value, onChange }: { value: Order; onChange: (nex
             <button type="button" className="tb-order__group-name" title={t('settings.toolbarGroups.rename')} onClick={() => void rename(open.id)}>
               {groupLabel(open, t)}
             </button>
-            <div ref={groupRowRef} className="an-toolbar tb-order__bar tb-order__bar--group">
+            <div ref={groupRowRef} className="an-toolbar cn-glass tb-order__bar tb-order__bar--group">
               {open.items.map((id) => button(id, { group: open.id }))}
               {!open.items.length && <span className="tb-order__empty">{t('settings.toolbarGroups.empty')}</span>}
             </div>

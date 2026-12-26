@@ -840,6 +840,12 @@ fn copy_nv12(
     Ok(())
 }
 
+/// 短片保留原来 30 分钟的上限，长片按输入和输出中较长的时长留出两倍编码时间。
+fn export_limit(input_ms: u64, output_ms: u64) -> Duration {
+    let ms = input_ms.max(output_ms).saturating_mul(2);
+    Duration::from_millis(ms.clamp(30 * 60_000, 3 * 60 * 60_000))
+}
+
 /// 剪辑 / 混音：从 `src` 取 `[start, end)` 一段、按倍速，重新编码到 `dst`。
 ///
 /// 画面解码成 NV12、按 `encoding` 重新编码（时间除以倍速）；声音解码成 48k 立体声，`mix` 时几条混成一条，
@@ -983,9 +989,13 @@ pub fn export(
         let cut_frames = (end - start) * i64::from(RATE) / HNS;
         let mut wrote_video = false;
         let started = Instant::now();
+        let timeout = export_limit(edit.end_ms - edit.start_ms, (rescale(end) / 10_000) as u64);
+        let mut last_progress = started;
+        let mut furthest = vec![i64::MIN; done.len()];
 
         while done.iter().any(|d| !d) {
-            if started.elapsed() > Duration::from_secs(60 * 30) {
+            // 解码器反复返回空样本或同一时间戳时，不必一直等到整段的上限。
+            if started.elapsed() > timeout || last_progress.elapsed() > Duration::from_secs(120) {
                 return Err(AppError::msg("导出视频超时"));
             }
             let (mut idx, mut flags, mut ts) = (0u32, 0u32, 0i64);
@@ -1014,6 +1024,10 @@ pub fn export(
             }
             let eos = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
             if let Some(sample) = sample.as_ref().filter(|_| !done[slot]) {
+                if ts > furthest[slot] {
+                    furthest[slot] = ts;
+                    last_progress = Instant::now();
+                }
                 let dur = sample.GetSampleDuration().unwrap_or(333_333).max(1);
                 if ts >= end {
                     done[slot] = true;
@@ -1092,8 +1106,12 @@ pub fn export(
             // 声音比画面短（片段后面没声音）：补静音，有的播放器音轨一完就不往下放了
             let want = rescale(end) * i64::from(RATE) / HNS;
             if t.written < want {
-                let pad = vec![0f32; ((want - t.written) * 2) as usize];
-                t.write(&writer, &pad)?;
+                // 录一小时且声轨很早就中断时，整段静音的浮点缓冲可超过 1 GB。每次最多补一秒。
+                let pad = vec![0f32; RATE as usize * 2];
+                while t.written < want {
+                    let frames = (want - t.written).min(i64::from(RATE)) as usize;
+                    t.write(&writer, &pad[..frames * 2])?;
+                }
             }
         }
         if !wrote_video {
@@ -1108,6 +1126,14 @@ pub fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_limit_accounts_for_long_clips_but_stays_bounded() {
+        assert_eq!(export_limit(500, 500).as_secs(), 1800);
+        assert_eq!(export_limit(3_600_000, 900_000).as_secs(), 7200);
+        assert_eq!(export_limit(900_000, 3_600_000).as_secs(), 7200);
+        assert_eq!(export_limit(3_600_000, 7_200_000).as_secs(), 10800);
+    }
 
     #[test]
     fn mixer_aligns_and_waits_for_every_input() {

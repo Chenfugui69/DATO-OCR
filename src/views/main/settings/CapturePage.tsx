@@ -1,14 +1,16 @@
 // 设置 → 截图：完成后、框选、选区框、工具条、瞬间截屏、打码、拼图、上传。
 
 import { useQueryClient } from '@tanstack/react-query';
-import { FolderOpen } from 'lucide-react';
+import { Check, FolderOpen, RotateCcw } from 'lucide-react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { system } from '@/lib/ipc';
 import { accelLabel, isMac } from '@/lib/platform';
 import { Button, Segmented, Select, Switch, TextField } from '@/ui/controls';
 import { notify } from '@/ui/overlays';
-import { REDACT_KINDS, redactKindsOf } from '@/views/annotate/redact';
+import { REDACT_KINDS, type RedactKind } from '@/views/annotate/redact';
+import { CHAT_KINDS, DEFAULT_PROFILES, FIELD_KINDS, profileKinds, REDACT_LEVELS, replaceKinds } from '@/views/annotate/redactProfiles';
 
 import { CollageRows } from '../CollageRows';
 import { FrameStyleRows } from '../FrameStyleRows';
@@ -19,6 +21,52 @@ import { UploadGroup } from './UploadGroup';
 
 /** 屏幕压暗的程度怎么写（设置里存的是 0–1，滑块按百分比） */
 const dimText = (v: number, none: string) => (v > 0 ? `${v}%` : none);
+
+/** 编辑某一档不会顺便把它改成默认档。 */
+export function RedactGroup({ settings, set }: SettingsPageProps) {
+  const { t } = useTranslation();
+  const c = settings.capture;
+  const [level, edit] = useState(c.redactLevel);
+  const kinds = profileKinds(c.redactProfiles, level);
+  const save = (next: RedactKind[]) => set((d) => void (d.capture.redactProfiles[level] = next));
+  const isDefault = c.redactLevel === level;
+  const unchanged = kinds.length === DEFAULT_PROFILES[level].length && kinds.every((k) => DEFAULT_PROFILES[level].includes(k));
+  const chips = (group: RedactKind[], label: string) => (
+    <Chips
+      label={label}
+      options={group.map((k) => ({ value: k, label: t(`settings.redact.kind.${k}`), title: t(`settings.redact.example.${k}`) }))}
+      value={kinds}
+      onChange={(next) => save(replaceKinds(kinds, group, next))}
+    />
+  );
+  return (
+    <Group
+      id="capture-redact"
+      title={t('settings.redact.title')}
+      note={t('settings.redact.note')}
+      action={
+        <Button size="sm" variant="ghost" icon={RotateCcw} disabled={unchanged} onClick={() => save([...DEFAULT_PROFILES[level]])}>
+          {t('settings.redact.reset')}
+        </Button>
+      }
+    >
+      <Row title={t('settings.redact.level')} desc={t('settings.redact.default', { level: t(`settings.redact.${c.redactLevel}`) })}>
+        <Segmented value={level} options={REDACT_LEVELS.map((key) => ({ value: key, label: t(`settings.redact.${key}`) }))} onChange={edit} />
+        <Button size="sm" variant="ghost" disabled={isDefault} icon={isDefault ? Check : undefined} onClick={() => set((d) => void (d.capture.redactLevel = level))}>
+          {isDefault ? t('settings.redact.current') : t('settings.redact.makeDefault')}
+        </Button>
+      </Row>
+      <Block title={t('settings.redact.chat')} search={CHAT_KINDS.map((k) => t(`settings.redact.kind.${k}`)).join(' ')}>
+        {chips(CHAT_KINDS, t('settings.redact.chat'))}
+      </Block>
+      <Block title={t('settings.redact.fields')} hint={t('settings.redact.fieldsHint')}
+        search={[t('settings.page.redact'), t('settings.page.redactKinds'), ...REDACT_KINDS.map((k) => t(`settings.redact.kind.${k}`))].join(' ')}>
+        {chips(FIELD_KINDS, t('settings.redact.fields'))}
+        {!kinds.length && <span className="set-row__desc">{t('redact.noKinds')}</span>}
+      </Block>
+    </Group>
+  );
+}
 
 export function CapturePage({ settings, set }: SettingsPageProps) {
   const { t } = useTranslation();
@@ -202,16 +250,7 @@ export function CapturePage({ settings, set }: SettingsPageProps) {
         )}
       </Group>
 
-      <Group id="capture-redact" title={t('settings.page.redact')}>
-        <Block title={t('settings.page.redactKinds')} hint={t('settings.redact.note')} search={`${t('settings.redact.title')} ${REDACT_KINDS.map((k) => t(`settings.redact.kind.${k}`)).join(' ')}`}>
-          <Chips
-            label={t('settings.page.redactKinds')}
-            options={REDACT_KINDS.map((k) => ({ value: k, label: t(`settings.redact.kind.${k}`), title: t(`settings.redact.example.${k}`) }))}
-            value={redactKindsOf(c.redactKinds)}
-            onChange={(kinds) => set((d) => void (d.capture.redactKinds = kinds))}
-          />
-        </Block>
-      </Group>
+      <RedactGroup settings={settings} set={set} />
 
       <Group id="capture-merge" title={t('settings.page.collage')}>
         <CollageRows value={c.collage} onChange={(patch) => set((d) => void Object.assign(d.capture.collage, patch))} />

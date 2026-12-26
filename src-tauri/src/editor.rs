@@ -1,4 +1,4 @@
-//! 图片编辑窗口：长截图完成后、或从截图库里打开一张图时用（规格 03 §7）。
+//! 图片编辑窗口：拼图、长截图完成后、或从截图库里打开一张图时用（规格 03 §7）。
 //!
 //! 复用截图遮罩里那套标注工具，但工具条固定在窗口底部，图片可滚动查看。
 
@@ -10,10 +10,13 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{AppError, AppResult};
-use crate::platform::ClipboardPayload;
+use crate::platform::{ClipboardPayload, MonitorInfo};
 use crate::state::state;
 use crate::totp::guard::{confirm_send, has_secret};
 use crate::{capture, events, imaging, ocr, pin, platform, wm};
+
+mod collage;
+pub use collage::Collage;
 
 pub const WINDOW: &str = "editor";
 
@@ -25,9 +28,20 @@ pub struct EditorDoc {
     pub width: u32,
     pub height: u32,
     pub screenshot_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collage: Option<Collage>,
+    /// 截图点「完成」过来的拼图，在结束排版（以及可选的后续标注）后再按截图设置复制、保存、入库。
+    #[serde(skip)]
+    capture: Option<CollageSource>,
     /// 截图时屏幕的缩放，复制、保存时写进图里（不知道就是 1）
     #[serde(skip)]
     pub scale: f64,
+}
+
+#[derive(Clone, Debug)]
+struct CollageSource {
+    app: Option<String>,
+    annotated: bool,
 }
 
 static CURRENT: Mutex<Option<EditorDoc>> = Mutex::new(None);
@@ -47,7 +61,11 @@ pub fn rescue(app: &AppHandle) {
     if !st.settings.read().capture.save_to_library {
         return;
     }
-    let Some(image) = st.images.get(&doc.image_id) else {
+    let image = match &doc.collage {
+        Some(parts) => parts.render(&parts.original()).ok().map(Arc::new),
+        None => st.images.get(&doc.image_id),
+    };
+    let Some(image) = image else {
         return;
     };
     match crate::library::add(app, &image, "normal", None, false, doc.scale) {
@@ -83,36 +101,80 @@ pub fn open_shared(
     screenshot_id: Option<i64>,
     scale: f64,
 ) -> AppResult<String> {
-    let st = state(app);
+    let (w, h) = image.dimensions();
+    let doc = document(w, h, scale, screenshot_id);
+    show(app, doc, Some(image), None)
+}
+
+pub fn open_collage(
+    app: &AppHandle,
+    collage: Collage,
+    monitor: MonitorInfo,
+    source_app: Option<String>,
+    annotated: bool,
+) -> AppResult<()> {
+    let (w, h) = collage.size()?;
+    let mut doc = document(w, h, monitor.scale_factor, None);
+    doc.collage = Some(collage);
+    doc.capture = Some(CollageSource {
+        app: source_app,
+        annotated,
+    });
+    show(app, doc, None, Some(monitor)).map(drop)
+}
+
+fn document(width: u32, height: u32, scale: f64, screenshot_id: Option<i64>) -> EditorDoc {
     let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
     let image_id = format!("editor-{id}");
-    let (w, h) = image.dimensions();
-    st.images.remove_prefix("editor-");
-    st.images.put(image_id.clone(), image);
-    let doc = EditorDoc {
+    EditorDoc {
         id,
         image_id,
-        width: w,
-        height: h,
+        width,
+        height,
         screenshot_id,
         scale,
-    };
-    *CURRENT.lock() = Some(doc.clone());
+        collage: None,
+        capture: None,
+    }
+}
+
+fn show(
+    app: &AppHandle,
+    doc: EditorDoc,
+    image: Option<Arc<RgbaImage>>,
+    captured_on: Option<MonitorInfo>,
+) -> AppResult<String> {
+    let st = state(app);
+    {
+        let mut current = CURRENT.lock();
+        st.images.remove_prefix("editor-");
+        if let Some(image) = image {
+            st.images.put(doc.image_id.clone(), image);
+        }
+        if let Some(collage) = &doc.collage {
+            for piece in &collage.pieces {
+                st.images.put(piece.image_id.clone(), piece.image.clone());
+            }
+        }
+        *current = Some(doc.clone());
+    }
+    let (w, h) = (doc.width, doc.height);
     let doc_id = doc.id.clone();
 
     let ui_app = app.clone();
     app.run_on_main_thread(move || {
         let window = match ui_app.get_webview_window(WINDOW) {
             Some(w) => w,
-            None => match crate::webview_env::check(wm::framed_builder(&ui_app, WINDOW)
-                .title(crate::i18n::localize("编辑图片 - DATO OCR"))
-                .resizable(true)
-                .transparent(true)
-                .shadow(true)
-                .min_inner_size(640.0, 420.0)
-                .inner_size(960.0, 720.0)
-                .build())
-            {
+            None => match crate::webview_env::check(
+                wm::framed_builder(&ui_app, WINDOW)
+                    .title(crate::i18n::localize("编辑图片 - DATO OCR"))
+                    .resizable(true)
+                    .transparent(true)
+                    .shadow(true)
+                    .min_inner_size(640.0, 420.0)
+                    .inner_size(960.0, 720.0)
+                    .build(),
+            ) {
                 Ok(w) => {
                     wm::apply_window_effects(&ui_app, &w);
                     w
@@ -123,7 +185,8 @@ pub fn open_shared(
                 }
             },
         };
-        if let Some(monitor) = wm::monitor_under_cursor() {
+        // 拼图优先用刚才框选时那块屏，避免按 Enter 后鼠标已经挪到别处。
+        if let Some(monitor) = captured_on.or_else(wm::monitor_under_cursor) {
             let s = monitor.scale_factor.max(0.5);
             let max_w = f64::from(monitor.work_area.width) / s * 0.8;
             let max_h = f64::from(monitor.work_area.height) / s * 0.88;
@@ -150,6 +213,8 @@ pub enum EditorAction {
     Ocr,
     Translate,
     Ai,
+    /// 在同一个编辑窗口里把拼图作为标注的底图。
+    Annotate,
     /// 传到图床，链接写进剪贴板
     Upload,
 }
@@ -161,6 +226,8 @@ pub struct EditorFinish {
     pub action: EditorAction,
     /// 标注层 PNG 左上角（图片像素坐标）
     pub annotation_at: Option<(i32, i32)>,
+    #[serde(default)]
+    pub placements: Option<Vec<collage::Placement>>,
 }
 
 pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> AppResult<()> {
@@ -168,16 +235,62 @@ pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> A
         .filter(|d| d.id == meta.doc_id)
         .ok_or_else(|| AppError::msg("图片已关闭"))?;
     let st = state(app);
-    let base = st
-        .images
-        .get(&doc.image_id)
-        .ok_or_else(|| AppError::msg("图片已释放"))?;
-    let mut image = (*base).clone();
+    let mut image = if let Some(parts) = &doc.collage {
+        let order = meta
+            .placements
+            .as_deref()
+            .ok_or_else(|| AppError::msg("选区为空"))?;
+        parts.render(order)?
+    } else {
+        let base = st
+            .images
+            .get(&doc.image_id)
+            .ok_or_else(|| AppError::msg("图片已释放"))?;
+        (*base).clone()
+    };
     if let Some((x, y)) = meta.annotation_at.filter(|_| !annotation_png.is_empty()) {
         imaging::composite_png(&mut image, &annotation_png, i64::from(x), i64::from(y))?;
     }
+    // 尚未确认排版时不产生任何历史。合并后继续标注也沿用原先的截图完成策略，
+    // 包括「复制并保存」、二维码保护、截图库开关，避免把带空隙的初稿存进图库。
+    if let Some(source) = &doc.capture {
+        let action = match meta.action {
+            EditorAction::Copy => Some(capture::FinishAction::Copy),
+            EditorAction::Save => Some(capture::FinishAction::Save),
+            _ => None,
+        };
+        if let Some(action) = action {
+            let secret = has_secret(&image);
+            let rect = platform::PhysicalRect::new(0, 0, image.width(), image.height());
+            return capture::perform(
+                app,
+                action,
+                Arc::new(image),
+                rect,
+                doc.scale,
+                source.app.clone(),
+                source.annotated || meta.annotation_at.is_some(),
+                Some(secret),
+            );
+        }
+    }
     let settings = capture::settings_for(&st.settings.read().capture, &image);
     match meta.action {
+        EditorAction::Annotate => {
+            let next = {
+                let mut current = CURRENT.lock();
+                let current = current
+                    .as_mut()
+                    .filter(|d| d.id == meta.doc_id && d.collage.is_some())
+                    .ok_or_else(|| AppError::msg("图片已关闭"))?;
+                current.collage = None;
+                (current.width, current.height) = image.dimensions();
+                st.images.put(current.image_id.clone(), Arc::new(image));
+                st.images.remove_prefix("editor-part-");
+                current.clone()
+            };
+            app.emit_to(WINDOW, events::EDITOR_OPEN, &next)?;
+        }
         EditorAction::Copy => {
             if image.height() > 8000 {
                 // 超大图很多程序粘贴不了，提示一下但照样复制
@@ -241,8 +354,11 @@ pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> A
 }
 
 pub fn close(app: &AppHandle) {
-    if let Some(doc) = CURRENT.lock().take() {
-        state(app).images.remove(&doc.image_id);
+    {
+        let mut current = CURRENT.lock();
+        if current.take().is_some() {
+            state(app).images.remove_prefix("editor-");
+        }
     }
     if let Some(w) = app.get_webview_window(WINDOW) {
         let _ = w.hide();

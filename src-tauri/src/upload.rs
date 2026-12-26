@@ -258,6 +258,10 @@ async fn read_limited(mut resp: reqwest::Response) -> AppResult<String> {
 
 /// 用当前设置上传一个文件，返回链接。`file_name` 要带扩展名
 pub async fn upload(app: &AppHandle, data: Vec<u8>, file_name: &str, mime: &str) -> AppResult<String> {
+    net::while_online(app, upload_online(app, data, file_name, mime)).await
+}
+
+async fn upload_online(app: &AppHandle, data: Vec<u8>, file_name: &str, mime: &str) -> AppResult<String> {
     // 上传中：界面出问题要自动重启时等它传完（见 `webview_env`）
     let _work = crate::webview_env::working(crate::webview_env::Work::Upload);
     let st = state(app);

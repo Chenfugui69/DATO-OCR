@@ -12,7 +12,7 @@ import { clipboard, ocr } from '@/lib/ipc';
 import { assetUrl } from '@/lib/platform';
 import { notify } from '@/ui/overlays';
 
-import { isGifItem } from './ClipCard';
+import { isFilePicture } from './filePicture';
 import { ZoomImage } from './ZoomImage';
 import './preview.css';
 
@@ -56,7 +56,7 @@ export default function PreviewView() {
   }, [close]);
 
   const d = item.data;
-  const src = d ? assetUrl(d.type === 'image' ? d.filePath : isGifItem(d) ? d.thumbPath : null) : undefined;
+  const src = d ? assetUrl(d.type === 'image' ? d.filePath : isFilePicture(d) ? d.thumbPath : null) : undefined;
   return (
     <div className="qv">
       <header className="qv__bar" data-tauri-drag-region>

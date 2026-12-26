@@ -159,18 +159,25 @@ pub fn info() -> AppResult<EditInfo> {
     })
 }
 
+/// 拿走待剪素材前先检查范围。极短的录制可以保留整段，不能把反向、越界的剪辑交给编码器。
+fn valid_edit(edit: VideoEdit, duration: u64) -> bool {
+    edit.start_ms < edit.end_ms
+        && edit.end_ms <= duration
+        && edit.end_ms - edit.start_ms >= duration.min(200)
+        && (0.25..=4.0).contains(&edit.speed)
+}
+
 /// 按剪辑保存（`edit` 为 None = 原样）。阻塞，调用方放在后台线程
 pub fn save(app: &AppHandle, id: u64, edit: Option<VideoEdit>) -> AppResult<()> {
     let _work = crate::webview_env::working(crate::webview_env::Work::Encode);
     let p = {
         let mut guard = PENDING.lock();
-        match guard.take() {
-            Some(p) if p.id == id => p,
-            other => {
-                *guard = other;
-                return Err(AppError::msg("这段录制已经处理过了"));
-            }
+        let already_handled = || AppError::msg("这段录制已经处理过了");
+        let pending = guard.as_ref().filter(|p| p.id == id).ok_or_else(already_handled)?;
+        if edit.is_some_and(|e| !valid_edit(e, pending.stats.duration_ms)) {
+            return Err(AppError::msg("剪辑范围或速度无效，请重新选择"));
         }
+        guard.take().ok_or_else(already_handled)?
     };
     close_window(app);
     finalize(app, &p.tmp, p.format, &p.stats, edit);
@@ -196,6 +203,10 @@ pub fn discard(app: &AppHandle, id: u64) {
 fn close_window(app: &AppHandle) {
     let ui = app.clone();
     let _ = app.run_on_main_thread(move || {
+        // 保存上一段时排队的关闭动作，不要把刚到的下一段一起关掉。
+        if has_pending() {
+            return;
+        }
         if let Some(w) = ui.get_webview_window(WINDOW) {
             let _ = w.destroy();
         }
@@ -215,7 +226,7 @@ pub fn finalize(
     let _work = crate::webview_env::working(crate::webview_env::Work::Encode);
     // 剪辑范围是整段、1 倍速：当成没剪
     let edit = edit.filter(|e| {
-        e.start_ms > 0 || e.end_ms + 50 < stats.duration_ms || (e.speed - 1.0).abs() > 0.001
+        e.start_ms > 0 || e.end_ms < stats.duration_ms || (e.speed - 1.0).abs() > 0.001
     });
     let rec = state(app).settings.read().record.clone();
     let mix = !rec.separate_audio_tracks;
@@ -243,7 +254,7 @@ pub fn finalize(
     ));
     if edit.start_ms > 0
         || (edit.speed - 1.0).abs() > 0.001
-        || edit.end_ms + 50 < stats.duration_ms
+        || edit.end_ms < stats.duration_ms
         || format == RecordFormat::Mp4
     {
         wm::toast(app, "info", "正在导出…");
@@ -301,4 +312,22 @@ fn report(app: &AppHandle, result: AppResult<()>, format: RecordFormat) -> bool 
         wm::toast(app, "error", format!("保存失败：{err}"));
     }
     result.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_trim_before_taking_the_pending_recording() {
+        let valid = |start_ms, end_ms, speed, duration| {
+            valid_edit(VideoEdit { start_ms, end_ms, speed }, duration)
+        };
+        assert!(valid(0, 95, 1.0, 95));
+        assert!(valid(3_599_800, 3_600_000, 2.0, 3_600_000));
+        assert!(!valid(0, 199, 1.0, 500));
+        assert!(!valid(300, 100, 1.0, 500));
+        assert!(!valid(200, u64::MAX, 1.0, 500));
+        assert!(!valid(0, 500, f64::NAN, 500));
+    }
 }

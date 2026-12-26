@@ -38,6 +38,16 @@ html[data-view='recedit'] body {
 .re-preview video {
   background: #000;
 }
+.re-thumb-hint {
+  position: absolute;
+  bottom: 8px;
+  max-width: calc(100% - 24px);
+  padding: 4px 10px;
+  border-radius: var(--cn-radius-control);
+  color: var(--cn-label);
+  background: var(--cn-bg-base);
+  font: var(--cn-text-footnote);
+}
 .re-saving {
   position: absolute;
   inset: 0;
@@ -55,6 +65,7 @@ html[data-view='recedit'] body {
 }
 .re-strip {
   position: relative;
+  touch-action: none;
   height: 56px;
   border-radius: 6px;
   overflow: visible;

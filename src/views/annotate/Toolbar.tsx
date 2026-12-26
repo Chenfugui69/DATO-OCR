@@ -41,6 +41,7 @@ import { useTranslation } from 'react-i18next';
 
 import { keyLabel } from '@/lib/platform';
 import { PRESET_BLUE } from '@/lib/presetColors';
+import { DEFAULT_TOOLS, TOOL_ORDER as TOOLS } from '@/lib/types';
 import { Tooltip } from '@/ui/overlays';
 
 import {
@@ -63,6 +64,7 @@ import {
   type Tool,
   type ToolOptions,
 } from './model';
+import { profileKinds, REDACT_LEVELS, type useRedactProfile } from './redactProfiles';
 import { deleteTemplate, listTemplates, type AnnotationTemplate } from './templates';
 
 /** `undo` 放进哪一组，撤销按钮就排在那一组里；哪组都没有就单独排在绘制工具后面 */
@@ -185,7 +187,6 @@ export const TOOL_KEYS: Record<Tool, string> = {
   template: 'S',
   eraser: 'E',
 };
-const TOOLS: Tool[] = ['rect', 'ellipse', 'arrow', 'pen', 'highlight', 'counter', 'mosaic', 'text', 'measure', 'watermark', 'template', 'eraser'];
 
 export const ACTION_ICONS: Record<ActionId, ActionIcon> = {
   ocr: ScanText,
@@ -308,6 +309,8 @@ export interface ToolbarProps {
   activeAction?: ActionId | null;
   /** 自动打码正在识字：马赛克按钮（或者装着它的组）转圈 */
   redacting?: boolean;
+  /** 选区里有聊天窗口或气泡。 */
+  chatHint?: boolean;
   /** 能对现在这个选区起作用的全局快捷键（显示用的写法）。没有的就不写，别提示一个按了没反应的键 */
   hotkeys?: Partial<Record<ActionId, string>>;
   /** 设置里藏起来的按钮 */
@@ -373,6 +376,7 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
     disabledActions,
     activeAction,
     redacting,
+    chatHint,
     hotkeys,
     hidden,
     groups,
@@ -426,7 +430,7 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
         active={openGroup === g.id || !!current}
         groupId={g.id}
         members={g.items}
-        hint={groupHints?.[g.id]}
+        hint={groupHints?.[g.id] || (chatHint && g.items.includes('mosaic') && shown('mosaic'))}
         busy={redacting && g.items.includes('mosaic')}
         onClick={
           direct
@@ -457,24 +461,25 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
           <GripVertical size={14} strokeWidth={2} />
         </span>
       )}
-      {((tools?.length ? tools : TOOLS) as string[]).filter(shown).map((entry) => {
+      {(tools?.length ? tools : groups?.some((g) => g.id === 'markers') ? DEFAULT_TOOLS : TOOLS).filter(shown).map((entry) => {
         if (entry.startsWith(GROUP_PREFIX)) return groupButton(entry);
         const id = entry as Tool;
         return (
           <ToolButton
             key={id}
             icon={TOOL_ICONS[id]}
-            label={t(`tools.${id}`)}
+            label={id === 'mosaic' && chatHint ? t('tools.mosaicChatHint') : t(`tools.${id}`)}
             shortcut={TOOL_KEYS[id]}
             active={tool === id}
             disabled={disabledTools?.[id]}
+            hint={chatHint && id === 'mosaic'}
             busy={redacting && id === 'mosaic'}
             toolId={id}
             onClick={() => onTool(tool === id ? null : id)}
           />
         );
       })}
-      {!actions.some((g) => g.includes('undo')) && (
+      {shown('undo') && !actions.some((g) => g.includes('undo')) && (
         <>
           <Sep />
           <ToolButton icon={Undo2} label={t('tools.undo')} shortcut="Ctrl+Z" disabled={!canUndo} onClick={onUndo} />
@@ -829,7 +834,7 @@ export const SubToolbar = forwardRef<
     /** 模板工具：把当前的标注存成模板，返回是否存成了 */
     onSaveTemplate?: () => boolean;
     /** 自动打码：正在找时 `onRun` 是取消 */
-    redact?: { busy: boolean; disabled: boolean; onRun: () => void };
+    redact?: ReturnType<typeof useRedactProfile> & { hint: boolean; busy: boolean; disabled: boolean; onRun: () => void };
     /** 画笔、涂抹怎么用滚轮调粗细：直接滚，还是要按着 ⌥ / Alt（图能滚动时，滚轮留给滚图） */
     sizeWheel?: 'plain' | 'alt';
     style?: React.CSSProperties;
@@ -1051,18 +1056,51 @@ export const SubToolbar = forwardRef<
                 {t('tools.mosaicBrush')}
               </span>
             </Choice>
-            {/* 自动打码是动作不是选项：点了就去识字，正在找时再点一下取消 */}
-            {redact && (
-              <Tooltip content={t('tools.mosaicAutoHint')} side="top">
-                <button type="button" className="an-choice" disabled={redact.disabled} aria-busy={redact.busy || undefined} onClick={redact.onRun}>
-                  <span className="an-choice__row">
-                    {redact.busy ? <LoaderCircle className="an-spin" size={14} strokeWidth={1.5} /> : <RedactIcon size={14} strokeWidth={2} />}
-                    {redact.busy ? t('tools.mosaicAutoBusy') : t('tools.mosaicAuto')}
-                  </span>
-                </button>
-              </Tooltip>
-            )}
           </div>
+          {redact && (
+            <>
+              <Sep />
+              <div className="an-group">
+                <Tooltip content={t('tools.mosaicAutoHint')} side="top">
+                  <button
+                    type="button"
+                    className="an-choice an-auto-redact"
+                    data-available={redact.hint || undefined}
+                    disabled={redact.disabled}
+                    aria-busy={redact.busy || undefined}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={redact.onRun}
+                  >
+                    <span className="an-choice__row">
+                      {redact.busy ? <LoaderCircle className="an-spin" size={14} strokeWidth={1.5} /> : <RedactIcon size={14} strokeWidth={2} />}
+                      {redact.busy ? t('tools.mosaicAutoBusy') : t('tools.mosaicAuto')}
+                    </span>
+                  </button>
+                </Tooltip>
+                <div className="an-levels" role="group" aria-label={t('settings.redact.level')}>
+                  {REDACT_LEVELS.map((level) => {
+                    const kinds = profileKinds(redact.profiles, level);
+                    const label = t(`settings.redact.${level}`);
+                    const list = kinds.map((k) => t(`settings.redact.kind.${k}`)).join(' · ') || t('redact.noKinds');
+                    return (
+                      <Tooltip key={level} side="top" content={list}>
+                        <button
+                          type="button"
+                          className="an-choice"
+                          aria-pressed={redact.level === level}
+                          disabled={redact.busy}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => redact.onLevel(level)}
+                        >
+                          {label}
+                        </button>
+                      </Tooltip>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
           <Sep />
           <div className="an-group">
             {modes.map(([mode, label, tip]) => (

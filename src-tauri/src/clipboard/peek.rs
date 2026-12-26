@@ -85,7 +85,12 @@ pub fn show(app: &AppHandle, item: &ClipItem, card: CardRect) -> AppResult<()> {
     let (max, text) = ((MAX.0 * zoom, MAX.1 * zoom), (TEXT.0 * zoom, TEXT.1 * zoom));
     // 窗口大小：图片按比例放进 max 里，别的固定大小。小图也放大到 max 那么大（不放大的话 240×319 这种小图
     // 预览出来和卡片里一样大，按 Shift 等于白看），只是最多放大到原图的 UPSCALE 倍，再大就糊了
-    let (lw, lh) = match (item.kind.as_str(), item.width, item.height) {
+    let kind = if item.kind == "files" && item.thumb_path.is_some() && !item.concealed {
+        "image"
+    } else {
+        item.kind.as_str()
+    };
+    let (lw, lh) = match (kind, item.width, item.height) {
         ("image", Some(w), Some(h)) if w > 0 && h > 0 => {
             let (w, h) = (w as f64 / s, h as f64 / s);
             let k = (max.0 / w).min(max.1 / h).min(UPSCALE);

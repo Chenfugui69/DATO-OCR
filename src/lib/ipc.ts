@@ -221,7 +221,12 @@ export const popmenu = {
 
 export const editor = {
   current: () => call<EditorDoc | null>('editor_current'),
-  finish: (meta: { docId: string; action: EditorAction; annotationAt: [number, number] | null }, png: Uint8Array) =>
+  finish: (meta: {
+    docId: string;
+    action: EditorAction;
+    annotationAt: [number, number] | null;
+    placements?: { index: number; x: number; y: number }[];
+  }, png: Uint8Array) =>
     callRaw<void>('editor_finish', meta, png),
   close: () => call<void>('editor_close'),
   openShot: (id: number) => call<void>('editor_open_shot', { id }),
@@ -232,8 +237,8 @@ export const editor = {
 export const clipboard = {
   /** 把一条图片记录贴到屏幕上 */
   pinImage: (id: number) => call<void>('clipboard_pin_image', { id }),
-  /** GIF 卡片预览：数据目录里那份副本的相对路径（早先的记录现在补一份） */
-  gifPreview: (id: number) => call<string | null>('clipboard_gif_preview', { id }),
+  /** 单张图片文件的预览，返回数据目录相对路径。沿用旧版 GIF 的命令。 */
+  filePreview: (id: number) => call<string | null>('clipboard_gif_preview', { id }),
   /** 来源应用图标的主色：{图标路径: '#rrggbb'}，算不出的没有 */
   iconColors: (icons: string[]) => call<Record<string, string>>('clipboard_icon_colors', { icons }),
   /** 文件卡片的大图标（系统给这个文件的图标），取不到是 null */

@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next';
 import { useEvent } from '@/lib/events';
 import { ocr } from '@/lib/ipc';
 import { isMac } from '@/lib/platform';
+import { useSettings } from '@/lib/settings';
 import type { EngineStatus, PaddleDownload } from '@/lib/types';
 import { Button, Segmented, Select, Switch } from '@/ui/controls';
 import { notify } from '@/ui/overlays';
@@ -170,6 +171,7 @@ function EngineRow({
     setLive(p);
     if (!p.stage) void qc.invalidateQueries({ queryKey: ['app-info'] });
   });
+  const offline = useSettings()?.general.offlineMode;
   const now = live ?? download;
   const busy = !!now?.stage;
   // 状态还没查回来：先占一行的位置，不然说明出来时这一行变高
@@ -177,6 +179,7 @@ function EngineRow({
   if (unsupported) desc = unsupported;
   else if (now?.stage === 'downloading') desc = t('settings.ocr.paddleDownloading', { percent: Math.round((now.progress ?? 0) * 100) });
   else if (now?.stage === 'extracting') desc = t('settings.ocr.paddleExtracting');
+  else if (offline && !installed) desc = t('settings.general.offline');
   else if (now?.error) desc = <span className="set-row__error">{t('settings.ocr.paddleFailed', { error: now.error })}</span>;
   else if (installed) desc = installedText;
   return (
@@ -193,7 +196,7 @@ function EngineRow({
           {t('settings.ocr.remove')}
         </Button>
       ) : (
-        <Button size="sm" loading={busy} disabled={!brief || !!unsupported || busy} onClick={() => void onInstall().catch(() => undefined)}>
+        <Button size="sm" loading={busy} disabled={!brief || !!unsupported || !!offline || busy} onClick={() => void onInstall().catch(notify.error)}>
           {t('settings.ocr.download')}
         </Button>
       )}

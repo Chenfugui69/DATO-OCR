@@ -107,6 +107,9 @@ function PanelGroup({ settings, set }: SettingsPageProps) {
           <Switch checked={cb.panelBlur} onChange={(v) => set((d) => void (d.clipboard.panelBlur = v))} />
         </Row>
       </Grid>
+      <Row title={t('clip.pasteFilesIndividually')} desc={t('clip.pasteFilesIndividuallyDesc')}>
+        <Switch checked={cb.pasteFilesIndividually} onChange={(v) => set((d) => void (d.clipboard.pasteFilesIndividually = v))} />
+      </Row>
       <Row title={t('settings.clipboard.peekSize')} hint={t('settings.clipboard.peekSizeDesc')}>
         <Segmented
           value={cb.peekSize ?? 'medium'}

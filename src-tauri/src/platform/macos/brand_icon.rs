@@ -48,7 +48,12 @@ pub fn apply(_app: &AppHandle, variant: Option<usize>) {
 }
 
 /// macOS 的窗口没有自己的图标
-pub fn apply_to_window(_window: &WebviewWindow, _variant: usize) {}
+pub fn apply_to_window(_window: &WebviewWindow, _variant: Option<usize>) {}
+
+/// 系统菜单栏自己适配主题，无需替换程序坞图标。
+pub fn refresh_taskbar(_app: &AppHandle, _variant: Option<usize>) -> bool {
+    false
+}
 
 /// 菜单栏图标是单色的，不跟着换
 pub fn tray(_variant: Option<usize>) -> Option<tauri::image::Image<'static>> {

@@ -271,6 +271,30 @@ pub fn crop_opaque(img: &RgbaImage, rect: PhysicalRect) -> AppResult<RgbaImage> 
 /// 拼图里的一块：范围（和画面同一个坐标），自由画的还有轮廓（同样是画面的坐标）
 pub type CollagePiece<'a> = (PhysicalRect, Option<&'a [[f64; 2]]>);
 
+/// 固定位置的拼图和可拖动的拼图共用这一步。先把打码、标注、自由轮廓烘进每块，
+/// 移动时既不会留下标注，也不需要把未选中的屏幕画面留在编辑器里。
+pub(crate) fn crop_collage_piece(
+    screen: &RgbaImage,
+    (rect, shape): CollagePiece,
+    layer: Option<(&RgbaImage, (i32, i32))>,
+) -> AppResult<RgbaImage> {
+    let mut piece = crop_opaque(screen, rect)?;
+    if let Some((layer, (x, y))) = layer {
+        image::imageops::overlay(
+            &mut piece,
+            layer,
+            i64::from(x) - i64::from(rect.x),
+            i64::from(y) - i64::from(rect.y),
+        );
+    }
+    if let Some(shape) = shape.filter(|s| s.len() >= 3) {
+        let (ox, oy) = (f64::from(rect.x), f64::from(rect.y));
+        let local: Vec<[f64; 2]> = shape.iter().map(|[x, y]| [x - ox, y - oy]).collect();
+        mask_polygon(&mut piece, &local);
+    }
+    Ok(piece)
+}
+
 /// 同一张画面上的几块按原来的相对位置拼成一张。空出来的地方填 `fill`，四周再多留 `pad` 像素。
 /// 返回图，和它在画面上的范围（带着留边，可能伸到画面外面去）。
 ///
@@ -305,38 +329,33 @@ pub fn collage(
     );
     let mut out = RgbaImage::from_pixel(at.width, at.height, image::Rgba(fill));
     for (rect, shape) in on_screen {
-        let mut piece = crop_opaque(screen, rect)?;
-        if let Some((layer, (x, y))) = layer {
-            image::imageops::overlay(&mut piece, layer, i64::from(x - rect.x), i64::from(y - rect.y));
-        }
+        let piece = crop_collage_piece(screen, (rect, shape), layer)?;
         let cut = shape.is_some_and(|s| s.len() >= 3);
-        if let Some(shape) = shape.filter(|_| cut) {
-            let (ox, oy) = (f64::from(rect.x), f64::from(rect.y));
-            let local: Vec<[f64; 2]> = shape.iter().map(|[x, y]| [x - ox, y - oy]).collect();
-            mask_polygon(&mut piece, &local);
-        }
-        // 一行一行整段搬：4K 屏上几块加起来也就几毫秒，用 imageops 逐像素搬要慢十几倍
-        let row = rect.width as usize * 4;
-        let stride = at.width as usize * 4;
-        let dx = (rect.x - at.x) as usize * 4;
-        let dy = (rect.y - at.y) as usize;
-        let target = out.as_mut();
-        for (y, line) in piece.as_raw().chunks_exact(row).enumerate() {
-            let start = (dy + y) * stride + dx;
-            let to = &mut target[start..start + row];
-            if cut {
-                // 轮廓外面的是全透明，不能盖掉底色和别的块；轮廓里面的都不透明，直接换
-                for (d, s) in to.chunks_exact_mut(4).zip(line.chunks_exact(4)) {
-                    if s[3] != 0 {
-                        d.copy_from_slice(s);
-                    }
-                }
-            } else {
-                to.copy_from_slice(line);
-            }
-        }
+        paste_collage_piece(&mut out, &piece, (rect.x - at.x) as usize, (rect.y - at.y) as usize, cut);
     }
     Ok((out, at))
+}
+
+/// 调用方根据各块外接框分配画布，保证每块都在画布里。一行一行整段搬，
+/// 4K 屏上几块加起来也就几毫秒，用 imageops 逐像素搬要慢十几倍。
+pub(crate) fn paste_collage_piece(out: &mut RgbaImage, piece: &RgbaImage, x: usize, y: usize, cut: bool) {
+    let row = piece.width() as usize * 4;
+    let stride = out.width() as usize * 4;
+    let target = out.as_mut();
+    for (line_index, line) in piece.as_raw().chunks_exact(row).enumerate() {
+        let start = (y + line_index) * stride + x * 4;
+        let to = &mut target[start..start + row];
+        if cut {
+            // 轮廓外面的是全透明，不能盖掉底色和别的块；轮廓里面的都不透明，直接换
+            for (d, s) in to.chunks_exact_mut(4).zip(line.chunks_exact(4)) {
+                if s[3] != 0 {
+                    d.copy_from_slice(s);
+                }
+            }
+        } else {
+            to.copy_from_slice(line);
+        }
+    }
 }
 
 /// 标注层（带透明度的 PNG）解码

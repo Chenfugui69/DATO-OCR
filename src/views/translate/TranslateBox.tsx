@@ -9,7 +9,7 @@
 import '@/views/ocr/ocr.css';
 
 import { useQuery } from '@tanstack/react-query';
-import { ArrowDownUp, Check, ChevronRight, Copy, RotateCw } from 'lucide-react';
+import { ArrowDownUp, Check, ChevronRight, Copy, ExternalLink, RotateCw } from 'lucide-react';
 import { forwardRef, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -22,6 +22,7 @@ import { ScrollArea } from '@/ui/ScrollArea';
 import { SpeakButton } from '@/ui/SpeakButton';
 
 import { ProviderLogo } from './ProviderLogo';
+import { officialPages, openTranslationPage } from './recovery';
 import { useCardFlow } from './useCardFlow';
 import { guessLines, justFailed, markFailed, markWorked, Placeholder, useSlow, useTextWidth } from './waiting';
 
@@ -45,7 +46,7 @@ export type ResultListener = (source: string, result: TranslateResult, event: 's
 const TYPING_WAIT = 350;
 
 /** 发一次翻译请求，文字或语言变了自动重翻。`wait`：等多久才发，`again`：变了就把没翻出来的再翻一次，见 TranslateBox 的同名参数 */
-function useTranslate(text: string, from: string, to: string, provider: string, wait: number, again: number) {
+function useTranslate(text: string, from: string, to: string, provider: string, wait: number, again: number, parallel = false) {
   // 有字就算"在翻"：第一帧就画好占位，不然卡片先缩成一条、过一会儿又撑开
   const [state, setState] = useState<State>(() => ({ loading: !!text.trim(), result: null, error: null, source: '', quiet: justFailed(provider), before: null, turn: 0 }));
   const waitNow = useRef(wait);
@@ -54,12 +55,12 @@ function useTranslate(text: string, from: string, to: string, provider: string, 
   // 卡片没了（面板收起、又弹出时整块换新的），还在路上的那次就不算了：新的一来后端会把它断掉，那不是这个源没翻出来，
   // 记成失败的话新的那张卡片会只占一行
   useEffect(() => () => void seq.current++, []);
-  const run = useCallback(async () => {
+  const run = useCallback(async (manual = false) => {
     if (!text.trim()) return;
     const id = ++seq.current;
     setState((s) => ({ ...s, loading: true, error: null, quiet: justFailed(provider), turn: id }));
     try {
-      const result = await translate.text({ text, from, to, provider });
+      const result = await translate.text({ text, from, to, provider, parallel, fresh: manual });
       if (id !== seq.current) return;
       markWorked(provider);
       setState((s) => ({ ...s, loading: false, result, error: null, source: text, quiet: false, before: s.result?.text ?? null }));
@@ -70,7 +71,7 @@ function useTranslate(text: string, from: string, to: string, provider: string, 
       const error = err instanceof Error ? err.message : String(err);
       setState((s) => ({ ...s, loading: false, result: null, error, source: text, quiet: false, before: s.result?.text ?? null }));
     }
-  }, [text, from, to, provider]);
+  }, [text, from, to, provider, parallel]);
   useEffect(() => {
     if (waitNow.current <= 0) {
       void run();
@@ -81,7 +82,7 @@ function useTranslate(text: string, from: string, to: string, provider: string, 
   }, [run]);
   const retry = useRef<() => void>(() => undefined);
   retry.current = () => {
-    if (state.error) void run();
+    if (state.error) void run(true);
   };
   useEffect(() => {
     retry.current();
@@ -114,6 +115,33 @@ function copyText(text: string, done: string) {
     .writeText(text)
     .then(() => notify.success(done))
     .catch(notify.error);
+}
+
+function RecoveryActions({ providers, retry, auto }: { providers: string[]; retry?: () => void; auto?: () => void }) {
+  const { t } = useTranslation();
+  const offline = useSettings()?.general.offlineMode;
+  const pages = officialPages(providers, offline);
+  const settings = () => void system.showMain('settings:translate').catch(notify.error);
+  return (
+    <>
+      <div className="tr-box__error-actions" style={{ flexWrap: 'wrap' }}>
+        {retry && <Button size="sm" icon={RotateCw} onClick={retry}>{t('common.retry')}</Button>}
+        {offline === false && auto && <Button size="sm" onClick={auto}>{t('translate.autoProvider')}</Button>}
+        <Button size="sm" onClick={settings}>{t('translate.switchProvider')}</Button>
+        {pages.map(({ id, label }) => (
+          <Button
+            key={id}
+            size="sm"
+            icon={ExternalLink}
+            onClick={() => void openTranslationPage(id, async () => (await system.settings()).general.offlineMode, system.openUrl).catch(notify.error)}
+          >
+            {t(label)}
+          </Button>
+        ))}
+      </div>
+      {!!pages.length && <small>{t('translate.pagePrivacy')}</small>}
+    </>
+  );
 }
 
 /** 字号和取整后的行高：行高带小数的话，第二行往后的字、卡片的边都落在半个像素上，会发虚（float.css 里用） */
@@ -290,7 +318,7 @@ function ProviderCard({
   onCopied: (source: string, result: TranslateResult) => void;
 }) {
   const { t } = useTranslation();
-  const { loading, result, error, run, source, quiet, before, slow } = useTranslate(text, from, to, provider.id, wait, again);
+  const { loading, result, error, run, source, quiet, before, slow } = useTranslate(text, from, to, provider.id, wait, again, true);
   useEffect(() => {
     if (result) onReport(index, source, result);
   }, [result, source, index, onReport]);
@@ -342,7 +370,7 @@ function ProviderCard({
         aria-expanded={!folded}
         title={error ?? (folded ? t('translate.expand') : t('translate.collapse'))}
         onClick={toggle}
-        onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggle())}
+        onKeyDown={(e) => e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggle())}
       >
         <ChevronRight className="tr-card__chev" size={13} strokeWidth={2} />
         <ProviderLogo id={provider.id} size={15} />
@@ -363,7 +391,7 @@ function ProviderCard({
         <span className="tr-card__tools" onClick={(e) => e.stopPropagation()}>
           {error ? (
             // 没有译文可读、可复制：只留重试，地方让给那句原因
-            <IconButton icon={RotateCw} size="sm" label={t('common.retry')} onClick={() => void run()} />
+            <IconButton icon={RotateCw} size="sm" label={t('common.retry')} onClick={() => void run(true)} />
           ) : (
             <>
               <SpeakButton text={result?.text ?? ''} lang={result?.to} />
@@ -396,7 +424,10 @@ function ProviderCard({
           ) : waiting || (error && !readError) ? (
             <Placeholder lines={lines} />
           ) : error ? (
-            <div className="tr-box__error">{error}</div>
+            <div className="tr-box__error">
+              {error}
+              {openError && <RecoveryActions providers={[provider.id]} />}
+            </div>
           ) : (
             // 译文到了：换一个 key 让它重新入场（从偏下一点浮上来）。换了一段原文时旧译文先变淡，新的来了再换掉，
             // 从那么淡开始变清楚（data-swap），不从全空开始：不然每划一次字都先空一下，看着是一闪
@@ -458,14 +489,11 @@ function SingleResult({
         ) : error ? (
           <div className="tr-box__error">
             <div>{error}</div>
-            <div className="tr-box__error-actions">
-              <Button size="sm" icon={RotateCw} onClick={() => void run()}>
-                {t('common.retry')}
-              </Button>
-              <Button size="sm" onClick={() => void system.showMain('settings:translate')}>
-                {t('translate.openSettings')}
-              </Button>
-            </div>
+            <RecoveryActions
+              providers={provider === 'auto' ? providers.map((p) => p.id) : [provider]}
+              retry={() => void run(true)}
+              auto={provider !== 'auto' && providers.length > 1 ? () => setProvider('auto') : undefined}
+            />
           </div>
         ) : (
           <div key={result?.text} className="tr-reveal" data-swap={before !== null || undefined} data-stale={loading || undefined}>
@@ -484,7 +512,7 @@ function SingleResult({
               options={[{ value: 'auto', label: t('translate.autoProvider') }, ...providers.map((p) => ({ value: p.id, label: p.name }))]}
               onChange={setProvider}
             />
-            {stillWorking && <span className="tr-box__provider">{stillWorking}</span>}
+            {(stillWorking || (provider === 'auto' && usedProvider)) && <span className="tr-box__provider">{stillWorking || usedProvider}</span>}
           </>
         )}
         <SpeakButton text={result?.text ?? ''} lang={result?.to} />

@@ -659,7 +659,11 @@ impl Worker {
             if *stop.borrow() {
                 break;
             }
-            let result = self.tick(&mut progress).await;
+            let result = tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                result = self.tick(&mut progress) => result,
+            };
             {
                 let mut s = self.status.lock();
                 match result {

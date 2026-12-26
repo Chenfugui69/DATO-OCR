@@ -1,30 +1,27 @@
 // 剪贴板卡片（规格 05 §3.2）。
 // - 底部卡片条：顶上一条按类型着色的标题栏（类型 + 时间，右边一个大号来源应用图标），中间内容铺满，
-//   底下居中一行细节（字数 / 尺寸 / 来源）；按住 Ctrl 时细节换成粘贴快捷键
+//   底下居中一行细节（字数 / 尺寸 / 来源）；按住 Ctrl 时细节换成勾选快捷键
 // - 竖版小面板（row）：内容 + 底部一行来源和时间
 
 import clsx from 'clsx';
 import { Check, Eye, File, Globe, Image, KeyRound, Languages, Link2, MonitorSmartphone, Palette, Pin, ScanText, Sparkles, Star, Type } from 'lucide-react';
 import { type QueryClient, useQuery } from '@tanstack/react-query';
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { readableOn, relativeTime } from '@/lib/format';
 import { clipboard } from '@/lib/ipc';
-import { assetUrl, isMac, modKey } from '@/lib/platform';
+import { assetUrl, isMac, modKey, shortcutLabel } from '@/lib/platform';
 import { Tooltip } from '@/ui/overlays';
 import type { ClipItem } from '@/lib/types';
 
 import { highlightCode, looksLikeCode } from './codeText';
 import { ConcealedBody, RevealButton } from './Concealed';
 import { DeviceIcon, isDeviceKind } from './DeviceIcon';
+import { isFilePicture, needsFilePicture, pictureCaption } from './filePicture';
+import { FileThumbnail } from './FileThumbnail';
 import { OtpBody } from './OtpBody';
 import { tableOf } from './tablePreview';
-
-/** 复制的是单个 GIF 文件：卡片按图片显示（标题、图标都是 GIF） */
-export function isGifItem(item: ClipItem): boolean {
-  return item.type === 'files' && item.files.length === 1 && /\.gif$/i.test(item.files[0] ?? '');
-}
 
 /** GIF 图标：圆角框里写着 GIF，和 lucide 图标一样按 currentColor 描线 */
 function GifIcon({ className, strokeWidth = 1.6 }: { className?: string; strokeWidth?: number }) {
@@ -42,22 +39,10 @@ function GifIcon({ className, strokeWidth = 1.6 }: { className?: string; strokeW
  * GIF 预览：平时是静止的第一帧（画在 canvas 上），鼠标放上去才放动图，移开就停。
  * 预览用的是数据目录里那份副本（原文件多半在面板读不到的地方），早先的记录现在补一份
  */
-function GifPreview({ item, playing, layout }: { item: ClipItem; playing: boolean; layout: 'card' | 'row' }) {
-  const [rel, setRel] = useState(item.thumbPath);
+function GifPreview({ item, playing, layout, label }: { item: ClipItem; playing: boolean; layout: 'card' | 'row'; label: string }) {
   const [failed, setFailed] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null);
-  useEffect(() => {
-    if (rel || failed) return;
-    let alive = true;
-    clipboard
-      .gifPreview(item.id)
-      .then((r) => alive && (r ? setRel(r) : setFailed(true)))
-      .catch(() => alive && setFailed(true));
-    return () => {
-      alive = false;
-    };
-  }, [item.id, rel, failed]);
-  const src = assetUrl(rel);
+  const src = assetUrl(item.thumbPath);
   // 画面出来之前就画好第一帧（useLayoutEffect）：预加载过（preloadCard）的直接画，不然卡片先空着出来一帧
   useLayoutEffect(() => {
     if (!src) return;
@@ -88,7 +73,7 @@ function GifPreview({ item, playing, layout }: { item: ClipItem; playing: boolea
     return (
       <div className="clip-card__files">
         <GifIcon className="clip-card__gif-fallback" />
-        <div className="clip-card__fname">{(item.files[0] ?? '').split(/[\\/]/).pop()}</div>
+        <div className="clip-card__fname">{label}</div>
       </div>
     );
   }
@@ -183,6 +168,7 @@ export type CardAction = 'preview' | 'translate' | 'ocr' | 'ai';
 
 /** 这类卡片有哪些快捷操作：图片能识字，文字能翻译，都能问 AI、放大预览（验证码、文件、颜色没有） */
 function actionsFor(item: ClipItem): CardAction[] {
+  if (isFilePicture(item)) return ['preview'];
   switch (item.type) {
     case 'image':
       return ['ocr', 'ai', 'preview'];
@@ -237,8 +223,8 @@ export async function preloadCard(item: ClipItem, qc: QueryClient): Promise<void
   const jobs: Promise<void>[] = [];
   if (item.sourceIcon) jobs.push(decodeImage(assetUrl(cardIconPath(item.sourceIcon))));
   if (item.type === 'image') jobs.push(decodeImage(assetUrl(item.thumbPath ?? item.filePath)));
-  else if (isGifItem(item)) jobs.push(decodeImage(assetUrl(item.thumbPath ?? null)));
-  else if (item.type === 'files' && item.files[0]) {
+  else if (isFilePicture(item)) jobs.push(decodeImage(assetUrl(item.thumbPath)));
+  else if (item.type === 'files' && item.files[0] && !needsFilePicture(item)) {
     jobs.push(
       qc
         .fetchQuery(fileIconQuery(item.files[0]))
@@ -276,6 +262,7 @@ export const ClipCard = memo(function ClipCard({
   onContextMenu,
   pickMode,
   picked,
+  pickIndex,
   onPick,
   dragging,
   onDragPointerDown,
@@ -284,6 +271,7 @@ export const ClipCard = memo(function ClipCard({
   /** 多选模式（按着 Ctrl，或者已经勾了几张）：卡片角上出勾选框 */
   pickMode?: boolean;
   picked?: boolean;
+  pickIndex?: number;
   onPick?: () => void;
   /** 正被拖着（拖出去粘贴）：卡片淡一点 */
   dragging?: boolean;
@@ -314,7 +302,9 @@ export const ClipCard = memo(function ClipCard({
 }) {
   const { t } = useTranslation();
   const text = item.preview ?? '';
-  const gif = isGifItem(item);
+  const filePicture = isFilePicture(item);
+  const caption = item.type === 'files' ? pictureCaption(item, t('clip.type.image')) : null;
+  const gif = filePicture && /\.gif$/i.test(item.thumbPath!);
   const [hover, setHover] = useState(false);
   /** 隐藏内容：按住眼睛按钮的这一会儿显示原文 */
   const [revealed, setRevealed] = useState(false);
@@ -323,7 +313,7 @@ export const ClipCard = memo(function ClipCard({
   let colorStyle: React.CSSProperties | undefined;
 
   // 卡片条里图片铺满标题栏以下（像 Paste），尺寸在底部居中
-  const fullBleed = layout === 'card' && (item.type === 'image' || gif);
+  const fullBleed = layout === 'card' && (item.type === 'image' || filePicture);
   const fit = fullBleed ? imageFit(item.width, item.height) : null;
   const code = item.type === 'text' && looksLikeCode(text, item.sourceApp);
 
@@ -367,8 +357,25 @@ export const ClipCard = memo(function ClipCard({
       break;
     case 'files':
       if (gif) {
-        body = <GifPreview item={item} playing={hover} layout={layout} />;
+        body = <GifPreview key={item.thumbPath} item={item} playing={hover} layout={layout} label={caption?.label ?? 'GIF'} />;
         if (item.width && item.height) detail = `${item.width} × ${item.height}`;
+        break;
+      }
+      if (caption) {
+        body = (
+          <div className="clip-card__image">
+            <FileThumbnail
+              item={item}
+              fallback={
+                <div className="clip-card__files">
+                  <File size={18} />
+                  <div className="clip-card__fname">{caption.label}</div>
+                </div>
+              }
+            />
+          </div>
+        );
+        detail = caption.label;
         break;
       }
       if (layout === 'card') {
@@ -437,9 +444,9 @@ export const ClipCard = memo(function ClipCard({
     </span>
   );
   // 从别的设备同步来的：右上角是设备图标，底栏的来源是那台设备的名字
-  const TypeIcon = item.remote ? MonitorSmartphone : gif ? GifIcon : (TYPE_ICON[item.type] ?? Type);
+  const TypeIcon = item.remote ? MonitorSmartphone : gif ? GifIcon : filePicture ? Image : (TYPE_ICON[item.type] ?? Type);
   const headTint = board?.color ?? tint;
-  const typeLabel = item.concealed ? t('clip.concealed') : gif ? t('clip.gif') : t(`clip.type.${item.type}`);
+  const typeLabel = item.concealed ? t('clip.concealed') : gif ? t('clip.gif') : filePicture ? t('clip.type.image') : t(`clip.type.${item.type}`);
   // 片段的标题栏写片段的标题；分组里写卡片的名字（备注）
   const headTitle = item.snippet ? item.snippetTitle || typeLabel : board ? item.note || typeLabel : typeLabel;
 
@@ -488,6 +495,7 @@ export const ClipCard = memo(function ClipCard({
           role="checkbox"
           aria-checked={!!picked}
           aria-label={t('clip.pick')}
+          aria-keyshortcuts={index < 9 ? (isMac ? `Meta+${index + 1} Control+${index + 1}` : `Control+${index + 1}`) : undefined}
           onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
           onClick={(e) => {
@@ -495,7 +503,7 @@ export const ClipCard = memo(function ClipCard({
             onPick?.();
           }}
         >
-          {picked && <Check size={12} strokeWidth={3} />}
+          {picked && (pickIndex ? <span className="clip-order-number">{pickIndex}</span> : <Check size={12} strokeWidth={3} />)}
         </button>
       )}
       {layout === 'card' ? (
@@ -527,7 +535,7 @@ export const ClipCard = memo(function ClipCard({
               </span>
             )}
           </div>
-          <div className="clip-card__body">{body}</div>
+          <div className="clip-card__body" title={caption?.name}>{body}</div>
           {item.concealed && <RevealButton className="clip-card__reveal" onReveal={setRevealed} />}
           {/* 快捷操作：标题栏底边正中，悬停才出来（不盖在图片、文字上）。隐藏内容不给（翻译、问 AI 会把密码发出去） */}
           {onAction && !item.concealed && actionsFor(item).length > 0 && (
@@ -563,13 +571,17 @@ export const ClipCard = memo(function ClipCard({
           {/* 图片卡片的底栏浮在图片上：尺寸在底部居中（压在图上时是深色胶囊） */}
           <div className="clip-card__foot">
             {(!fullBleed || detail) && <span className="clip-card__detail cn-truncate cn-numeric">{detail ?? appName}</span>}
-            {index < 9 && <span className="clip-card__index">Ctrl {index + 1}</span>}
+            {index < 9 && (
+              <span className="clip-card__index" aria-hidden="true">
+                {shortcutLabel(`Ctrl+${index + 1}`)} · {t(picked ? 'clip.numberUnpick' : 'clip.numberPick')}
+              </span>
+            )}
             {device}
           </div>
         </>
       ) : (
         <>
-          <div className="clip-card__body">{body}</div>
+          <div className="clip-card__body" title={caption?.name}>{body}</div>
           {item.concealed && <RevealButton className="clip-card__reveal" onReveal={setRevealed} />}
           <div className="clip-card__foot">
             {app}

@@ -886,6 +886,16 @@ pub fn clipboard_read_picture() -> Option<Picture> {
     sys::clipboard::read_picture()
 }
 
+/// 只允许从本地磁盘读取剪贴板文件的预览，避免自动访问共享路径。
+pub fn local_preview_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    return sys::clipboard::local_preview_path(path);
+    #[cfg(target_os = "macos")]
+    {
+        path.is_absolute() && !path.starts_with("/Network") && !path.starts_with("/Volumes")
+    }
+}
+
 /// 用系统的解码器打开一张图：`image` 库不认的格式（HEIC、WebP、TIFF……）。只有 macOS 有，别处一律 None。
 /// 不按拍照方向摆正；太大的（见 `clipboard::MAX_IMAGE_PIXELS`）也是 None
 pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
@@ -896,6 +906,14 @@ pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
         let _ = bytes;
         None
     }
+}
+
+/// 只用于剪贴板预览。输入来自已限长的内存，系统解码器不接收路径或 URL。
+pub(crate) fn decode_file_preview(bytes: &[u8]) -> Option<RgbaImage> {
+    #[cfg(windows)]
+    return sys::clipboard::decode_file_preview(bytes);
+    #[cfg(target_os = "macos")]
+    return sys::clipboard::decode_bytes(bytes);
 }
 
 /// 整份备份当前剪贴板（划词翻译模拟复制前用，事后原样恢复）。

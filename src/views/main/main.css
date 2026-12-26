@@ -78,27 +78,17 @@ html[data-view='main'][data-glass='on'] body:has(> #root > .main-root) {
   background: transparent;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
 }
-/* 高度对着系统的红黄绿灯：灯的中线在 26px，Windows 的标志和软件名也对在这条线上 */
+/* 文字中线对齐系统窗口按钮，与下方导航图标左侧齐平。 */
 .sidebar__brand {
   height: 54px;
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 15px 0 0 8px;
+  padding: 15px 0 0 10px;
   flex: none;
-}
-.sidebar__logo {
-  flex: none;
-  display: grid;
-  pointer-events: none;
 }
 /* macOS 这个位置是系统的红黄绿灯，不再写软件名 */
-[data-platform='mac'] .sidebar__logo,
 [data-platform='mac'] .sidebar__name {
   display: none;
-}
-.sidebar__name {
-  font: 600 14px/22px var(--cn-font-sans);
 }
 .sidebar__section {
   margin: 0;
@@ -483,10 +473,6 @@ html[data-view='main'][data-glass='on'] body:has(> #root > .main-root) {
   background: repeating-conic-gradient(var(--cn-fill-quaternary) 0% 25%, transparent 0% 50%) 50% / 12px 12px;
   box-shadow: var(--cn-shadow-thumb);
   overflow: hidden;
-  transition: transform var(--cn-duration-fast) var(--cn-ease-out);
-}
-.shot:hover .shot__thumb {
-  transform: translateY(-2px);
 }
 /* 选中、勾上：图外面一圈主色，和图之间留一道缝（勾上的描边 gestures.css 画在整张卡片上，这里换到图上） */
 .shot[data-selected='true'] .shot__thumb,
@@ -1573,6 +1559,17 @@ html[data-view='main'][data-glass='on'] body:has(> #root > .main-root) {
   flex-wrap: wrap;
   gap: 12px;
 }
+/* 一小块有明暗分界的底图，让用户能分辨透明、模糊和实色。三档共用同一块背景。 */
+.tb-order__preview {
+  container-type: inline-size;
+  min-width: 0;
+  width: 100%;
+  padding: 14px 12px;
+  border-radius: calc(var(--cn-radius-card) + 6px);
+  background:
+    linear-gradient(125deg, transparent 33%, rgb(255 255 255 / 32%) 33% 36%, transparent 36%),
+    linear-gradient(148deg, #88bce8 0% 29%, #448bd1 29% 48%, #235596 48% 66%, #79c7c8 66% 83%, #bde3d8 83%);
+}
 /* 两个类名：annotate.css 比这里后加载，单个类名的话它的 `height: 44px` 会把换行的第二行挤出条外 */
 .an-toolbar.tb-order__bar {
   /* 按钮多了一行放不下就换行（以前是一长条，设置页里被裁掉一截） */
@@ -1583,9 +1580,26 @@ html[data-view='main'][data-glass='on'] body:has(> #root > .main-root) {
   row-gap: 2px;
   white-space: normal;
   border-radius: var(--cn-radius-card);
-  background: var(--cn-bg-elevated);
-  box-shadow: var(--cn-shadow-thumb);
   touch-action: none;
+}
+.tb-order__preview .tb-order__bar {
+  width: fit-content;
+  margin-inline: auto;
+  justify-content: center;
+}
+/* 窄窗口按组换行，避免把「完成」独自挤到第二行。 */
+.tb-order__cluster {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+}
+.tb-order__cluster .tb-order__item:not(.an-btn--primary) {
+  width: clamp(28px, 4.15cqi, 34px);
+}
+.tb-order__cluster .an-sep {
+  margin-inline: 4px;
 }
 .tb-order__item {
   position: relative;

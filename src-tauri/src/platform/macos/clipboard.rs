@@ -120,11 +120,7 @@ fn listener_thread() {
             }
             last = now;
             let Some(tx) = SENDER.get() else { return };
-            let mut snapshot = read_snapshot();
-            // 通用剪贴板过来的：前台应用和它没关系（认得出的应用 read_snapshot 里已经填了）
-            if !snapshot.from_other_device {
-                snapshot.source = source;
-            }
+            let mut snapshot = with_pasteboard(|pb| snapshot_of(pb, source));
             snapshot.sequence = now;
             let _ = tx.send(snapshot);
         });
@@ -350,11 +346,7 @@ fn put_image(snap: &mut ClipboardSnapshot, decoded: Option<(RgbaImage, f64)>) {
     }
 }
 
-fn read_snapshot() -> ClipboardSnapshot {
-    with_pasteboard(snapshot_of)
-}
-
-fn snapshot_of(pb: &NSPasteboard) -> ClipboardSnapshot {
+fn snapshot_of(pb: &NSPasteboard, source: Option<AppInfo>) -> ClipboardSnapshot {
     let mut snap = ClipboardSnapshot::default();
     let types: Vec<String> = pb
         .types()
@@ -367,8 +359,10 @@ fn snapshot_of(pb: &NSPasteboard) -> ClipboardSnapshot {
         return snap;
     }
     snap.from_other_device = has_type(&types, TYPE_REMOTE);
-    // 通用剪贴板一般认不出是哪个应用复制的，相册是例外
-    if snap.from_other_device && has_type(&types, TYPE_IOS_PHOTOS) {
+    // 通用剪贴板和本机前台应用无关，只有相册能从剪贴板标记认出来。
+    if !snap.from_other_device {
+        snap.source = source;
+    } else if has_type(&types, TYPE_IOS_PHOTOS) {
         snap.source = Some(AppInfo {
             name: crate::i18n::text("照片"),
             exe_path: Some(PathBuf::from(PHOTOS_APP)).filter(|p| p.exists()),
@@ -409,14 +403,18 @@ fn snapshot_of(pb: &NSPasteboard) -> ClipboardSnapshot {
             }
         }
     }
-    // 复制文件时访达会顺带放一张文件图标，那不是用户要的图片。
-    // 有非空文字时入库那边只认文字（图片反正丢掉），也不读
+    // 微信可能同时放入临时文件地址、文件名和图片。保留原路径用于粘贴，位图仅作预览。
+    // 不推广到其他来源：访达附送的常是文件图标。成功读到的临时图片也不再被覆盖。
+    use crate::clipboard::file_preview;
+    let preview = !snap.privacy_flagged
+        && matches!(snap.files.as_slice(), [path] if file_preview::may_have_bitmap(path))
+        && file_preview::from_wechat(snap.source.as_ref().map(|app| app.name.as_str()));
     let has_text = snap.text.as_deref().is_some_and(|t| !t.trim().is_empty());
-    if snap.files.is_empty() && !has_text && want_images {
+    if want_images && snap.image.is_none() && (preview || (snap.files.is_empty() && !has_text)) {
         if has_type(&types, TYPE_PNG) {
             if let Some(data) = pb.dataForType(&ns(TYPE_PNG)) {
                 put_image(&mut snap, decode_image(&data));
-                if snap.image.is_some() {
+                if !preview && snap.image.is_some() {
                     snap.image_png = Some(data.to_vec());
                 }
             }
@@ -425,6 +423,9 @@ fn snapshot_of(pb: &NSPasteboard) -> ClipboardSnapshot {
         if snap.image.is_none() && has_type(&types, TYPE_JPEG) {
             if let Some(data) = pb.dataForType(&ns(TYPE_JPEG)) {
                 take_jpeg(data.to_vec(), &mut snap);
+                if preview {
+                    snap.image_jpeg = None;
+                }
             }
         }
         if snap.image.is_none() && has_type(&types, TYPE_HEIC) {
@@ -664,6 +665,42 @@ mod tests {
         assert!(!is_temp_image(&home.join("Library/Caches/x.gif")));
     }
 
+    #[test]
+    fn wechat_file_uses_attached_picture_but_finder_does_not() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let png = crate::imaging::encode_png(&RgbaImage::new(7, 5)).unwrap();
+        let path = "/tmp/dato-wechat-preview.dat";
+        let mut items = vec![vec![
+            (TYPE_FILE_URL.into(), format!("file://{path}").into_bytes()),
+            (TYPE_TEXT.into(), b"dato-wechat-preview.dat".to_vec()),
+            (TYPE_PNG.into(), png),
+        ]];
+        let source = |name: &str| Some(AppInfo { name: name.into(), exe_path: None });
+        restore_to(&pb, &items);
+        let snap = snapshot_of(&pb, source("WeChat"));
+        assert_eq!(snap.files, [PathBuf::from(path)]);
+        assert_eq!(snap.image.unwrap().dimensions(), (7, 5));
+        assert!(snap.image_png.is_none());
+        assert!(snapshot_of(&pb, source("Finder")).image.is_none());
+        items[0].push((TYPE_REMOTE.into(), vec![]));
+        restore_to(&pb, &items);
+        assert!(snapshot_of(&pb, source("微信")).image.is_none());
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    #[test]
+    fn multi_file_paste_keeps_selection_order() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let files = [2, 3, 1].map(|i| PathBuf::from(format!("/tmp/第 {i} 张.png")));
+        write_to(&pb, &ClipboardPayload::Files(files.to_vec()), false).unwrap();
+        assert_eq!(read_files(&pb), files);
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
     /// 带密钥的内容：标了「别记」，我们自己一眼认得出，连内容都不读；能正常粘贴。
     /// 用临时的剪贴板，不碰用户正在用的那块
     #[test]
@@ -677,22 +714,22 @@ mod tests {
             assert!(has_type(&types, want), "{want} {types:?}");
         }
         assert_eq!(pb.stringForType(&ns(TYPE_TEXT)).unwrap().to_string(), "287082");
-        let snap = snapshot_of(&pb);
+        let snap = snapshot_of(&pb, None);
         assert!(snap.own_secret && snap.privacy_flagged && snap.is_empty());
 
         let image = ClipboardPayload::Image { image: RgbaImage::new(3, 2), png: None, scale: 1.0 };
         write_to(&pb, &image, true).unwrap();
         assert!(pb.dataForType(&ns(TYPE_TIFF)).is_some());
-        assert!(snapshot_of(&pb).own_secret);
+        assert!(snapshot_of(&pb, None).own_secret);
 
         // 一个一个贴的文件（`clipboard::one_by_one`）只是路过，也要标上；对方照样读得到路径
         let path = PathBuf::from("/tmp/第 1 张.png");
         write_to(&pb, &ClipboardPayload::Files(vec![path.clone()]), true).unwrap();
-        assert!(snapshot_of(&pb).own_secret);
+        assert!(snapshot_of(&pb, None).own_secret);
         assert_eq!(read_files(&pb), std::slice::from_ref(&path));
         assert_eq!(pb.stringForType(&ns(TYPE_FILE_URL)).unwrap().to_string(), "file:///tmp/%E7%AC%AC%201%20%E5%BC%A0.png");
         write_to(&pb, &ClipboardPayload::Files(vec![path.clone()]), false).unwrap();
-        let snap = snapshot_of(&pb);
+        let snap = snapshot_of(&pb, None);
         assert!(!snap.own_secret && !snap.privacy_flagged && snap.files == [path]);
 
         // 划词翻译临时借用剪贴板、再放回去：标记还在，不会被当成普通内容记下来
@@ -701,14 +738,14 @@ mod tests {
         write_to(&pb, &ClipboardPayload::Text { text: "借用".into(), html: None, rtf: None }, false).unwrap();
         restore_to(&pb, &kept);
         assert_eq!(pb.stringForType(&ns(TYPE_TEXT)).unwrap().to_string(), "287082");
-        assert!(snapshot_of(&pb).own_secret);
+        assert!(snapshot_of(&pb, None).own_secret);
 
         // 平常写的没有标记
         write_to(&pb, &text, false).unwrap();
-        assert!(!snapshot_of(&pb).own_secret);
+        assert!(!snapshot_of(&pb, None).own_secret);
         let kept = backup_of(&pb).unwrap();
         restore_to(&pb, &kept);
-        let snap = snapshot_of(&pb);
+        let snap = snapshot_of(&pb, None);
         assert!(!snap.own_secret && !snap.privacy_flagged);
         assert_eq!(snap.text.as_deref(), Some("287082"));
         // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
@@ -723,7 +760,7 @@ mod tests {
         let image = RgbaImage::from_pixel(5, 4, image::Rgba([200, 30, 40, 255]));
         let payload = ClipboardPayload::Image { image: image.clone(), png: None, scale: 1.0 };
         write_to(&pb, &payload, true).unwrap();
-        assert!(snapshot_of(&pb).image.is_none());
+        assert!(snapshot_of(&pb, None).image.is_none());
         let Some(Picture::Image(got)) = picture_of(&pb) else { panic!("没有图") };
         assert_eq!(got.dimensions(), (5, 4));
 

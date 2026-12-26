@@ -85,9 +85,15 @@ fn windows_build() -> u32 {
     super::util::from_wide(&buf).parse().unwrap_or(0)
 }
 
+const PERSONALIZE: windows::core::PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+
+/// Windows 允许应用和任务栏分别选深浅色。老系统没有这项时，任务栏默认是深色。
+pub(super) fn dark_taskbar() -> bool {
+    reg_dword(HKEY_CURRENT_USER, PERSONALIZE, w!("SystemUsesLightTheme")).unwrap_or(0) == 0
+}
+
 pub fn visuals() -> SystemVisuals {
-    const PERSONALIZE: windows::core::PCWSTR =
-        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
     let dark_mode = reg_dword(HKEY_CURRENT_USER, PERSONALIZE, w!("AppsUseLightTheme")) == Some(0);
     let transparency_enabled =
         reg_dword(HKEY_CURRENT_USER, PERSONALIZE, w!("EnableTransparency")) != Some(0);

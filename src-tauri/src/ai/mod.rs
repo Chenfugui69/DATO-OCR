@@ -450,11 +450,12 @@ fn provider(app: &AppHandle, id: &str) -> AppResult<AiProvider> {
 
 /// 向服务商要模型列表（"检测模型"按钮）。
 pub async fn list_models(app: &AppHandle, provider_id: &str) -> AppResult<Vec<String>> {
+    net::while_online(app, list_models_online(app, provider_id)).await
+}
+
+async fn list_models_online(app: &AppHandle, provider_id: &str) -> AppResult<Vec<String>> {
     let p = provider(app, provider_id)?;
     if p.kind == "antigravity" {
-        if state(app).settings.read().general.offline_mode {
-            return Err(AppError::msg("已开启离线模式，AI 对话不可用"));
-        }
         return antigravity::list_models(app).await;
     }
     if p.base_url.is_empty() {
@@ -765,31 +766,34 @@ pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>)
                 },
             });
         };
-        let result = match provider.kind.as_str() {
-            "antigravity" => antigravity::stream(&task_app, &params, &prepared, delta).await,
-            "anthropic" => {
-                anthropic::stream(
-                    &client,
-                    &provider.base_url,
-                    key.as_deref(),
-                    &params,
-                    &prepared,
-                    delta,
-                )
-                .await
-            }
-            _ => {
-                openai::stream(
-                    &client,
-                    &provider.base_url,
-                    key.as_deref(),
-                    &params,
-                    &prepared,
-                    delta,
-                )
-                .await
+        let run = async {
+            match provider.kind.as_str() {
+                "antigravity" => antigravity::stream(&task_app, &params, &prepared, delta).await,
+                "anthropic" => {
+                    anthropic::stream(
+                        &client,
+                        &provider.base_url,
+                        key.as_deref(),
+                        &params,
+                        &prepared,
+                        delta,
+                    )
+                    .await
+                }
+                _ => {
+                    openai::stream(
+                        &client,
+                        &provider.base_url,
+                        key.as_deref(),
+                        &params,
+                        &prepared,
+                        delta,
+                    )
+                    .await
+                }
             }
         };
+        let result = net::while_online(&task_app, run).await;
         let _ = tx.send(match result {
             Ok(()) => ChatEvent::Done,
             Err(err) => {
@@ -948,7 +952,7 @@ async fn complete_inner(
         }
     };
     // 整段限时：客户端只有读超时，流一直一点点来的话会一直等下去
-    tokio::time::timeout(COMPLETE_TIMEOUT, run)
+    tokio::time::timeout(COMPLETE_TIMEOUT, net::while_online(app, run))
         .await
         .map_err(|_| AppError::msg("AI 回答超时"))??;
     tracing::info!(

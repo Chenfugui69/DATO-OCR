@@ -20,7 +20,8 @@ import { DEFAULT_GROUPS, MID_ACTIONS, TAIL_ACTIONS, type EditorAction, type Edit
 import { Spinner } from '@/ui/controls';
 import { notify, Tooltip } from '@/ui/overlays';
 import { TitleBar } from '@/ui/TitleBar';
-import { cancelRedact, runRedact, useRedactBusy } from '@/views/annotate/autoRedact';
+import { blockDuringRedact, cancelRedact, runRedact, useChatRedact, useRedactBusy } from '@/views/annotate/autoRedact';
+import { useRedactProfile } from '@/views/annotate/redactProfiles';
 import { AnnotationEngine, toolOf } from '@/views/annotate/engine';
 import { BRUSH_RANGE, defaultToolOptions, PEN_RANGE, watermarkOf, type Tool, type ToolOptions } from '@/views/annotate/model';
 import { saveTemplate } from '@/views/annotate/templates';
@@ -30,6 +31,7 @@ import { TextEditor, useEngineVersion } from '@/views/annotate/TextEditor';
 import { GroupBar, SubToolbar, TOOL_KEYS, Toolbar, useGroupAnchor, useToolAnchor, type ActionId } from '@/views/annotate/Toolbar';
 
 import { clampZoom, fitZoom, nextTarget, PAD, snapZoom, stepZoom, wholeZoom, zoomLimits, zoomOf, type Room, type Zoom } from './zoom';
+import { CollageEditor } from './CollageEditor';
 
 const engine = new AnnotationEngine();
 /** 图下面留的空：工具条离底 14、二级菜单在它上面 8（高 40），再留 12。按两条都在算，不跟着二级菜单开关变 ——
@@ -47,6 +49,42 @@ const CAPTURE_ONLY = ['longshot', 'collage', 'record', 'qr', 'table', 'formula']
 const EDITOR_HOTKEYS = { cancel: 'Ctrl+W' };
 
 export default function EditorView() {
+  const [source, setSource] = useState<EditorDoc | null>(null);
+  const sequence = useRef(0);
+  const adopt = useCallback((d: EditorDoc | null) => {
+    sequence.current++;
+    setSource(d);
+  }, []);
+  useEvent('editor-open', adopt);
+  useEffect(() => {
+    const seq = sequence.current;
+    editor.current().then((d) => {
+      if (seq === sequence.current) adopt(d);
+    }).catch(notify.error);
+  }, [adopt]);
+
+  // 关闭只是隐藏窗口。只在真正关掉时放掉全部图片，不能把最小化或被别的窗口挡住算作关闭。
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState !== 'hidden') return;
+      const seq = sequence.current;
+      const win = getCurrentWindow();
+      void Promise.all([win.isVisible(), win.isMinimized()])
+        .then(([visible, minimized]) => {
+          if (!visible && !minimized && seq === sequence.current && document.visibilityState === 'hidden') adopt(null);
+        })
+        .catch(() => undefined);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [adopt]);
+
+  // 同一个窗口切换模式。排版时不挂载标注引擎，回车、撤销和拖动都只由当前模式处理。
+  if (source?.collage) return <CollageEditor key={source.id} docId={source.id} collage={source.collage} />;
+  return <ImageEditor doc={source} />;
+}
+
+function ImageEditor({ doc }: { doc: EditorDoc | null }) {
   const { t } = useTranslation();
   const cfg = useSettings()?.capture;
   const groups = cfg?.toolbarGroups ?? DEFAULT_GROUPS;
@@ -55,7 +93,6 @@ export default function EditorView() {
   const editorHidden = [...(cfg?.toolbarHidden ?? []), ...CAPTURE_ONLY, ...(cfg?.upload?.endpoint?.trim() ? [] : ['upload'])];
   const redacting = useRedactBusy();
   useEngineVersion(engine);
-  const [doc, setDoc] = useState<EditorDoc | null>(null);
   const [tool, setTool] = useState<Tool | null>(null);
   const toolRef = useRef(tool);
   toolRef.current = tool;
@@ -73,8 +110,11 @@ export default function EditorView() {
   const frost = tool === 'mosaic' && options.mosaic.mode === 'frost';
   useEffect(() => engine.expectFrost(frost), [frost]);
   const [ready, setReady] = useState(false);
+  const profile = useRedactProfile(cfg, doc?.id);
+  const chat = useChatRedact(ready ? engine.backdrop.pixels : null, profile.kinds, engine.scale);
   const [shown, setShown] = useState(false);
   const [busy, setBusy] = useState(false);
+  const exporting = useRef(false);
   const [box, setBox] = useState({ width: 800, height: 600 });
   /** 悬停时的指针；'tool' = 当前工具自己的指针 */
   const [hoverCursor, setHoverCursor] = useState('tool');
@@ -104,24 +144,19 @@ export default function EditorView() {
     bitmapRef.current = null;
   }, []);
 
-  const adopt = useCallback(
-    (d: EditorDoc | null) => {
-      const gen = ++generation.current;
-      // 换图了：上一张还在识字的自动打码结果不要了
-      cancelRedact(true);
-      engine.reset();
-      dropBitmap();
-      setDoc(d);
-      setReady(false);
-      setShown(false);
-      setTool(null);
-      setZoom('open');
-      wheelZoom.current = null;
-      anchor.current = null;
-      scroller.current?.scrollTo(0, 0);
-      if (!d) return;
-      engine.setClip({ x: 0, y: 0, width: d.width, height: d.height });
-      fetch(shotUrl(d.imageId))
+  useLayoutEffect(() => {
+    const gen = ++generation.current;
+    engine.reset();
+    setReady(false);
+    setShown(false);
+    setTool(null);
+    setZoom('open');
+    wheelZoom.current = null;
+    anchor.current = null;
+    scroller.current?.scrollTo(0, 0);
+    if (doc) {
+      engine.setClip({ x: 0, y: 0, width: doc.width, height: doc.height });
+      fetch(shotUrl(doc.imageId))
         .then((r) => r.blob())
         .then((b) => createImageBitmap(b, { colorSpaceConversion: 'none' }))
         .then((bitmap) => {
@@ -133,41 +168,21 @@ export default function EditorView() {
           engine.setBackdrop({ pixels: bitmapSource(bitmap), bitmap });
           setReady(true);
         })
-        .catch(notify.error);
-    },
-    [dropBitmap],
-  );
-
-  useEffect(() => {
-    editor.current().then(adopt).catch(notify.error);
-  }, [adopt]);
-  useEvent('editor-open', adopt);
-
-  // 关窗只是隐藏（后端 editor::close 把图从图库里删了、窗口留着下次用），页面里的位图和两块画布却还在。
-  // 后端关窗时不通知页面，这里看页面变成不可见、且窗口确实是被藏起来了（不是最小化、不是被别的窗口挡住）
-  // 才释放；下次打开会随 editor-open 重新加载
-  useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState !== 'hidden') return;
-      const gen = generation.current;
-      const win = getCurrentWindow();
-      void Promise.all([win.isVisible(), win.isMinimized()])
-        .then(([visible, minimized]) => {
-          // 查的这一会儿又打开了新图 / 又显示出来了：不动
-          if (visible || minimized || gen !== generation.current || document.visibilityState !== 'hidden') return;
-          adopt(null);
-          for (const c of [committed.current, drafting.current]) {
-            if (!c) continue;
-            c.width = 0;
-            c.height = 0;
-          }
-        })
-        .catch(() => undefined);
+        .catch((err: unknown) => {
+          if (gen === generation.current) notify.error(err);
+        });
+    }
+    const canvases = [committed.current, drafting.current];
+    return () => {
+      generation.current = gen + 1;
+      cancelRedact(true);
+      engine.attach(null, null);
+      dropBitmap();
+      for (const canvas of canvases) {
+        if (canvas) canvas.width = canvas.height = 0;
+      }
     };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [adopt]);
-  useEffect(() => dropBitmap, [dropBitmap]);
+  }, [doc, dropBitmap]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -357,21 +372,25 @@ export default function EditorView() {
 
   const finish = useCallback(
     async (action: EditorAction) => {
-      if (!doc || busy) return false;
+      if (!doc || exporting.current || blockDuringRedact()) return false;
       if (engine.text) engine.commitText();
+      const gen = generation.current;
+      exporting.current = true;
       setBusy(true);
       try {
         const layer = await engine.exportLayer();
+        if (gen !== generation.current) return false;
         await editor.finish({ docId: doc.id, action, annotationAt: layer?.at ?? null }, layer?.png ?? new Uint8Array());
-        return true;
+        return gen === generation.current;
       } catch (err) {
         notify.error(err);
         return false;
       } finally {
+        exporting.current = false;
         setBusy(false);
       }
     },
-    [doc, busy],
+    [doc],
   );
 
   /** ✓ / Enter：复制后关窗。超过 8000px 的长图很多程序粘贴不了，改为保存（规格 03 §7）。 */
@@ -386,12 +405,13 @@ export default function EditorView() {
 
   /** 自动打码：认原图里的字（不含已画的标注），手机号、邮箱这些原地盖上打码块；再点一下取消 */
   const autoRedact = async () => {
-    if (!doc) return;
+    if (!doc || exporting.current) return;
     const gen = generation.current;
     const added = await runRedact({
       engine,
       fetch: () => redactIpc.editorBlocks(doc.id),
-      kinds: cfg?.redactKinds,
+      chat: chat.read,
+      kinds: profile.kinds,
       clip: { x: 0, y: 0, width: doc.width, height: doc.height },
       scale: engine.scale,
       mosaic: () => optionsRef.current.mosaic,
@@ -656,7 +676,8 @@ export default function EditorView() {
         </div>
         <footer
           ref={dockRef}
-          className={(cfg?.toolbarStyle ?? 'flat') === 'flat' ? 'ed-dock an-flat' : 'ed-dock'}
+          className="ed-dock"
+          data-toolbar-style={cfg?.toolbarStyle ?? 'flat'}
           data-wrapped={barSize.height > 60 || undefined}
           data-sub-wrapped={(subShown && subSize.height > 56) || undefined}
         >
@@ -669,6 +690,7 @@ export default function EditorView() {
               hidden={editorHidden}
               disabledTools={{ mosaic: !ready }}
               redacting={redacting}
+              hints={chat.hint ? ['mosaic'] : undefined}
               onTool={pickTool}
               onAction={onAction}
               onClose={() => setOpenGroup(null)}
@@ -681,7 +703,7 @@ export default function EditorView() {
               tool={subTool}
               options={picked && pickedTool ? engine.optionsOf(picked, options) : options}
               sizeWheel={scrollable ? 'alt' : 'plain'}
-              redact={{ busy: redacting, disabled: !ready && !redacting, onRun: () => void autoRedact() }}
+              redact={{ ...profile, hint: chat.hint, busy: redacting, disabled: (!ready || busy) && !redacting, onRun: () => void autoRedact() }}
               onSaveTemplate={() => {
                 const saved = saveTemplate(engine.annotations, engine.scale);
                 if (!saved) notify.info(t('tools.templateNothing'));
@@ -701,7 +723,6 @@ export default function EditorView() {
           )}
           <Toolbar
             ref={barRef}
-            className={cfg?.toolbarStyle === 'frosted' ? 'an-toolbar--frosted' : undefined}
             tool={tool}
             onTool={pickTool}
             canUndo={engine.canUndo}
@@ -717,6 +738,7 @@ export default function EditorView() {
             disabledTools={{ mosaic: !ready }}
             disabledActions={{ done: busy, save: busy, upload: busy }}
             redacting={redacting}
+            chatHint={chat.hint}
             // 这里 Esc 不关窗口，「取消」上别写它
             hotkeys={EDITOR_HOTKEYS}
           />

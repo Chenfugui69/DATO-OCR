@@ -213,12 +213,26 @@ pub fn start(app: &AppHandle) {
     std::thread::spawn(move || reconfigure(&app));
 }
 
+/// 离线只暂停，不改设备配对、网盘账号和用户的同步开关。
+fn effective_sync(s: &crate::settings::Settings) -> crate::settings::SyncSettings {
+    let mut cfg = s.sync.clone();
+    if s.general.offline_mode {
+        cfg.lan_enabled = false;
+        cfg.web_enabled = false;
+        cfg.webdav_enabled = false;
+    }
+    cfg
+}
+
 /// 按设置把各条路开起来 / 关掉。设置、配对关系变了都调一次，没变的部分不动。
 pub fn reconfigure(app: &AppHandle) {
     let st = state(app);
     let svc = &st.sync;
     let _guard = svc.reconfiguring.lock();
-    let settings = state(app).settings.read().sync.clone();
+    let settings = effective_sync(&st.settings.read());
+    if st.settings.read().general.offline_mode {
+        cancel_join(app);
+    }
 
     // 局域网
     let host_peer = state(app).db.with(|c| peers::host(c)).ok().flatten();
@@ -364,7 +378,7 @@ fn active(app: &AppHandle) -> bool {
 
 /// 本机复制了一条（新的，或者重新复制了旧的）：发给其他设备。
 pub fn on_local(app: &AppHandle, id: i64) {
-    if !active(app) {
+    if net::require_online(app).is_err() || !active(app) {
         return;
     }
     let app = app.clone();
@@ -492,6 +506,9 @@ fn mark_seen(app: &AppHandle, record: &SyncRecord) -> bool {
 
 /// 转发：从哪来的就不回哪去。
 fn dispatch(app: &AppHandle, record: &SyncRecord, via: &Via) {
+    if net::require_online(app).is_err() {
+        return;
+    }
     let st = state(app);
     let svc = &st.sync;
     // 加密、编码一张大图（最大 50 MB，每台电脑各做一遍）要好一阵，先把 host 拿出来、放开 lan 锁再做，
@@ -519,7 +536,7 @@ fn dispatch(app: &AppHandle, record: &SyncRecord, via: &Via) {
 
 /// 收到其他设备的一条记录。`live` = 刚复制的，可以直接放进本机剪贴板。
 pub fn receive(app: &AppHandle, record: SyncRecord, via: Via, live: bool) {
-    if record.origin == device_id(app) || !mark_seen(app, &record) {
+    if net::require_online(app).is_err() || record.origin == device_id(app) || !mark_seen(app, &record) {
         return;
     }
     let st = state(app);
@@ -910,6 +927,7 @@ pub async fn webdav_connect(
     sync_password: String,
 ) -> AppResult<()> {
     let st = state(app);
+    net::require_online(app)?;
     let folder = folder.trim().trim_matches(['/', '\\']).to_string();
     let folder = if folder.is_empty() {
         "DATO-OCR".to_string()
@@ -932,9 +950,7 @@ pub async fn webdav_connect(
         return Err(AppError::msg("请填写 WebDAV 账号"));
     }
     let dav = webdav::Dav::new(net::client(app, net::Purpose::Sync), &account)?;
-    let key = dav
-        .open_group(&sync_password, crypto::KdfParams::default())
-        .await?;
+    let key = net::while_online(app, dav.open_group(&sync_password, crypto::KdfParams::default())).await?;
     secrets::set_many(
         &st.db,
         &[
@@ -997,8 +1013,9 @@ pub fn webdav_now(app: &AppHandle) {
 }
 
 pub async fn webdav_devices(app: &AppHandle) -> AppResult<Vec<webdav::DavDevice>> {
+    net::require_online(app)?;
     let (account, key) = webdav_credentials(app).ok_or_else(|| AppError::msg("还没有连上网盘"))?;
-    webdav::devices(net::client(app, net::Purpose::Sync), &account, &key).await
+    net::while_online(app, webdav::devices(net::client(app, net::Purpose::Sync), &account, &key)).await
 }
 
 // ───────────────────────── 配对 / 设备管理 ─────────────────────────
@@ -1036,6 +1053,7 @@ fn set_join(app: &AppHandle, f: impl FnOnce(&mut JoinState)) {
 
 /// 输入设备码加入另一台电脑。`address` 填了就直接连（局域网组播被挡时用）。
 pub fn join(app: &AppHandle, code: String, address: Option<String>) -> AppResult<()> {
+    net::require_online(app)?;
     let code = lan::host::normalize_code(&code);
     if code.len() != 8 {
         return Err(AppError::msg("设备码是 8 位数字"));
@@ -1069,7 +1087,7 @@ pub fn join(app: &AppHandle, code: String, address: Option<String>) -> AppResult
     let task_app = app.clone();
     let handle = tauri::async_runtime::spawn(async move {
         let app = task_app;
-        let result = run_join(&app, &code, manual).await;
+        let result = net::while_online(&app, run_join(&app, &code, manual)).await;
         set_join(&app, |j| match result {
             Ok(host_name) => {
                 j.phase = "done".into();
@@ -1211,7 +1229,7 @@ pub struct SyncStatus {
 pub fn status(app: &AppHandle) -> AppResult<SyncStatus> {
     let st = state(app);
     let svc = &st.sync;
-    let settings = st.settings.read().sync.clone();
+    let settings = effective_sync(&st.settings.read());
     let all = st.db.with(|c| peers::list(c))?;
     let code = device_code(app);
 
@@ -1296,6 +1314,20 @@ pub fn status(app: &AppHandle) -> AppResult<SyncStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_pauses_sync_without_erasing_preferences() {
+        let mut s = crate::settings::Settings::default();
+        s.sync.lan_enabled = true;
+        s.sync.web_enabled = true;
+        s.sync.webdav_enabled = true;
+        s.general.offline_mode = true;
+        let cfg = effective_sync(&s);
+        assert!(!cfg.lan_enabled && !cfg.web_enabled && !cfg.webdav_enabled);
+        s.general.offline_mode = false;
+        let cfg = effective_sync(&s);
+        assert!(cfg.lan_enabled && cfg.web_enabled && cfg.webdav_enabled);
+    }
 
     #[test]
     fn codes_are_eight_digits_without_leading_zero() {

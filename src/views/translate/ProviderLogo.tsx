@@ -1,5 +1,4 @@
-// 翻译源和 AI 服务的小标志（卡片标题、设置里的列表前面）。都是自己画的简化图形和字母，按各家的主色区分，一眼认出是哪个；
-// 不用各家自己的商标图。
+// 内置翻译源使用本地打包的官网图标，来源见 assets/providers/README.md。自定义地址不请求站点图标。
 
 import { Sparkles } from 'lucide-react';
 import type { CSSProperties } from 'react';
@@ -22,39 +21,19 @@ const tile = (size: number, extra?: CSSProperties): CSSProperties => ({
   ...extra,
 });
 
-const BADGES: Record<string, { bg: string; text: string }> = {
-  bing: { bg: 'linear-gradient(135deg, #2fd1c4, #1b74e4)', text: 'b' },
-  transmart: { bg: 'linear-gradient(135deg, #3d8bff, #6a4dff)', text: 'T' },
-  youdao: { bg: '#e5322d', text: '有' },
-  deepl: { bg: '#0f2b46', text: 'D' },
-  baidu: { bg: '#2932e1', text: '百' },
-  caiyun: { bg: 'linear-gradient(135deg, #ffb347, #ff5f6d)', text: '彩' },
-  niutrans: { bg: '#f08c1a', text: '牛' },
-  azure: { bg: '#0078d4', text: 'A' },
-  tencentcloud: { bg: '#00a3ff', text: '云' },
-  volcengine: { bg: 'linear-gradient(135deg, #ff7a45, #f5222d)', text: '火' },
+const PROVIDER_ICONS: Record<string, string> = {
+  bing: new URL('../../assets/providers/bing.svg', import.meta.url).href,
+  transmart: new URL('../../assets/providers/tencent-translate.png', import.meta.url).href,
+  youdao: new URL('../../assets/providers/youdao.png', import.meta.url).href,
+  google: new URL('../../assets/providers/google.ico', import.meta.url).href,
+  baidu: new URL('../../assets/providers/baidu.ico', import.meta.url).href,
+  deepl: new URL('../../assets/providers/deepl.png', import.meta.url).href,
+  caiyun: new URL('../../assets/providers/caiyun.png', import.meta.url).href,
+  niutrans: new URL('../../assets/providers/niutrans.ico', import.meta.url).href,
+  azure: new URL('../../assets/providers/azure.ico', import.meta.url).href,
+  tencentcloud: new URL('../../assets/providers/tencentcloud.ico', import.meta.url).href,
+  volcengine: new URL('../../assets/providers/volcengine.png', import.meta.url).href,
 };
-
-/** 谷歌的四色 G：圆环分四段，右边留口，中间一道横杠 */
-function GoogleMark({ size }: { size: number }) {
-  const arc = (from: number, to: number) => {
-    const p = (deg: number) => {
-      const r = (deg * Math.PI) / 180;
-      return `${(12 + 7.5 * Math.cos(r)).toFixed(2)} ${(12 + 7.5 * Math.sin(r)).toFixed(2)}`;
-    };
-    return `M ${p(from)} A 7.5 7.5 0 0 1 ${p(to)}`;
-  };
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" strokeWidth={3.6} style={{ display: 'block' }} aria-hidden>
-      <rect width="24" height="24" rx="6" fill="#fff" />
-      <path d={arc(0, 45)} stroke="#4285f4" />
-      <path d={arc(45, 140)} stroke="#34a853" />
-      <path d={arc(140, 215)} stroke="#fbbc05" />
-      <path d={arc(215, 318)} stroke="#ea4335" />
-      <path d="M12.2 12 H19.5" stroke="#4285f4" />
-    </svg>
-  );
-}
 
 /** 用户自己加的没有专门的颜色：按 id 从这几种里固定挑一种，改名字颜色不变，加了好几个也分得开 */
 const TINTS = [
@@ -106,11 +85,17 @@ export function AiLogo({ brand, id, name, size = 26 }: { brand: AiBrand | null; 
 
 /** `name`：用户自己添加的翻译没有专门的标志，用名字的第一个字 */
 export function ProviderLogo({ id, size = 16, name }: { id: string; size?: number; name?: string }) {
-  if (id === 'google') {
+  const icon = PROVIDER_ICONS[id];
+  if (icon) {
     return (
-      <span style={tile(size)}>
-        <GoogleMark size={size} />
-      </span>
+      <img
+        src={icon}
+        alt=""
+        width={size}
+        height={size}
+        draggable={false}
+        style={{ flex: 'none', display: 'block', objectFit: 'contain', borderRadius: '18%' }}
+      />
     );
   }
   if (id === 'openai') {
@@ -120,12 +105,11 @@ export function ProviderLogo({ id, size = 16, name }: { id: string; size?: numbe
       </span>
     );
   }
-  const badge = BADGES[id];
-  const text = badge?.text ?? initial(name?.trim() || id);
+  const text = initial(name?.trim() || id);
   // 汉字比字母占得满，小一号
   const wide = text.charCodeAt(0) > 0x2e80;
   return (
-    <span style={tile(size, { background: badge?.bg ?? tint(id), fontSize: Math.round(size * (wide ? 0.6 : 0.72)) })}>
+    <span style={tile(size, { background: tint(id), fontSize: Math.round(size * (wide ? 0.6 : 0.72)) })}>
       {text}
     </span>
   );

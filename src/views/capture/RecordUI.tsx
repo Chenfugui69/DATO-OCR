@@ -40,6 +40,7 @@ import { gif, record, system } from '@/lib/ipc';
 import { ensureMedia } from '@/lib/media';
 import { accelLabel } from '@/lib/platform';
 import { PRESET_BLUE, PRESET_YELLOW, presetOf } from '@/lib/presetColors';
+import { videoLengthOptions, videoQualityRange } from '@/lib/recordOptions';
 import { useSettings, useSettingsStore } from '@/lib/settings';
 import type { HotkeyStatus, RecordFormat, RecordSettings, Settings } from '@/lib/types';
 import { Select, Slider, Switch } from '@/ui/controls';
@@ -48,7 +49,7 @@ import { notify, Tooltip } from '@/ui/overlays';
 import type { AnnotationEngine } from '@/views/annotate/engine';
 
 import { overToast, placeToolbar, popsUp, type Rect } from './geometry';
-import { ignoreClick } from './recordGuard';
+import { ignoreClick, RecordWrites } from './recordGuard';
 import { DemoTools } from './RecordPreview';
 import { get, glassAt, set, useOverlay } from './store';
 
@@ -72,11 +73,13 @@ const hms = (ms: number) => {
   return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map((v) => String(v).padStart(2, '0')).join(':');
 };
 
-const saveRecord = (mutate: (r: RecordSettings, all: Settings) => void) =>
-  void useSettingsStore
-    .getState()
-    .update((d) => mutate(d.record, d))
-    .catch(notify.error);
+export const recordWrites = new RecordWrites();
+
+function saveRecord(mutate: (r: RecordSettings, all: Settings) => void) {
+  const write = useSettingsStore.getState().update((d) => mutate(d.record, d));
+  recordWrites.track(write);
+  void write.catch(notify.error);
+}
 
 /** 动图（GIF / APNG）没有声音 */
 const silent = (f: RecordFormat) => f !== 'mp4';
@@ -702,7 +705,7 @@ function SettingsPanel({ settings }: { settings: Settings }) {
           <span className="rec-field__label">
             {t('settings.record.quality')} <em className="cn-numeric">{rec.quality}%</em>
           </span>
-          <Slider value={rec.quality} min={10} max={100} step={5} onChange={(v) => saveRecord((r) => void (r.quality = v))} />
+          <Slider value={rec.quality} {...videoQualityRange} onChange={(v) => saveRecord((r) => void (r.quality = v))} />
         </label>
         <label className="rec-field">
           <span className="rec-field__label">{t('settings.record.codec')}</span>
@@ -740,7 +743,7 @@ function SettingsPanel({ settings }: { settings: Settings }) {
           <span className="rec-field__label">{t('settings.record.maxSeconds')}</span>
           <Select
             value={String(rec.maxSeconds)}
-            options={[60, 180, 300, 600, 1800, 3600].map((v) => ({ value: String(v), label: t('settings.record.minutes', { count: v / 60 }) }))}
+            options={videoLengthOptions(rec.maxSeconds, (count) => t('settings.record.minutes', { count }))}
             onChange={(v) => saveRecord((r) => void (r.maxSeconds = Number(v)))}
           />
         </label>

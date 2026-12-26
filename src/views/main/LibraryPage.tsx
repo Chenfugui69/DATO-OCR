@@ -13,6 +13,7 @@ import { useSettings } from '@/lib/settings';
 import type { Shot } from '@/lib/types';
 import { Button, EmptyState, Spinner } from '@/ui/controls';
 import { ContextMenu, confirmDialog, notify, Tooltip } from '@/ui/overlays';
+import { pickOrder } from '@/views/clipboard-panel/pickOrder';
 import { useCardDrag, useKeyHeld, useMultiPick } from '@/views/clipboard-panel/cardGestures';
 import { ghostItem, PickBar, PickCheck, usePickKeys } from '@/views/clipboard-panel/PickBar';
 
@@ -96,7 +97,8 @@ export function LibraryPage() {
   const ctrlHeld = useKeyHeld('Control');
   const pickMode = ctrlHeld || picked.size > 0;
   useEffect(() => clearPicks(), [filter, debounced, clearPicks]);
-  const pickedInOrder = () => shots.filter((s) => picked.has(s.id)).map((s) => s.id);
+  const pickRanks = useMemo(() => pickOrder(picked, shots), [picked, shots]);
+  const pickedInOrder = () => [...pickRanks.keys()];
   const copyPicked = () => {
     const ids = pickedInOrder();
     if (ids.length) run(library.copyMany(ids).then(() => notify.success(t('clip.copiedMany', { count: ids.length }))));

@@ -65,7 +65,7 @@ use crate::platform::{
 use crate::state::state;
 use crate::{events, imaging, record_camera, record_fx, wm};
 
-/// GIF 最长录多久，到点自动结束（视频的按设置）
+/// GIF / APNG 最长录多久，到点自动结束（视频按设置）
 pub const MAX_SECONDS: u64 = 60;
 /// GIF"原始"分辨率时的最长边（物理像素）。选区更大就等比缩小，GIF 太大哪儿都发不出去
 const MAX_SIDE: u32 = 1600;
@@ -123,6 +123,14 @@ impl RecordFormat {
     /// 动图（GIF / APNG）：剪辑、进度条是重新编码一遍
     pub fn is_animation(self) -> bool {
         self != Self::Mp4
+    }
+
+    fn time_limit(self, rec: &crate::settings::RecordSettings) -> Duration {
+        Duration::from_secs(if self.is_animation() {
+            MAX_SECONDS
+        } else {
+            u64::from(rec.max_seconds.clamp(10, crate::settings::RecordSettings::MAX_VIDEO_SECONDS))
+        })
     }
 
     /// 给用户看的叫法
@@ -666,11 +674,7 @@ fn launch(
         } else {
             video_fps
         },
-        max: Duration::from_secs(if format.is_animation() {
-            MAX_SECONDS
-        } else {
-            u64::from(rec.max_seconds.clamp(10, 3600))
-        }),
+        max: format.time_limit(&rec),
         camera,
         fx,
         keystrokes: rec.keystrokes,
@@ -2014,6 +2018,19 @@ mod tests {
 
     fn solid(w: u32, h: u32, c: [u8; 4]) -> RgbaImage {
         RgbaImage::from_pixel(w, h, image::Rgba(c))
+    }
+
+    #[test]
+    fn video_preferences_are_independent_of_animation_limits() {
+        let mut rec = crate::settings::RecordSettings::default();
+        assert_eq!(RecordFormat::Mp4.time_limit(&rec).as_secs(), 3600);
+        assert_eq!(video_encoding(&rec).quality, 70);
+        assert_eq!(RecordFormat::Gif.time_limit(&rec).as_secs(), 60);
+        assert_eq!(RecordFormat::Apng.time_limit(&rec).as_secs(), 60);
+        rec.max_seconds = 900;
+        rec.quality = 45;
+        assert_eq!(RecordFormat::Mp4.time_limit(&rec).as_secs(), 900);
+        assert_eq!(video_encoding(&rec).quality, 45);
     }
 
     #[test]

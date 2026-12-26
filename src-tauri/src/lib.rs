@@ -882,6 +882,11 @@ fn on_system_event(event: SystemEvent) {
     let Some(app) = APP.get() else { return };
     match event {
         SystemEvent::DisplayChanged | SystemEvent::Resumed => {
+            #[cfg(windows)]
+            {
+                let ui = app.clone();
+                let _ = app.run_on_main_thread(move || tray::icon_changed(&ui));
+            }
             // 插拔屏 / 改分辨率 / 睡眠唤醒后 GPU 侧的抓屏热身状态可能已经没了，
             // 首次 F1 会悄悄慢回 137ms。重新热一次；多个连续事件只热一次。
             if WARMING
@@ -908,7 +913,12 @@ fn on_system_event(event: SystemEvent) {
         }
         SystemEvent::ThemeChanged => {
             let ui = app.clone();
-            let _ = app.run_on_main_thread(move || wm::refresh_visuals(&ui));
+            let _ = app.run_on_main_thread(move || {
+                wm::refresh_visuals(&ui);
+                if platform::brand_icon::refresh_taskbar(&ui, brand_icon::chosen(&ui)) {
+                    tray::icon_changed(&ui);
+                }
+            });
         }
         SystemEvent::SessionEnding => webview_env::session_ending(),
     }
@@ -1007,6 +1017,10 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
         capture::keep_keyboard(window.app_handle(), label);
     }
     if let WindowEvent::ScaleFactorChanged { .. } = event {
+        #[cfg(windows)]
+        if let Some(view) = window.app_handle().get_webview_window(label) {
+            brand_icon::on_window(&view);
+        }
         if label.starts_with(pin::LABEL_PREFIX) {
             pin_live::screen_changed(window.app_handle(), label);
         }

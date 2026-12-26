@@ -4,7 +4,7 @@
 //! 收到 `WM_CLIPBOARDUPDATE` 后**同步**取前台窗口作为来源 —— 异步再取的话前台
 //! 可能已经切走了（规格 05 §1.6）。
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
@@ -34,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::util::{handle_of, hwnd as to_hwnd};
 use super::window_enum;
+use crate::clipboard::file_preview;
 use crate::error::{AppError, AppResult};
 use crate::platform::{ClipboardPayload, ClipboardSnapshot, Picture};
 
@@ -48,6 +49,7 @@ struct Formats {
     html: u32,
     rtf: u32,
     png: u32,
+    image_formats: [u32; 8],
     exclude: u32,
     can_include: u32,
     can_upload: u32,
@@ -64,6 +66,16 @@ fn formats() -> &'static Formats {
             html: RegisterClipboardFormatW(w!("HTML Format")),
             rtf: RegisterClipboardFormatW(w!("Rich Text Format")),
             png: RegisterClipboardFormatW(w!("PNG")),
+            image_formats: [
+                RegisterClipboardFormatW(w!("image/png")),
+                RegisterClipboardFormatW(w!("JFIF")),
+                RegisterClipboardFormatW(w!("JPEG")),
+                RegisterClipboardFormatW(w!("JPG")),
+                RegisterClipboardFormatW(w!("image/jpeg")),
+                RegisterClipboardFormatW(w!("image/bmp")),
+                RegisterClipboardFormatW(w!("WebP")),
+                RegisterClipboardFormatW(w!("image/webp")),
+            ],
             exclude: RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
             can_include: RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
             can_upload: RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
@@ -210,11 +222,18 @@ fn has(format: u32) -> bool {
 
 /// 读出某个 HGLOBAL 格式的全部字节。
 fn read_bytes(format: u32) -> Option<Vec<u8>> {
+    read_bounded(format, usize::MAX)
+}
+
+fn read_bounded(format: u32, limit: usize) -> Option<Vec<u8>> {
     // SAFETY: 剪贴板已打开；GlobalLock 返回的指针在 Unlock 前有效，长度由 GlobalSize 给出。
     unsafe {
         let handle = GetClipboardData(format).ok()?;
         let hg = HGLOBAL(handle.0);
         let size = GlobalSize(hg);
+        if size > limit {
+            return None;
+        }
         let ptr = GlobalLock(hg) as *const u8;
         if ptr.is_null() {
             return None;
@@ -235,13 +254,16 @@ const BMP_FILE_HEADER: usize = 14;
 
 /// 读 CF_DIB / CF_DIBV5：先看信息头里的宽高，超过像素上限的不拷（大图整块拷一次就是几百 MB）。
 /// 返回的数据前面空出 `BMP_FILE_HEADER` 字节，交给 `decode_dib`。
-fn read_dib(format: u32) -> Option<Vec<u8>> {
+fn read_dib(format: u32, limit: usize) -> Option<Vec<u8>> {
     // SAFETY: 剪贴板已打开；GlobalLock 返回的指针在 Unlock 前有效，长度由 GlobalSize 给出，
     // 读信息头前先确认长度够 40 字节。
     unsafe {
         let handle = GetClipboardData(format).ok()?;
         let hg = HGLOBAL(handle.0);
         let size = GlobalSize(hg);
+        if size > limit {
+            return None;
+        }
         let ptr = GlobalLock(hg) as *const u8;
         if ptr.is_null() {
             return None;
@@ -254,10 +276,10 @@ fn read_dib(format: u32) -> Option<Vec<u8>> {
         };
         // 只认 40 字节以上的信息头（BITMAPINFOHEADER / V4 / V5）里的 32 位宽高；
         // 老式的 12 字节 BITMAPCOREHEADER 宽高是 16 位的，撑不到上限，交给解码器
-        let fits = dib.len() >= 40 && (header < 40 || {
+        let fits = dib.len() >= 40 && (header == 12 || (40..=size).contains(&(header as usize)) && {
             let w = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
             let h = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
-            crate::clipboard::image_size_ok(u64::from(w.unsigned_abs()), u64::from(h.unsigned_abs()))
+            w > 0 && h != 0 && crate::clipboard::image_size_ok(w as u64, u64::from(h.unsigned_abs()))
         });
         let out = fits.then(|| {
             let mut file = Vec::with_capacity(BMP_FILE_HEADER + dib.len());
@@ -288,21 +310,64 @@ fn read_files() -> Vec<PathBuf> {
         };
         let drop = HDROP(handle.0);
         let count = DragQueryFileW(drop, u32::MAX, None);
-        let mut files = Vec::with_capacity(count as usize);
+        let mut files = Vec::with_capacity(count.min(500) as usize);
         for i in 0..count.min(500) {
             let len = DragQueryFileW(drop, i, None) as usize;
             let mut buf = vec![0u16; len + 1];
-            DragQueryFileW(drop, i, Some(&mut buf));
-            files.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+            let written = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+            if written > 0 && written <= len {
+                files.push(PathBuf::from(String::from_utf16_lossy(&buf[..written])));
+            }
         }
         files
     }
 }
 
+fn disk_root(path: &Path) -> Option<u8> {
+    let mut components = path.components();
+    let Component::Prefix(prefix) = components.next()? else { return None };
+    let Prefix::Disk(drive) = prefix.kind() else { return None };
+    if components.next()? != Component::RootDir || !components.all(|c| {
+        matches!(c, Component::Normal(name) if !name.as_encoded_bytes().contains(&b':'))
+    }) {
+        return None;
+    }
+    Some(drive)
+}
+
+/// 历史卡片自动加载时不访问 UNC、映射盘、联接点、符号链接或离线云文件。
+/// 只在剪贴板关闭后的入库线程或预览工作线程里查文件系统。
+pub fn local_preview_path(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{
+        GetDriveTypeW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let Some(drive) = disk_root(path) else { return false };
+    let root = [u16::from(drive), 58, 92, 0];
+    // SAFETY: 盘符根目录由四个 UTF-16 单元组成，最后一个为 NUL。
+    let kind = unsafe { GetDriveTypeW(super::util::pcwstr(&root)) };
+    if !matches!(kind, 2 | 3 | 6) { // 可移动、本地固定、内存盘
+        return false;
+    }
+    let skip = FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_OFFLINE.0
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
+    let mut at = PathBuf::new();
+    for part in path.components() {
+        at.push(part);
+        if matches!(part, Component::Normal(_))
+            && !at.symlink_metadata().is_ok_and(|m| m.file_attributes() & skip == 0)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn read_snapshot(owner: Option<HWND>) -> AppResult<ClipboardSnapshot> {
     let f = formats();
     let mut snap = ClipboardSnapshot::default();
-    let mut png: Option<Vec<u8>> = None;
+    let mut encoded: Option<Vec<u8>> = None;
     let mut dib: Option<Vec<u8>> = None;
     {
         let _guard = open(owner)?;
@@ -333,41 +398,56 @@ fn read_snapshot(owner: Option<HWND>) -> AppResult<ClipboardSnapshot> {
                 String::from_utf8_lossy(&b[..end]).into_owned()
             });
         }
-        // 图片只在会被记下时才读：有文件时是文件；有非空文字时入库那边只认文字、图片反正丢掉
-        // （Excel、网页常常文字和位图一起放）；历史关着、或者应用标了"别记"且设置尊重这个标记时也不读
-        let want_image = snap.files.is_empty()
-            && snap.text.as_deref().is_none_or(|t| t.trim().is_empty())
-            && crate::clipboard::want_images(snap.privacy_flagged);
-        if want_image {
-            (png, dib) = read_image_data();
+        // 微信等会同时放一个临时图片文件和位图。保留文件粘贴语义，位图只给预览兜底。
+        // 也有无后缀或 .tmp 的文件，此时只读剪贴板里的位图，绝不按临时后缀直接开文件。
+        let picture_file = matches!(snap.files.as_slice(), [one]
+            if disk_root(one).is_some() && file_preview::may_have_bitmap(one));
+        let plain_image = snap.files.is_empty() && snap.text.as_deref().is_none_or(|t| t.trim().is_empty());
+        if (plain_image || picture_file) && crate::clipboard::want_images(snap.privacy_flagged) {
+            (encoded, dib) = read_image_data(if picture_file { MAX_BACKUP_BYTES } else { usize::MAX });
         }
     }
     // 解码放在关闭剪贴板之后，别让其他程序干等
-    (snap.image, snap.image_png) = decode_image_data(png, dib);
+    (snap.image, snap.image_png) = decode_image_data(encoded, dib);
+    if !snap.files.is_empty() {
+        snap.image_png = None; // 原文件用于粘贴，无需另存 PNG 原图。
+    }
     Ok(snap)
 }
 
-/// 剪贴板里图片的数据：（PNG，位图），只会有一个。剪贴板要已经打开
-fn read_image_data() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-    let png_format = formats().png;
-    if has(png_format) {
-        if let Some(png) = read_bytes(png_format) {
-            return (Some(png), None);
-        }
+/// 剪贴板已打开。标准 PNG 以外也接受 MIME/JFIF。只认真实图像头，跳过空的占位格式。
+fn read_image_data(limit: usize) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let f = formats();
+    let encoded = std::iter::once(f.png)
+        .chain(f.image_formats)
+        .filter(|&format| format != 0 && has(format))
+        .find_map(|format| {
+            let cap = if format == f.png { limit } else { limit.min(MAX_BACKUP_BYTES) };
+            read_bounded(format, cap).filter(|bytes| file_preview::is_image_data(bytes))
+        });
+    // 普通 PNG 截图保持原本的单份读取。临时文件可能消失，系统也不一定装有 WebP 等
+    // 解码器，趁剪贴板还开着取 DIB 备用。临时文件的两种格式合计最多 64 MiB。
+    if limit == usize::MAX && encoded.as_ref().is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")) {
+        return (encoded, None);
     }
+    let remaining = limit.saturating_sub(encoded.as_ref().map_or(0, Vec::len));
     let dib = [u32::from(CF_DIBV5.0), u32::from(CF_DIB.0)]
         .into_iter()
-        .find(|format| has(*format))
-        .and_then(read_dib);
-    (None, dib)
+        .filter(|&format| has(format))
+        .find_map(|format| read_dib(format, remaining));
+    (encoded, dib)
 }
 
 /// 解码 `read_image_data` 给的数据。返回（图，原样的 PNG）。先看文件头里的宽高，太大的不解码
-fn decode_image_data(png: Option<Vec<u8>>, dib: Option<Vec<u8>>) -> (Option<RgbaImage>, Option<Vec<u8>>) {
-    if let Some(bytes) = png.filter(|b| crate::clipboard::encoded_image_ok(b)) {
-        match image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
-            Ok(img) => return (Some(img.into_rgba8()), Some(bytes)),
-            Err(err) => tracing::debug!("剪贴板 PNG 解码失败：{err}"),
+fn decode_image_data(encoded: Option<Vec<u8>>, dib: Option<Vec<u8>>) -> (Option<RgbaImage>, Option<Vec<u8>>) {
+    if let Some(bytes) = encoded {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && crate::clipboard::encoded_image_ok(&bytes) {
+            match image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
+                Ok(img) => return (Some(img.into_rgba8()), Some(bytes)),
+                Err(err) => tracing::debug!("剪贴板 PNG 解码失败：{err}"),
+            }
+        } else if let Some(img) = file_preview::decode_still(&bytes) {
+            return (Some(img), None);
         }
     }
     let image = dib.and_then(|bytes| {
@@ -376,6 +456,47 @@ fn decode_image_data(png: Option<Vec<u8>>, dib: Option<Vec<u8>>) -> (Option<Rgba
             .ok()
     });
     (image, None)
+}
+
+/// 对本地 WebP / TIFF / HEIF 等使用 Windows 已安装的图像解码器。
+/// 输入只能是上层筛过文件头和大小的字节，先校验像素数再申请 RGBA 内存。
+pub fn decode_file_preview(bytes: &[u8]) -> Option<RgbaImage> {
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform, ColorManagementMode,
+        ExifOrientationMode,
+    };
+    use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+
+    let stream = InMemoryRandomAccessStream::new().ok()?;
+    let writer = DataWriter::new().ok()?;
+    writer.WriteBytes(bytes).ok()?;
+    let buffer = writer.DetachBuffer().ok()?;
+    let written = stream.WriteAsync(&buffer).ok()?.join().ok()?;
+    if written as usize != bytes.len() {
+        return None;
+    }
+    drop(buffer);
+    stream.Seek(0).ok()?;
+    let decoder = BitmapDecoder::CreateAsync(&stream).ok()?.join().ok()?;
+    let w = decoder.OrientedPixelWidth().ok()?;
+    let h = decoder.OrientedPixelHeight().ok()?;
+    if w == 0 || h == 0 || !crate::clipboard::image_size_ok(w.into(), h.into()) {
+        return None;
+    }
+    let pixels = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Rgba8,
+            BitmapAlphaMode::Straight,
+            &BitmapTransform::new().ok()?,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )
+        .ok()?
+        .join()
+        .ok()?
+        .DetachPixelData()
+        .ok()?;
+    RgbaImage::from_raw(w, h, pixels.to_vec())
 }
 
 /// 见 `platform::clipboard_read_picture`
@@ -389,7 +510,7 @@ pub fn read_picture() -> Option<Picture> {
                 return Some(Picture::Files(files));
             }
         }
-        read_image_data()
+        read_image_data(usize::MAX)
     };
     decode_image_data(png, dib).0.map(Picture::Image)
 }
@@ -687,6 +808,44 @@ pub fn restore(backup: Backup) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_rejects_network_device_and_relative_paths_without_io() {
+        assert_eq!(disk_root(Path::new(r"D:\cache\image.png")), Some(b'D'));
+        for path in [
+            r"\\server\share\image.png",
+            r"\\?\C:\image.png",
+            r"\\.\pipe\image.png",
+            r"C:relative.jpg",
+            r"C:\..\outside.jpg",
+            r"C:\image.jpg:stream",
+            r".\image.jpg",
+        ] {
+            assert_eq!(disk_root(Path::new(path)), None);
+        }
+    }
+
+    #[test]
+    fn encoded_jpeg_and_dib_fallback_do_not_masquerade_as_png() {
+        let img = RgbaImage::new(13, 8);
+        let jpeg = crate::imaging::encode_jpeg(&img, 90).unwrap();
+        let (decoded, png) = decode_image_data(Some(jpeg), None);
+        assert_eq!(decoded.unwrap().dimensions(), (13, 8));
+        assert!(png.is_none());
+
+        let mut dib = vec![0; BMP_FILE_HEADER];
+        dib.extend(encode_dib(&img));
+        let (decoded, png) = decode_image_data(Some(b"\x89PNG\r\n\x1a\nbroken".to_vec()), Some(dib));
+        assert_eq!(decoded.unwrap().dimensions(), (13, 8));
+        assert!(png.is_none());
+    }
+
+    #[test]
+    fn windows_preview_decoder_uses_memory_only() {
+        let img = RgbaImage::new(13, 8);
+        let encoded = crate::imaging::encode_png(&img).unwrap();
+        assert_eq!(decode_file_preview(&encoded).unwrap().dimensions(), (13, 8));
+    }
 
     #[test]
     fn html_format_roundtrip() {

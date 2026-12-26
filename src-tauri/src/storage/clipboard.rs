@@ -901,11 +901,19 @@ pub fn set_thumb(conn: &Connection, id: i64, thumb: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// 补上 GIF 记录的大小和宽高（早先复制的 GIF 没记）。
-pub fn set_size(conn: &Connection, id: i64, bytes: u64, dims: Option<(u32, u32)>) -> AppResult<()> {
+/// 单个图片文件的预览及原始尺寸一起更新，不改变文件列表和粘贴格式。
+pub fn set_file_preview(
+    conn: &Connection,
+    id: i64,
+    path: Option<&str>,
+    bytes: Option<i64>,
+    width: Option<i64>,
+    height: Option<i64>,
+) -> AppResult<()> {
     conn.execute(
-        "UPDATE clipboard_items SET size_bytes = ?1, width = ?2, height = ?3 WHERE id = ?4",
-        params![bytes as i64, dims.map(|d| d.0), dims.map(|d| d.1), id],
+        "UPDATE clipboard_items SET thumb_path = ?1, size_bytes = ?2, width = ?3, height = ?4
+         WHERE id = ?5 AND type = 'files' AND concealed = 0",
+        params![path, bytes, width, height, id],
     )?;
     Ok(())
 }
@@ -968,6 +976,39 @@ mod tests {
             hash: format!("h-{text}"),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn file_thumbnail_keeps_file_payload_and_respects_concealment() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let files = vec![r"C:\Temp\微信图片.jpg".to_string()];
+            let item = NewClip {
+                kind: "files".into(),
+                files: files.clone(),
+                hash: "image-file".into(),
+                ..Default::default()
+            };
+            let id = insert(c, &item)?;
+            for thumb in ["old.jpg", "new.jpg"] {
+                set_file_preview(c, id, Some(thumb), Some(45), Some(4), Some(7))?;
+                let saved = get_item(c, id)?;
+                assert_eq!(saved.kind, "files");
+                assert_eq!(saved.files, files);
+                assert!(saved.file_path.is_none());
+                assert_eq!(saved.thumb_path.as_deref(), Some(thumb));
+                assert_eq!((saved.width, saved.height), (Some(4), Some(7)));
+            }
+            let hidden = insert(c, &NewClip {
+                concealed: true,
+                hash: "hidden".into(),
+                ..item
+            })?;
+            set_file_preview(c, hidden, Some("private.jpg"), None, None, None)?;
+            assert!(get_item(c, hidden)?.thumb_path.is_none());
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// 到期的验证码：只挑 otp、置顶 / 收藏的不动；短信原文能读回来、也能搜到

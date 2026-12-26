@@ -306,6 +306,7 @@ pub fn test(
     cfg: &MailCodeSettings,
     password_input: Option<&str>,
 ) -> AppResult<()> {
+    crate::net::require_online(app)?;
     if cfg.address.trim().is_empty() {
         return Err(AppError::msg("还没填邮箱地址"));
     }

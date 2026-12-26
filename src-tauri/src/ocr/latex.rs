@@ -172,6 +172,7 @@ fn set(app: &AppHandle, f: impl FnOnce(&mut DownloadStatus)) {
 
 /// 下载并安装。已经在下载就直接返回
 pub async fn install(app: &AppHandle) -> AppResult<()> {
+    net::require_online(app)?;
     // 下载、安装中：界面出问题要自动重启时等它做完（见 `webview_env`）
     let _work = crate::webview_env::working(crate::webview_env::Work::Download);
     let Some(rt) = runtime() else {
@@ -251,13 +252,13 @@ async fn install_inner(app: &AppHandle, rt: &Runtime) -> AppResult<()> {
     let result = async {
         for asset in &MODELS {
             let path = staging.join(asset.name);
-            fetch_ranges(&client, asset.url, asset.size, &path, &progress).await?;
+            net::while_online(app, fetch_ranges(&client, asset.url, asset.size, &path, &progress)).await?;
             verify(&path, asset.size, asset.sha256)?;
         }
         match rt {
             Runtime::TarGz { url, size, sha256 } => {
                 let archive = staging.join("runtime.tgz");
-                fetch_ranges(&client, url, *size, &archive, &progress).await?;
+                net::while_online(app, fetch_ranges(&client, url, *size, &archive, &progress)).await?;
                 verify(&archive, *size, sha256)?;
                 set(app, |s| {
                     s.stage = Some("extracting".into());
@@ -279,7 +280,7 @@ async fn install_inner(app: &AppHandle, rt: &Runtime) -> AppResult<()> {
                 sha256,
             } => {
                 let out = staging.join(LIB);
-                fetch_zip_member(&client, url, member, *size, &out, &progress).await?;
+                net::while_online(app, fetch_zip_member(&client, url, member, *size, &out, &progress)).await?;
                 verify(&out, *size, sha256)?;
             }
         }

@@ -1,6 +1,6 @@
 // 剪贴板卡片的手势，面板（PanelView）和主窗口的剪贴板页（ClipboardPage）共用：
 //
-// - 多选：按住 Ctrl（macOS 上 ⌘ 也行）点卡片 = 勾上 / 取消；按住 Ctrl 在列表上拖 = 拉一个框，框到的都勾上
+// - 多选：按住 Ctrl（macOS 上 ⌘）点卡片 = 勾上 / 取消；按住同一键在列表上拖 = 拉一个框，框到的都勾上
 // - 拖出去粘贴：按住卡片拖（勾了几张、拖的是其中一张就带着全部），在窗口外面松手 = 粘贴到松手的位置；
 //   松在分组标签上 = 归进那个分组。不走系统的拖放（拖放只带得了文字，图片、文件带不出去，
 //   很多程序也不收拖进来的东西），而是自己跟着鼠标，松手时由 Rust 在那儿点一下再粘贴
@@ -13,7 +13,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 
 import { on } from '@/lib/events';
 import { clipboard } from '@/lib/ipc';
-import { modKey } from '@/lib/platform';
+import { isMac, modKey } from '@/lib/platform';
 import type { ClipItem } from '@/lib/types';
 
 /** 拖动超过这么多像素才算拖（不然是点） */
@@ -67,6 +67,8 @@ export function useMultiPick(container: RefObject<HTMLElement | null>, enabled: 
     if (!list || !enabled) return;
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0 || !modKey(e) || e.altKey || e.shiftKey) return;
+      // macOS 的 Control + 单击是系统右键，不能在捕获阶段截走。
+      if (isMac && e.ctrlKey) return;
       // 卡片上的按钮（快捷操作、勾选框）、顶栏的标签、搜索框自己处理
       if (e.target instanceof Element && e.target.closest('button, input, textarea, a, [role="tab"], [data-board-drop]')) return;
       const zone = e.currentTarget as HTMLElement;

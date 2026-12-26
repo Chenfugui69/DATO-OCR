@@ -64,6 +64,39 @@ describe('邮箱', () => {
   });
 });
 
+describe('网址', () => {
+  it('协议、常见裸域名、路径、端口、查询参数和片段一起打，保留句尾标点', () => {
+    expect(kinds('打开（https://docs.example.com/a(b)?page=2&tab=1#ref），谢谢！')).toEqual([
+      ['url', 'https://docs.example.com/a(b)?page=2&tab=1#ref'],
+    ]);
+    expect(kinds('www.example.test/通知 和 example.com.cn/new.')).toEqual([
+      ['url', 'www.example.test/通知'], ['url', 'example.com.cn/new'],
+    ]);
+    expect(kinds('网址：ｈｔｔｐｓ：／／ｅｘａｍｐｌｅ．ｃｏｍ')).toEqual([['url', 'ｈｔｔｐｓ：／／ｅｘａｍｐｌｅ．ｃｏｍ']]);
+    expect(kinds('http://192.0.2.1:8080/docs')).toEqual([['url', 'http://192.0.2.1:8080/docs']]);
+    expect(kinds('http://192.0.2.1:8080/docs', ['ipv4'])).toEqual([['ipv4', '192.0.2.1:8080']]);
+  });
+
+  it('不把邮箱、文件名、纯 IP、版本号或一般正文当成网址', () => {
+    expect(kinds('test@docs.example.com.cn 192.0.2.1 report.txt index.html v1.2.3 示例文档', ['url'])).toEqual([]);
+    expect(kinds('test@example.com demo.com.txt example.net2 http://256.1.2.3', ['url'])).toEqual([]);
+    expect(kinds('请联系 a@example.com 或访问 example.org。', ['url'])).toEqual([['url', 'example.org']]);
+    expect(kinds('请联系 a@example.com 或访问 example.org。', ['email'])).toEqual([['email', 'a@example.com']]);
+  });
+
+  it('含有令牌的链接可按网址或令牌分别处理，邻近正文不整行遮盖', () => {
+    const token = '9e107d9d372bb6826bd81d3542a419d6';
+    const url = 'https://example.com/preview?id=' + token;
+    const text = '链接 ' + url + ' 谢谢';
+    expect(kinds(text)).toEqual([['url', url]]);
+    expect(kinds(text, ['secret'])).toEqual([['secret', token]]);
+    const block = { text, x: 0, y: 0, width: 620, height: 16 };
+    const rect = redactRegions([block], ['url'])[0]!.rect;
+    expect(rect.x).toBeGreaterThan(16);
+    expect(rect.x + rect.width).toBeLessThan(block.width - 16);
+  });
+});
+
 describe('身份证号', () => {
   it('校验位', () => {
     expect(validIdCard('11010519491231002X')).toBe(true);
@@ -250,7 +283,12 @@ describe('位置', () => {
   });
 
   it('设置里的类别', () => {
-    expect(redactKindsOf(undefined)).toHaveLength(6);
+    expect(redactKindsOf(undefined)).toEqual(['avatar', 'nickname', 'preview', 'phone', 'email', 'idCard', 'bankCard', 'ipv4', 'secret', 'url', 'message']);
+    expect(redactKindsOf(['chat'])).toEqual(['avatar', 'nickname', 'preview', 'message']);
+    expect(redactKindsOf(['message', 'email', 'chat', 'avatar'])).toEqual(['avatar', 'nickname', 'preview', 'email', 'message']);
+    expect(redactKindsOf(['nickname', 'url'])).toEqual(['nickname', 'url']);
+    expect(redactKindsOf([])).toEqual([]);
+    expect(findSensitive('明天见 13800138000', ['avatar', 'nickname', 'message'])).toEqual([]);
     expect(redactKindsOf(['email', 'bogus', 'phone'])).toEqual(['phone', 'email']);
   });
 

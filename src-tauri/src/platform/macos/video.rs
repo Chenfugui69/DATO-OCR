@@ -519,10 +519,12 @@ pub fn export(
     // SAFETY: 组合、读写器都在这个线程上建和用，参数是刚建好的对象；样本缓冲只在这一轮里用
     unsafe {
         let asset = AVURLAsset::URLAssetWithURL_options(&src_url, None);
-        let total = media::to_ns(asset.duration());
+        let total = media::to_ns(asset.duration()).max(0);
         let start = (edit.start_ms as i64 * 1_000_000).clamp(0, total);
         let end = (edit.end_ms as i64 * 1_000_000).clamp(start, total);
-        if end - start < 100_000_000 {
+        // record_edit 已校验最小剪辑长度。整段不足 100ms 的录制也能变速或混音，
+        // 这里只拒绝按实际素材时长截取后为空的范围。
+        if end <= start {
             return Err(AppError::msg("剪出来的片段太短了"));
         }
         let comp = AVMutableComposition::composition();
@@ -741,6 +743,32 @@ pub fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 用合成帧验证极短 MP4 的整段变速，不采集屏幕和声音。
+    #[test]
+    #[ignore = "需要 macOS 的 AVFoundation 编码器和 CHENOCR_SMOKE_OUT 临时目录"]
+    fn smoke_video_short_silent_export() {
+        let dir = std::path::PathBuf::from(std::env::var("CHENOCR_SMOKE_OUT").unwrap());
+        let (raw, cut) = (dir.join("short-raw.mp4"), dir.join("short-cut.mp4"));
+        let encoding = VideoEncoding::default();
+        let mut writer = VideoWriter::create(
+            &raw,
+            320,
+            240,
+            30,
+            VideoOptions { system_audio: false, microphone: false, encoding },
+        )
+        .unwrap();
+        writer.start(Instant::now());
+        for (ms, shade) in [(0, 64), (33, 192)] {
+            let frame = RgbaImage::from_pixel(320, 240, image::Rgba([shade, 0, 128, 255]));
+            writer.push(&frame, ms).unwrap();
+        }
+        writer.finish(66).unwrap();
+        let edit = VideoEdit { start_ms: 0, end_ms: 66, speed: 0.5 };
+        export(&raw, &cut, edit, encoding, false).unwrap();
+        assert!(std::fs::metadata(cut).unwrap().len() > 0);
+    }
 
     /// 真录一段（2 秒画面 + 系统声音），再剪 0.5s..1.5s、2 倍速导出。要屏幕录制权限：
     /// `CHENOCR_SMOKE_OUT=/某个目录 cargo test --lib -- --ignored smoke_video_audio_export --nocapture`

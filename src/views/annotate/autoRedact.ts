@@ -3,25 +3,59 @@
 // 加出来的就是普通的框选打码（和手动画的同一种），一次加的算一步撤销，每块都能单独选中、拖动、删掉。
 // 识字要一两秒：同一时间只跑一个，再点一下按钮取消。识字本身停不下来（后端引擎在跑），取消只是不要它的结果了。
 
-import { useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 
 import i18n from '@/i18n';
-import type { OcrTextBlock } from '@/lib/types';
+import type { OcrTextBlock, SessionInfo } from '@/lib/types';
 import { notify } from '@/ui/overlays';
 import type { Rect } from '@/views/capture/geometry';
+import type { MultiFrames } from '@/views/capture/multiFrames';
 
+import { chatLayout, chatMasks, coveredBy, type ChatLayout } from './chatRedact';
 import type { AnnotationEngine } from './engine';
 import { newId, type Annotation, type ToolOptions } from './model';
+import type { PixelSource } from './pixels';
 import { redactKindsOf, redactRegions } from './redact';
+import { CHAT_KINDS } from './redactProfiles';
+
+/** 在选区稳定后再提示；点得更快时立即算同一份结果。不保留上一个选区的像素或提示。 */
+export function useChatRedact(
+  pixels: PixelSource | null,
+  kinds: readonly string[] | undefined,
+  scale: number,
+  session?: SessionInfo | null,
+  selection?: Rect,
+  multi?: MultiFrames | null,
+) {
+  const enabled = redactKindsOf(kinds).some((kind) => CHAT_KINDS.includes(kind));
+  const scan = useMemo(() => {
+    if (!pixels || !enabled) return null;
+    const frames = multi?.frames.map((f) => f.rect) ?? [selection ?? { x: 0, y: 0, width: pixels.width, height: pixels.height }];
+    let result: ChatLayout | undefined;
+    return { key: Symbol(), read: () => (result ??= chatLayout(pixels, frames, scale, session ?? undefined)) };
+  }, [pixels, enabled, scale, session, selection, multi]);
+  const [hint, setHint] = useState<symbol | null>(null);
+  useEffect(() => {
+    if (!scan) return;
+    const timer = window.setTimeout(() => {
+      if (scan.read().hint) setHint(scan.key);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [scan]);
+  return { hint: scan?.key === hint, read: scan?.read };
+}
 
 /** 识出来的矩形 → 打码标注，样子和颜色用工具条上现在选着的 */
 export function redactAnnotations(
   blocks: OcrTextBlock[],
   kinds: readonly string[] | null | undefined,
-  o: { clip: Rect | null; scale: number; mosaic: ToolOptions['mosaic'] },
+  o: { clip: Rect | null; scale: number; mosaic: ToolOptions['mosaic']; chat?: ChatLayout; pixels?: PixelSource | null },
 ): Annotation[] {
-  const regions = redactRegions(blocks, redactKindsOf(kinds), { clip: o.clip, minPad: 2 * o.scale });
-  return regions.map((r) => ({ kind: 'mosaicRect', id: newId(), rect: r.rect, mode: o.mosaic.mode, color: o.mosaic.color }));
+  const enabled = redactKindsOf(kinds);
+  const patches = o.chat ? chatMasks(o.chat, blocks, o.scale, enabled) : [];
+  const regions = redactRegions(blocks, enabled, { clip: o.clip, minPad: 2 * o.scale, pixels: o.pixels });
+  const rects = [...patches, ...regions.map((r) => r.rect).filter((r) => !coveredBy(patches, r))];
+  return rects.map((rect) => ({ kind: 'mosaicRect', id: newId(), rect, mode: o.mosaic.mode, color: o.mosaic.color }));
 }
 
 let running: number | null = null;
@@ -36,6 +70,13 @@ const subscribe = (fn: () => void) => {
 /** 正在识字找敏感内容 */
 export function redactBusy(): boolean {
   return running !== null;
+}
+
+/** 快捷键和按钮走同一个同步检查。此时标注还没落图，不能导出或把原图送去识别。 */
+export function blockDuringRedact(): boolean {
+  if (!redactBusy()) return false;
+  notify.info(i18n.t('redact.wait'));
+  return true;
 }
 
 /** 工具条上按钮的转圈状态跟着它 */
@@ -57,7 +98,8 @@ export function cancelRedact(silent = false) {
  */
 export async function runRedact(p: {
   engine: AnnotationEngine;
-  fetch: () => Promise<OcrTextBlock[]>;
+  fetch: (current: () => boolean) => Promise<OcrTextBlock[]>;
+  chat?: () => ChatLayout;
   kinds: readonly string[] | null | undefined;
   clip: Rect | null;
   scale: number;
@@ -69,7 +111,8 @@ export async function runRedact(p: {
     cancelRedact();
     return null;
   }
-  if (redactKindsOf(p.kinds).length === 0) {
+  const enabled = redactKindsOf(p.kinds);
+  if (enabled.length === 0) {
     notify.info(i18n.t('redact.noKinds'));
     return null;
   }
@@ -77,22 +120,35 @@ export async function runRedact(p: {
   running = id;
   changed();
   const mine = () => running === id;
+  const current = () => mine() && p.stillValid();
   try {
-    const blocks = await p.fetch();
-    if (!mine() || !p.stillValid()) return null;
-    const list = redactAnnotations(blocks, p.kinds, { clip: p.clip, scale: p.scale, mosaic: p.mosaic() });
+    const chat = p.chat?.();
+    // 只勾头像时无需等待识字引擎，也不受识字模型缺失或失败影响。
+    const avatarOnly = enabled.length === 1 && enabled[0] === 'avatar';
+    let blocks: OcrTextBlock[] = [];
+    let partial = false;
+    try {
+      if (!avatarOnly) blocks = await p.fetch(current);
+    } catch (err) {
+      // 识字引擎异常时仍可盖住已经找到的气泡，但不能暗示所有文字都盖好了。
+      if (!chat || !chatMasks(chat, [], p.scale, enabled).length) throw err;
+      partial = true;
+    }
+    if (!current()) return null;
+    const list = redactAnnotations(blocks, enabled, { clip: p.clip, scale: p.scale, mosaic: p.mosaic(), chat, pixels: p.engine.backdrop.pixels });
     if (!list.length) {
-      notify.info(i18n.t(blocks.length ? 'redact.none' : 'redact.noText'));
+      notify.info(i18n.t(avatarOnly || blocks.length ? 'redact.none' : 'redact.noText'));
       return 0;
     }
     if (p.engine.text) p.engine.commitText();
     p.engine.select(null);
     // 一次加的这一批算一步撤销
     p.engine.addAll(list);
-    notify.success(i18n.t('redact.done', { count: list.length }));
+    if (partial || (!avatarOnly && !blocks.length)) notify.info(i18n.t('redact.chatPartial'));
+    else notify.success(i18n.t('redact.done', { count: list.length }));
     return list.length;
   } catch (err) {
-    if (!mine()) return null;
+    if (!current()) return null;
     notify.error(i18n.t('redact.failed', { reason: err instanceof Error ? err.message : String(err) }));
     return null;
   } finally {

@@ -3,7 +3,7 @@
 //! Antigravity、VS Code 这类编辑器的聊天框，剪贴板里有好几个文件时只取第一个，后面的直接丢掉，也不提示
 //! （拖进去的倒是全收，所以 macOS 上从面板拖出去没有这个问题）。认出对方是它们、又有两个以上图片或文件时改成：
 //! 写一个 → 按粘贴 → 等它读完 → 写下一个，最后把用户原来的剪贴板放回去。
-//! 别的程序、只有文字、只有一个文件的都不走这里，照平常的贴（见 `panel`）。
+//! 也可以从面板菜单手动开启。只有文字或单个文件时照平常粘贴（见 `panel`）。
 //!
 //! 对方什么时候读完是不知道的，只能固定等一会儿。每写一个、每按一次之前都看一眼：窗口换了、键盘归了别人、
 //! 剪贴板里换了别的东西，就停下，告诉用户贴了几个。
@@ -83,7 +83,7 @@ pub struct Job {
 impl Job {
     /// 剪贴板历史里的几条，贴到 `target`。用不着一个一个贴的返回 None
     pub fn of_clips(app: &AppHandle, ids: &[i64], plain: bool, target: Option<WindowHandle>) -> AppResult<Option<Self>> {
-        let Some(target) = target.filter(|t| takes_first_only(*t)) else {
+        let Some(target) = target.filter(|t| takes_first_only(app, *t)) else {
             return Ok(None);
         };
         let st = state(app);
@@ -107,10 +107,10 @@ impl Job {
     }
 
     /// 已经合成一份的（截图库里选中的几张），贴到 `target`。用不着一个一个贴的返回 None
-    pub fn of_payload(payload: &ClipboardPayload, target: Option<WindowHandle>) -> Option<Self> {
+    pub fn of_payload(app: &AppHandle, payload: &ClipboardPayload, target: Option<WindowHandle>) -> Option<Self> {
         let ClipboardPayload::Files(files) = payload else { return None };
         let pieces: Vec<_> = files.iter().cloned().map(Piece::File).collect();
-        let target = target.filter(|t| worth_it(&pieces) && takes_first_only(*t))?;
+        let target = target.filter(|t| worth_it(&pieces) && takes_first_only(app, *t))?;
         Some(Self { target, pieces, touch: None })
     }
 
@@ -189,8 +189,13 @@ fn tell(app: &AppHandle, done: usize, total: usize, missing: usize, end: &End) {
     }
 }
 
-fn takes_first_only(target: WindowHandle) -> bool {
-    platform::app_id_of(target).is_some_and(|id| listed(&id))
+fn takes_first_only(app: &AppHandle, target: WindowHandle) -> bool {
+    let manually = state(app).settings.read().clipboard.paste_files_individually;
+    use_separate_paste(manually, platform::app_id_of(target).as_deref())
+}
+
+fn use_separate_paste(manually: bool, app_id: Option<&str>) -> bool {
+    manually || app_id.is_some_and(listed)
 }
 
 fn listed(app_id: &str) -> bool {
@@ -375,6 +380,21 @@ mod tests {
         for other in ["", "wechat.exe", "com.google.chrome", "chrome.exe", "vscode", "code", "com.microsoft.vscode.helper"] {
             assert!(!listed(other), "{other}");
         }
+    }
+
+    #[test]
+    fn manual_mode_sends_each_file_in_click_order_even_for_unknown_targets() {
+        assert!(!use_separate_paste(false, Some("other.exe")));
+        assert!(use_separate_paste(false, Some("code.exe")));
+        assert!(use_separate_paste(true, Some("other.exe")));
+        assert!(use_separate_paste(true, None));
+        let mut desk = Fake::default();
+        let pieces = join_texts(vec![file("middle.png"), file("right.jpg"), file("left.png")]);
+        let (done, end) = paste_each(&mut desk, &pieces);
+        assert!(done == 3 && matches!(end, End::All));
+        let writes: Vec<_> = desk.log.iter().filter(|s| s.starts_with('写')).map(String::as_str).collect();
+        assert_eq!(writes, ["写 middle.png", "写 right.jpg", "写 left.png"]);
+        assert_eq!(desk.log.iter().filter(|s| *s == "按").count(), 3);
     }
 
     #[test]

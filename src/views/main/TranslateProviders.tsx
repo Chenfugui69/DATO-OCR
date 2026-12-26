@@ -163,7 +163,7 @@ export function TranslateProvidersGroup({ settings, set }: SettingsPageProps) {
                 p?.state === 'ok' ? (
                   t('settings.translate.probeOk', { ms: p.ms })
                 ) : p?.state === 'fail' ? (
-                  <span className="set-row__error">{t('settings.translate.probeFail')}</span>
+                  <span className="set-row__error">{r.meta?.free ? p.error : t('settings.translate.probeFail')}</span>
                 ) : p ? (
                   // 从右键菜单里检测的，弹窗没开，在这里说一声
                   t('settings.ai.state.agyChecking')

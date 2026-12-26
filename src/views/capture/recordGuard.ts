@@ -43,6 +43,32 @@ export function recordKey(at: { recordPrep: boolean; recordGo: boolean; countdow
   return at.recordGo ? 'starting' : 'start';
 }
 
+/** 录制栏上的值先在页面显示，Rust 开录时才从设置取。等写完再开录，倒数期间的改动也要算。 */
+export class RecordWrites {
+  private readonly pending = new Set<Promise<unknown>>();
+  private failures = 0;
+
+  track(write: Promise<unknown>) {
+    this.pending.add(write);
+    void write.then(
+      () => this.pending.delete(write),
+      () => {
+        this.pending.delete(write);
+        this.failures++;
+      },
+    );
+  }
+
+  /** 记下按下开始时的状态。期间写失败就中止这次开始，下一次可正常重试。 */
+  beforeStart() {
+    const failures = this.failures;
+    return async () => {
+      while (this.pending.size) await Promise.allSettled(this.pending);
+      return failures === this.failures;
+    };
+  }
+}
+
 /**
  * 点了开始，摄像头这次录不录，告诉后端的和录制栏上显示的一致：
  * - 检测过没有画面（按钮显示成没开）：设置里开着也不录

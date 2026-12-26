@@ -16,7 +16,8 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     host: false,
-    watch: { ignored: ['**/src-tauri/**'] },
+    // 绿色测试版运行时 WebView2 会锁住数据文件。开发服务器不应监听发布目录。
+    watch: { ignored: ['**/src-tauri/**', '**/release/**', '**/.claude/**', '**/photo/**'] },
   },
   envPrefix: ['VITE_', 'TAURI_ENV_'],
   build: {

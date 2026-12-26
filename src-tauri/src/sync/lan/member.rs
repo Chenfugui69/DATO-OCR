@@ -363,7 +363,15 @@ impl Member {
             on_address,
             client: http_client(),
         };
-        tauri::async_runtime::spawn(run(ctx, stop_rx));
+        // 离线或停用同步时，发现主机、连接和发送也要能立刻取消。
+        let mut stopped = stop_rx.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => {},
+                _ = run(ctx, stop_rx) => {},
+            }
+        });
         Self {
             status,
             outbox,

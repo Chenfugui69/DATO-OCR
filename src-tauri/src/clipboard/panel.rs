@@ -508,7 +508,7 @@ fn click_drop_point(at: Option<(i32, i32)>) {
 /// 把 `payload` 粘贴到鼠标现在的位置：收起面板，在那儿点一下，再粘贴（主窗口截图库、识字记录拖出去也走这里）
 pub fn paste_at_cursor(app: &AppHandle, payload: &platform::ClipboardPayload, touch: Option<i64>) -> AppResult<()> {
     let at = super::ghost::take_release_point().or_else(platform::cursor_position);
-    if let Some(job) = Job::of_payload(payload, drop_target(at)) {
+    if let Some(job) = Job::of_payload(app, payload, drop_target(at)) {
         return drop_job(app, job, at);
     }
     paste_at(app, payload, touch, at)

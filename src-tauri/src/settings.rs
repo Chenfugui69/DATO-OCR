@@ -197,7 +197,7 @@ impl Default for RecordSettings {
     fn default() -> Self {
         Self {
             resolution: "1080p".into(),
-            quality: 50,
+            quality: crate::platform::VideoEncoding::default().quality,
             codec: "h264".into(),
             separate_audio_tracks: false,
             gif_resolution: "720p".into(),
@@ -208,7 +208,7 @@ impl Default for RecordSettings {
             camera: false,
             camera_position: "bottom-right".into(),
             camera_size: "medium".into(),
-            max_seconds: 300,
+            max_seconds: Self::MAX_VIDEO_SECONDS,
             edit_before_save: false,
             format: "mp4".into(),
             trail_color: String::new(),
@@ -231,6 +231,8 @@ impl Default for RecordSettings {
 }
 
 impl RecordSettings {
+    pub const MAX_VIDEO_SECONDS: u32 = 60 * 60;
+
     fn sanitize(&mut self) {
         if !matches!(self.resolution.as_str(), "original" | "1080p" | "720p") {
             self.resolution = "1080p".into();
@@ -257,7 +259,7 @@ impl RecordSettings {
         if !matches!(self.camera_size.as_str(), "small" | "medium" | "large") {
             self.camera_size = "medium".into();
         }
-        self.max_seconds = self.max_seconds.clamp(10, 3600);
+        self.max_seconds = self.max_seconds.clamp(10, Self::MAX_VIDEO_SECONDS);
         if !matches!(self.format.as_str(), "mp4" | "gif" | "apng") {
             self.format = "mp4".into();
         }
@@ -561,10 +563,10 @@ pub struct CaptureSettings {
     /// 工具条上隐藏的按钮（设置里点图标切换；完成、取消不能藏）
     pub toolbar_hidden: Vec<String>,
     /// 按钮组：几个按钮合成工具条上的一个，点一下弹出二级工具条。组在上面的顺序里写作 `group:组名`，
-    /// 组里的按钮不再单独出现在顺序里。默认有一个「识别」组：二维码、表格、公式
+    /// 组里的按钮不再单独出现在顺序里。旧版没有这个字段，先留空，迁移时再按原先的顺序补。
+    #[serde(default)]
     pub toolbar_groups: Vec<ToolbarGroup>,
-    /// 截图工具条的样子：glass = 半透明的玻璃条（默认）| frosted = 磨砂玻璃（像剪贴板面板，模糊底下的画面）
-    /// | flat = 扁平（不透明、不模糊，低配机器用）
+    /// 截图工具条的样子：glass = 半透明 | frosted = 磨砂玻璃 | flat = 扁平（默认）
     pub toolbar_style: String,
     /// copy | copyAndSave
     pub finish_action: String,
@@ -575,8 +577,12 @@ pub struct CaptureSettings {
     /// png | jpg
     pub image_format: String,
     pub jpg_quality: u8,
-    /// 自动打码识别哪几类：phone | email | idCard | bankCard | ipv4 | secret（默认全开）
-    pub redact_kinds: Vec<String>,
+    /// 截图和编辑器的默认打码档位。工具条可为当前图片临时换档。
+    pub redact_level: String,
+    pub redact_profiles: RedactProfiles,
+    /// 旧版只有一套类别，读入后并到中档。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redact_kinds: Option<Vec<String>>,
     /// 多选框拼图：框和框之间空出来的地方怎么填
     pub collage: CollageSettings,
     /// 截图上传（自定义 HTTP 图床）；令牌不在这里，在密钥表里（见 upload.rs）
@@ -634,7 +640,56 @@ impl CollageSettings {
 }
 
 /// 自动打码认识的几类敏感内容（和前端 redact.ts 的 REDACT_KINDS 一致）
-pub const REDACT_KINDS: [&str; 6] = ["phone", "email", "idCard", "bankCard", "ipv4", "secret"];
+pub const REDACT_KINDS: [&str; 11] = [
+    "avatar", "nickname", "preview", "phone", "email", "idCard", "bankCard", "ipv4", "secret", "url", "message",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RedactProfiles {
+    pub low: Vec<String>,
+    pub medium: Vec<String>,
+    pub high: Vec<String>,
+}
+
+impl Default for RedactProfiles {
+    fn default() -> Self {
+        Self {
+            low: owned(&["avatar", "nickname", "preview"]),
+            medium: owned(&["avatar", "nickname", "preview", "phone", "email", "idCard", "bankCard", "ipv4", "secret"]),
+            high: owned(&REDACT_KINDS),
+        }
+    }
+}
+
+impl RedactProfiles {
+    fn sanitize(&mut self, legacy: Option<Vec<String>>, chat_was_optional: bool) {
+        if let Some(mut kinds) = legacy {
+            // 旧版默认会整段遮住聊天。默认中档保留正文，高档仍能遮住整段。
+            // 用户曾明确取消聊天、只勾部分字段或全关的，继续尊重原选择。
+            let old = ["phone", "email", "idCard", "bankCard", "ipv4", "secret"];
+            let has_chat = kinds.iter().any(|k| k == "chat");
+            let was_default = old.iter().all(|key| kinds.iter().any(|k| k == key))
+                && (has_chat || !chat_was_optional);
+            if !was_default {
+                if has_chat {
+                    kinds.extend(owned(&["avatar", "nickname", "preview", "message"]));
+                }
+                self.medium = kinds;
+            }
+        }
+        for profile in [&mut self.low, &mut self.medium, &mut self.high] {
+            let mut seen = Vec::new();
+            profile.retain(|kind| {
+                if !REDACT_KINDS.contains(&kind.as_str()) || seen.contains(kind) {
+                    return false;
+                }
+                seen.push(kind.clone());
+                true
+            });
+        }
+    }
+}
 
 impl Default for CaptureSettings {
     fn default() -> Self {
@@ -665,7 +720,7 @@ impl Default for CaptureSettings {
             record_handles: "halfBar".into(),
             snap_threshold: 8,
             right_click: "none".into(),
-            toolbar_tools: owned(&TOOLBAR_TOOLS),
+            toolbar_tools: owned(&DEFAULT_TOOLS),
             toolbar_actions: owned(&DEFAULT_ACTIONS),
             toolbar_groups: default_groups(),
             toolbar_order: owned(&TOOLBAR_ORDER),
@@ -677,7 +732,9 @@ impl Default for CaptureSettings {
             file_name_template: DEFAULT_FILE_NAME.into(),
             image_format: "png".into(),
             jpg_quality: 92,
-            redact_kinds: owned(&REDACT_KINDS),
+            redact_level: "medium".into(),
+            redact_profiles: RedactProfiles::default(),
+            redact_kinds: None,
             collage: CollageSettings::default(),
             upload: crate::upload::UploadSettings::default(),
             extra: Map::new(),
@@ -685,7 +742,7 @@ impl Default for CaptureSettings {
     }
 }
 
-/// 截图工具条三组按钮的默认顺序：绘制工具、识字翻译那一组、最右边那一组。
+/// 所有绘制工具。校验和补全用户顺序用完整列表，不能用收起的默认布局。
 pub const TOOLBAR_TOOLS: [&str; 12] = [
     "rect",
     "ellipse",
@@ -715,6 +772,10 @@ pub const TOOLBAR_ACTIONS: [&str; 9] = [
 ];
 /// upload：上传到图床并复制链接（没设置上传接口时工具条上不显示）
 pub const TOOLBAR_ORDER: [&str; 6] = ["undo", "save", "upload", "pin", "cancel", "done"];
+/// 新装和「恢复默认顺序」的第一排，与前端 DEFAULT_TOOLS 一致。
+const DEFAULT_TOOLS: [&str; 8] = [
+    "rect", "ellipse", "arrow", "pen", "group:markers", "mosaic", "text", "eraser",
+];
 /// 新装时中间那一组的顺序（二维码、表格、公式在「识别」组里）。和前端 types.ts 的 MID_ACTIONS 一致，要改一起改：
 /// 不一致的话设置页的「恢复默认顺序」会一直显示成改过
 const DEFAULT_ACTIONS: [&str; 7] = [
@@ -739,12 +800,23 @@ pub struct ToolbarGroup {
     pub items: Vec<String>,
 }
 
-fn default_groups() -> Vec<ToolbarGroup> {
-    vec![ToolbarGroup {
+fn recognize_group() -> ToolbarGroup {
+    ToolbarGroup {
         id: "recognize".into(),
         name: String::new(),
         items: owned(&["qr", "table", "formula"]),
-    }]
+    }
+}
+
+fn default_groups() -> Vec<ToolbarGroup> {
+    vec![
+        recognize_group(),
+        ToolbarGroup {
+            id: "markers".into(),
+            name: String::new(),
+            items: owned(&["highlight", "counter", "measure", "watermark", "template"]),
+        },
+    ]
 }
 
 /// 按钮组理顺：组名不重复、组里只放绘制工具或中间那组的按钮（同一类）、一个按钮只在一个组里，
@@ -835,7 +907,13 @@ fn migrate_recognize_group(c: &mut CaptureSettings) {
         pos.min(c.toolbar_actions.len()),
         format!("{GROUP_PREFIX}recognize"),
     );
-    c.toolbar_groups = default_groups();
+    // 没有保存过绘制工具顺序的配置，会收到带有 group:markers 的新默认顺序。
+    // 已有的旧顺序只迁移识别组，不能把用户排好的绘制工具收起来。
+    c.toolbar_groups = if c.toolbar_tools == DEFAULT_TOOLS {
+        default_groups()
+    } else {
+        vec![recognize_group()]
+    };
 }
 
 /// 老版本工具条上「录制 GIF」「录制视频」是两个按钮，现在合成一个「录制」（格式在录制栏里选）：
@@ -1354,12 +1432,12 @@ impl Default for TranslateSettings {
     fn default() -> Self {
         Self {
             target_language: "auto".into(),
-            // 默认顺序：有道、必应、谷歌、腾讯；要自己填密钥的两个排在后面、默认不开
+            // 腾讯交互翻译网页近期无法连接，新安装默认关。旧设置中手动启用的记录仍保留。
             providers: ["youdao", "bing", "google", "transmart", "deepl", "openai"]
                 .iter()
                 .map(|id| ProviderEntry {
                     id: (*id).into(),
-                    enabled: !matches!(*id, "deepl" | "openai"),
+                    enabled: !matches!(*id, "transmart" | "deepl" | "openai"),
                 })
                 .collect(),
             show_all_providers: true,
@@ -1598,6 +1676,8 @@ pub struct ClipboardSettings {
     pub scroll_feel: String,
     /// 面板里点一下就粘贴（默认要双击，单击只是选中）
     pub single_click_paste: bool,
+    /// 多选粘贴或拖放时逐个发送文件，兼容一次只接收一个附件的程序。
+    pub paste_files_individually: bool,
     pub max_text_mb: u32,
     pub max_image_mb: u32,
     /// 应用标了"不要记录"的内容（密码管理器复制的密码）怎么办：
@@ -1722,6 +1802,7 @@ impl Default for ClipboardSettings {
             peek_size: "medium".into(),
             scroll_feel: "smooth".into(),
             single_click_paste: false,
+            paste_files_individually: false,
             max_text_mb: 5,
             max_image_mb: 30,
             privacy_mode: "protect".into(),
@@ -1982,14 +2063,25 @@ impl Settings {
         }
         c.snap_threshold = c.snap_threshold.min(32);
         c.jpg_quality = c.jpg_quality.clamp(40, 100);
-        // 自动打码的类别：不认识的去掉、重复的去掉（全不勾也行，按钮点了就提示没找到）
-        let mut kinds: Vec<String> = Vec::new();
-        for k in c.redact_kinds.drain(..) {
-            if REDACT_KINDS.contains(&k.as_str()) && !kinds.contains(&k) {
-                kinds.push(k);
+        if !matches!(c.redact_level.as_str(), "low" | "medium" | "high") {
+            c.redact_level = "medium".into();
+        }
+        let chat_was_optional = c.extra.remove("redactChatV1").is_some();
+        c.redact_profiles.sanitize(c.redact_kinds.take(), chat_was_optional);
+        // 摘要从聊天正文中拆出。只迁移一次，保留全关、仅头像、仅敏感字段等选择。
+        if c.extra.insert("redactPreviewV1".into(), Value::Bool(true)).is_none() {
+            let profiles = &mut c.redact_profiles;
+            for kinds in [&mut profiles.low, &mut profiles.medium, &mut profiles.high] {
+                if kinds.iter().any(|k| k == "preview") {
+                    continue;
+                }
+                if let Some(i) = kinds.iter().position(|k| k == "nickname") {
+                    kinds.insert(i + 1, "preview".into());
+                } else if let Some(i) = kinds.iter().position(|k| k == "message") {
+                    kinds.insert(i, "preview".into());
+                }
             }
         }
-        c.redact_kinds = kinds;
         c.collage.sanitize();
         c.upload.sanitize();
         if !matches!(c.color_format.as_str(), "hex" | "rgb" | "hsl") {
@@ -2286,6 +2378,38 @@ mod tests {
     }
 
     #[test]
+    fn compact_tools_are_only_the_initial_layout() {
+        let mut c = CaptureSettings::default();
+        fix_toolbar(&mut c);
+        assert_eq!(c.toolbar_tools, DEFAULT_TOOLS);
+        assert_eq!(c.toolbar_groups, default_groups());
+        c.toolbar_groups.retain(|group| group.id != "markers");
+        c.toolbar_tools = owned(&TOOLBAR_TOOLS);
+        c.toolbar_tools.swap(0, 4);
+        c.toolbar_hidden = owned(&["template", "undo"]);
+        let manual = c.toolbar_tools.clone();
+        for _ in 0..2 {
+            fix_toolbar(&mut c);
+            assert_eq!(c.toolbar_tools, manual);
+            assert_eq!(c.toolbar_hidden, ["template", "undo"]);
+            assert_eq!(c.toolbar_groups, [recognize_group()]);
+        }
+    }
+
+    #[test]
+    fn settings_from_before_groups_keep_their_drawing_order() {
+        let load = |text| serde_json::from_str::<Settings>(text).unwrap().sanitized().capture;
+        let legacy = load(r#"{"capture":{"toolbarTools":["highlight","text","rect","ellipse","arrow","pen","counter","mosaic","measure","watermark","template","eraser"],"toolbarHidden":["counter"]}}"#);
+        assert_eq!(&legacy.toolbar_tools[..3], ["highlight", "text", "rect"]);
+        assert_eq!(legacy.toolbar_hidden, ["counter"]);
+        assert_eq!(legacy.toolbar_groups, [recognize_group()]);
+        let empty = load(r#"{"capture":{}}"#);
+        assert_eq!(empty.toolbar_tools, DEFAULT_TOOLS);
+        assert_eq!(empty.toolbar_groups, default_groups());
+        assert_eq!(empty.toolbar_actions, DEFAULT_ACTIONS);
+    }
+
+    #[test]
     fn old_toolbar_gets_a_recognize_group_where_qr_was() {
         let mut c = CaptureSettings {
             toolbar_actions: owned(&["ocr", "qr", "translate", "table", "formula", "ai"]),
@@ -2317,6 +2441,55 @@ mod tests {
             .toolbar_actions
             .iter()
             .any(|i| i.starts_with(GROUP_PREFIX)));
+    }
+
+    #[test]
+    fn redact_defaults_and_old_preferences_are_kept_separate() {
+        let load = |text| serde_json::from_str::<Settings>(text).unwrap().sanitized().capture;
+        let fresh = load("{}");
+        assert_eq!(fresh.redact_level, "medium");
+        assert_eq!(fresh.redact_profiles.low, ["avatar", "nickname", "preview"]);
+        assert!(fresh.redact_profiles.medium.contains(&"preview".into()));
+        assert!(fresh.redact_profiles.medium.contains(&"secret".into()));
+        assert!(!fresh.redact_profiles.medium.contains(&"message".into()));
+        assert_eq!(fresh.redact_profiles.high, REDACT_KINDS);
+        let old = load(r#"{"capture":{"redactKinds":["phone","email","idCard","bankCard","ipv4","secret","chat"]}}"#);
+        assert_eq!(old.redact_profiles, fresh.redact_profiles);
+        let custom = load(r#"{"capture":{"redactKinds":["secret","secret","unknown"]}}"#);
+        assert_eq!(custom.redact_profiles.medium, ["secret"]);
+        assert!(serde_json::to_value(&custom).unwrap().get("redactKinds").is_none());
+        let off = load(r#"{"capture":{"redactKinds":[]}}"#);
+        assert!(off.redact_profiles.medium.is_empty());
+        let chat = load(r#"{"capture":{"redactKinds":["chat"]}}"#);
+        assert_eq!(chat.redact_profiles.medium, ["avatar", "nickname", "preview", "message"]);
+        let without_chat = load(r#"{"capture":{"redactChatV1":true,"redactKinds":["phone","email","idCard","bankCard","ipv4","secret"]}}"#);
+        assert!(!without_chat.redact_profiles.medium.contains(&"avatar".into()));
+    }
+
+    #[test]
+    fn sidebar_previews_migrate_once_and_can_be_turned_off() {
+        let raw = r#"{"capture":{"redactProfiles":{"low":["avatar"],"medium":["avatar","nickname","email"],"high":["message"]}}}"#;
+        let mut saved = serde_json::from_str::<Settings>(raw).unwrap().sanitized();
+        let profiles = &mut saved.capture.redact_profiles;
+        assert_eq!(profiles.low, ["avatar"]);
+        assert_eq!(profiles.medium, ["avatar", "nickname", "preview", "email"]);
+        assert_eq!(profiles.high, ["preview", "message"]);
+        profiles.medium.retain(|k| k != "preview");
+        let restored = serde_json::from_value::<Settings>(serde_json::to_value(&saved).unwrap()).unwrap().sanitized();
+        assert_eq!(restored.capture.redact_profiles, saved.capture.redact_profiles);
+    }
+
+    #[test]
+    fn redact_levels_round_trip_independently() {
+        let raw = r#"{"capture":{"redactLevel":"low","redactProfiles":{"low":["secret"],"medium":[],"high":["url","x","url"]}}}"#;
+        let saved = serde_json::from_str::<Settings>(raw).unwrap().sanitized();
+        let json = serde_json::to_string(&saved).unwrap();
+        let restored = serde_json::from_str::<Settings>(&json).unwrap().sanitized();
+        assert_eq!(restored.capture.redact_level, "low");
+        assert_eq!(restored.capture.redact_profiles, saved.capture.redact_profiles);
+        assert_eq!(restored.capture.redact_profiles.low, ["secret"]);
+        assert_eq!(restored.capture.redact_profiles.high, ["url"]);
+        assert!(restored.capture.redact_profiles.medium.is_empty());
     }
 
     #[test]
@@ -2354,7 +2527,7 @@ mod tests {
         c.toolbar_groups[0].items.push("redact".into());
         migrate_redact_into_mosaic(&mut c);
         fix_toolbar(&mut c);
-        assert_eq!(c.toolbar_groups.len(), 1);
+        assert_eq!(c.toolbar_groups, default_groups());
         assert_eq!(c.toolbar_groups[0].items, ["qr", "table", "formula"]);
         assert_eq!(
             c.toolbar_actions,
@@ -2387,7 +2560,8 @@ mod tests {
         fix_toolbar(&mut c);
         assert_eq!(c.toolbar_hidden, ["longshot", "collage"]);
         assert!(!c.toolbar_actions.iter().any(|i| i == "collage"));
-        assert_eq!(c.toolbar_groups[1].items, ["record", "collage"]);
+        let group = c.toolbar_groups.iter().find(|g| g.id == "mine").unwrap();
+        assert_eq!(group.items, ["record", "collage"]);
     }
 
     #[test]
@@ -2532,8 +2706,8 @@ mod tests {
             ),
             (
                 include_str!("testdata/settings-round1.json"),
-                // 自动打码并进马赛克，多了拼图
-                ["capture.toolbarActions", "capture.toolbarHidden", ""],
+                // 旧版打码目标移到中档，自动打码并进马赛克，多了拼图
+                ["capture.redactKinds", "capture.toolbarActions", "capture.toolbarHidden"],
             ),
         ];
         for (text, expected) in old_files {
@@ -2544,6 +2718,11 @@ mod tests {
             changed(&old, Some(&saved), "", &mut out);
             out.sort();
             assert_eq!(out, expected.into_iter().filter(|e| !e.is_empty()).collect::<Vec<_>>());
+            if let Some(kinds) = old.pointer("/capture/redactKinds") {
+                assert_eq!(saved.pointer("/capture/redactProfiles/medium"), Some(kinds));
+                assert_eq!(s.capture.redact_level, "medium");
+                assert!(saved.pointer("/capture/redactKinds").is_none());
+            }
             // 用户自己排的顺序不动，新按钮插进去
             assert_eq!(
                 s.capture.toolbar_actions,
@@ -2772,6 +2951,22 @@ mod tests {
     }
 
     #[test]
+    fn video_defaults_preserve_existing_record_preferences() {
+        for json in [r#"{}"#, r#"{"record":{}}"#] {
+            let s = serde_json::from_str::<Settings>(json).unwrap().sanitized();
+            assert_eq!((s.record.quality, s.record.max_seconds), (70, 3600));
+        }
+        for (quality, seconds) in [(50, 300), (95, 900)] {
+            let s: Settings = serde_json::from_value(serde_json::json!({
+                "record":{"quality":quality,"maxSeconds":seconds,"editBeforeSave":true}
+            })).unwrap();
+            let s = s.sanitized();
+            assert_eq!((s.record.quality, s.record.max_seconds), (quality, seconds));
+            assert!(s.record.edit_before_save);
+        }
+    }
+
+    #[test]
     fn sanitize_clamps_values() {
         let mut s = Settings::default();
         s.capture.mask_opacity = 5.0;
@@ -2789,6 +2984,17 @@ mod tests {
             .iter()
             .map(|p| (p.id.as_str(), p.enabled))
             .collect()
+    }
+
+    #[test]
+    fn transmart_is_opt_in_without_overwriting_existing_preferences() {
+        let fresh = Settings::default().sanitized();
+        assert!(ids(&fresh).contains(&("transmart", false)));
+        let existing: Settings = serde_json::from_str(
+            r#"{"translate":{"providers":[{"id":"transmart","enabled":true},{"id":"bing","enabled":false},{"id":"youdao","enabled":true}]}}"#,
+        ).unwrap();
+        let existing = existing.sanitized();
+        assert_eq!(&ids(&existing)[..3], &[("transmart", true), ("bing", false), ("youdao", true)]);
     }
 
     #[test]

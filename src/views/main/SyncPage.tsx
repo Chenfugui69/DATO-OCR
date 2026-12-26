@@ -69,14 +69,16 @@ export function SyncPage() {
       <div ref={bodyRef} className="page__body sync">
         <PageTitle title={t('sync.title')} />
         <div className="settings">
-          <p className="sync-intro">{t('sync.intro')}</p>
+          <p className="sync-intro">{settings.general.offlineMode ? t('settings.page.offlineShort') : t('sync.intro')}</p>
           {/* 有人在等着点"同意"：放最上面，不用往下翻 */}
-          {!!s?.pending.length && <PendingRequests status={s} />}
+          {!settings.general.offlineMode && !!s?.pending.length && <PendingRequests status={s} />}
           {s && (
             <>
               <ThisDevice status={s} settings={settings} set={set} />
-              <LanGroup status={s} settings={settings} set={set} />
-              <WebdavGroup status={s} settings={settings} set={set} />
+              {!settings.general.offlineMode && <>
+                <LanGroup status={s} settings={settings} set={set} />
+                <WebdavGroup status={s} settings={settings} set={set} />
+              </>}
               <OptionsGroup settings={settings} set={set} />
             </>
           )}

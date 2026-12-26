@@ -865,19 +865,19 @@ html[data-view='capture']:has([data-low]) .cn-toaster {
 }
 
 /* 上下都放不下时工具条进到选区里面：加一层更不透明的底，免得和截图内容糊在一起 */
-.cap-toolbar--inside {
-  background: var(--cn-glass-bg-chrome);
+.cap-root[data-toolbar-style='glass'] .cap-toolbar--inside.cn-glass {
+  background-color: var(--cn-glass-bg-thick);
 }
 
-/* 磨砂玻璃工具条：底图是冻结画面缩小模糊后的图（CaptureView 的 glassOf），整屏大小铺开、按工具条自己的位置
+/* 磨砂玻璃工具条：底图是冻结画面缩小模糊后的图（glassOf），整屏大小铺开、按工具条自己的位置
    （--gx / --gy，和它的 translate 一样）往回挪，露出来的正好是它底下那块画面。纯页面画的，拖动时每一帧都在。
    录制的工具条、录制栏、移动把手也一样：录制时露出来的是真实桌面、底图是开始截图时的画面，
    工具条大多在选区外面，那里一般不怎么变，模糊之后看不出差别。
-   底图上罩的那层颜色和剪贴板面板的玻璃一样浓（浅色 62%、深色 68%）：以前只有四分之一，浅色主题截深色的
-   编辑器、深色主题截白底网页时，图标和底糊成一片 */
+   由上下略有差异的染色保持对比度。冻结画面已经模糊，不能再叠一层实色。 */
 .cap-root[data-toolbar-style='frosted'][data-glass-ready] :is(.an-toolbar, .an-subtoolbar, .an-groupbar, .rec-move) {
+  background-color: transparent;
   background-image:
-    linear-gradient(var(--cn-glass-bg), var(--cn-glass-bg)),
+    linear-gradient(var(--cn-glass-bg), var(--cn-glass-bg-thin)),
     var(--cap-glass);
   background-size:
     auto,
@@ -894,7 +894,7 @@ html[data-view='capture']:has([data-low]) .cn-toaster {
 .cap-root:not(.an-flat) :is(.rec-time:not(.is-warn), .rec-swatches__icon, .an-range__value, .an-hint) {
   color: color-mix(in srgb, var(--cn-label) 92%, transparent);
 }
-[data-theme='dark'] .cap-root:not(.an-flat) :is(.an-btn--active, .an-size--active, .an-choice--active, .an-groupbar__item--active, .an-groupbar__item--hint, .rec-format--on) {
+[data-theme='dark'] .cap-root:not(.an-flat) :is(.an-btn--active, .an-size--active, .an-choice--active, .an-groupbar__item--active, .an-groupbar__item--hint:not([data-tool='mosaic']), .rec-format--on) {
   --cn-accent-subtle: color-mix(in srgb, var(--cn-accent-solid) 55%, transparent);
   --cn-accent-on-subtle: #fff;
   --cn-accent: #fff;

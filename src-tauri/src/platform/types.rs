@@ -438,7 +438,7 @@ impl Default for VideoEncoding {
     fn default() -> Self {
         Self {
             hevc: false,
-            quality: 50,
+            quality: 70,
             fps: 30,
         }
     }

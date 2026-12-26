@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { cameraForRecord, ignoreClick, recordKey, rightClickAction, SWITCH_GUARD_MS } from './recordGuard';
+import { cameraForRecord, ignoreClick, recordKey, RecordWrites, rightClickAction, SWITCH_GUARD_MS } from './recordGuard';
 
 describe('ignoreClick', () => {
   it('双击的第二下落在刚换出来的按钮上：不算', () => {
@@ -61,6 +61,34 @@ describe('recordKey', () => {
 
   it('普通截图、正在录：不归页面管', () => {
     expect(recordKey({ recordPrep: false, recordGo: false, countdown: null })).toBe('nothing');
+  });
+});
+
+describe('RecordWrites', () => {
+  it('开始录制会等前面的设置写完，等待期间的改动也算', async () => {
+    const writes = new RecordWrites();
+    let first!: () => void;
+    let last!: () => void;
+    writes.track(new Promise<void>((resolve) => { first = resolve; }));
+    let started = false;
+    const ready = writes.beforeStart()().then((ok) => { started = ok; });
+    writes.track(new Promise<void>((resolve) => { last = resolve; }));
+    first();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(started).toBe(false);
+    last();
+    await ready;
+    expect(started).toBe(true);
+  });
+
+  it('倒数时保存失败，其他设置写成功也不能开录；下次可以重试', async () => {
+    const writes = new RecordWrites();
+    const countdown = writes.beforeStart();
+    writes.track(Promise.reject(new Error('save failed')));
+    writes.track(Promise.resolve());
+    await Promise.resolve();
+    expect(await countdown()).toBe(false);
+    expect(await writes.beforeStart()()).toBe(true);
   });
 });
 

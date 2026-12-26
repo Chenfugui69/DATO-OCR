@@ -31,7 +31,7 @@ pub async fn ai_chat(
 /// 本机的 Antigravity CLI 装了没有、登录了没有
 #[tauri::command]
 pub async fn ai_antigravity_status(app: AppHandle) -> AppResult<ai::antigravity::Status> {
-    Ok(ai::antigravity::status(&app).await)
+    crate::net::while_online(&app, async { Ok(ai::antigravity::status(&app).await) }).await
 }
 
 #[tauri::command]

@@ -144,6 +144,7 @@ export interface Settings {
     scrollFeel: 'smooth' | 'classic';
     /** 面板里点一下就粘贴（默认双击粘贴） */
     singleClickPaste: boolean;
+    pasteFilesIndividually: boolean;
     maxTextMb: number;
     maxImageMb: number;
     /** 密码管理器标了"别记录"的内容：record = 照常记，protect = 记下但打码、不同步、不给 AI、搜不到、到时自动删，skip = 不记 */
@@ -359,8 +360,12 @@ export const TAIL_ACTIONS: TailAction[] = ['undo', 'save', 'upload', 'pin', 'can
 export type MidAction = 'ocr' | 'translate' | 'qr' | 'table' | 'formula' | 'ai' | 'longshot' | 'collage' | 'gif' | 'video';
 /** 中间那一组新装时的顺序（二维码、表格、公式在「识别」组里）。和 settings.rs 的 DEFAULT_ACTIONS 一致，要改一起改 */
 export const MID_ACTIONS: string[] = ['ocr', 'translate', 'group:recognize', 'ai', 'longshot', 'collage', 'record'];
-/** 新装时的按钮组 */
-export const DEFAULT_GROUPS = [{ id: 'recognize', name: '', items: ['qr', 'table', 'formula'] }];
+/** 新装和恢复默认时使用，同步 settings.rs 的 DEFAULT_TOOLS、default_groups。 */
+export const DEFAULT_TOOLS = ['rect', 'ellipse', 'arrow', 'pen', 'group:markers', 'mosaic', 'text', 'eraser'];
+export const DEFAULT_GROUPS = [
+  { id: 'recognize', name: '', items: ['qr', 'table', 'formula'] },
+  { id: 'markers', name: '', items: ['highlight', 'counter', 'measure', 'watermark', 'template'] },
+];
 /** 绘制工具 */
 export type ToolId = 'rect' | 'ellipse' | 'arrow' | 'pen' | 'highlight' | 'counter' | 'mosaic' | 'text' | 'measure' | 'watermark' | 'template' | 'eraser';
 export const TOOL_ORDER: ToolId[] = ['rect', 'ellipse', 'arrow', 'pen', 'highlight', 'counter', 'mosaic', 'text', 'measure', 'watermark', 'template', 'eraser'];
@@ -392,6 +397,8 @@ export interface CollageFrame {
   rect: PhysicalRect;
   shape: [number, number][] | null;
 }
+
+export type RedactLevel = 'low' | 'medium' | 'high';
 
 export interface CaptureSettings {
   maskOpacity: number;
@@ -436,8 +443,9 @@ export interface CaptureSettings {
   fileNameTemplate: string;
   imageFormat: 'png' | 'jpg';
   jpgQuality: number;
-  /** 自动打码识别哪几类（phone | email | idCard | bankCard | ipv4 | secret），默认全开 */
-  redactKinds: string[];
+  /** 各档可以独立选择目标。档位改变识别范围，遮挡方式仍由马赛克工具决定。 */
+  redactLevel: RedactLevel;
+  redactProfiles: Record<RedactLevel, string[]>;
   /** 多选框拼图 */
   collage: CollageSettings;
   /** 截图上传（自定义 HTTP 图床）；令牌不在这里，在密钥表里 */
@@ -516,7 +524,7 @@ export interface AppInfo {
 // ───────────────────────── 截图 ─────────────────────────
 
 export type CaptureIntent = 'normal' | 'ocr' | 'longshot' | 'translate';
-export type FinishAction = 'copy' | 'save' | 'pin' | 'ocr' | 'translate' | 'longshot' | 'ai' | 'gif' | 'video' | 'record' | 'upload';
+export type FinishAction = 'copy' | 'arrange' | 'save' | 'pin' | 'ocr' | 'translate' | 'longshot' | 'ai' | 'gif' | 'video' | 'record' | 'upload';
 
 export interface SessionInfo {
   sessionId: number;
@@ -782,9 +790,17 @@ export interface EditorDoc {
   width: number;
   height: number;
   screenshotId: number | null;
+  collage?: EditorCollage;
 }
 
-export type EditorAction = 'copy' | 'save' | 'pin' | 'ocr' | 'translate' | 'ai' | 'upload';
+export interface EditorCollage {
+  pieces: { imageId: string; rect: PhysicalRect }[];
+  fill: [number, number, number, number];
+  /** 这里已是物理像素，移动到不同缩放的屏幕也不再乘倍率 */
+  padding: number;
+}
+
+export type EditorAction = 'copy' | 'save' | 'pin' | 'ocr' | 'translate' | 'ai' | 'upload' | 'annotate';
 
 // ───────────────────────── 剪贴板 ─────────────────────────
 
@@ -1030,6 +1046,8 @@ export interface TranslateRequest {
   provider?: string | null;
   /** 不读缓存 */
   fresh?: boolean;
+  /** 多源卡片的自动请求。已被服务明确拒绝时暂缓，手动重试不受影响 */
+  parallel?: boolean;
 }
 
 export interface TranslateResult {
@@ -1513,7 +1531,7 @@ export type CameraProbe = 'ready' | 'noDevice' | 'denied' | 'noPicture';
 /** 录完待剪辑的一段（GIF 或视频） */
 export interface RecordEditInfo {
   id: number;
-  format: 'gif' | 'mp4';
+  format: RecordFormat;
   durationMs: number;
   width: number;
   height: number;

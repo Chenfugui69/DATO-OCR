@@ -68,6 +68,7 @@ pub async fn sync_webdav_disconnect(app: AppHandle) -> AppResult<()> {
 
 #[tauri::command]
 pub async fn sync_webdav_now(app: AppHandle) -> AppResult<()> {
+    crate::net::require_online(&app)?;
     sync::webdav_now(&app);
     Ok(())
 }

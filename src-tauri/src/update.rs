@@ -482,7 +482,10 @@ pub async fn check(app: &AppHandle, manual: bool) -> AppResult<UpdateStatus> {
         return Ok(status(app));
     }
     let client = net::client(app, net::Purpose::Update);
-    let (source, manifest) = match first_manifest(&client, &endpoints(&settings.channel)).await {
+    let response = net::while_online(app, async {
+        Ok(first_manifest(&client, &endpoints(&settings.channel)).await)
+    }).await;
+    let (source, manifest) = match response.unwrap_or_else(|e| Err(vec![e])) {
         Ok(found) => found,
         Err(errors) => {
             let message = check_error(&errors);

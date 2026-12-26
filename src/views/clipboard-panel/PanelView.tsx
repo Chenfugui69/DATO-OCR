@@ -30,7 +30,7 @@ import {
   Type,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useEvent } from '@/lib/events';
@@ -46,8 +46,10 @@ import { DropdownMenu, notify } from '@/ui/overlays';
 
 import { clipMenu, moveSnippet, snippetMenu } from './actions';
 import { BoardTabs, boardColor, moveToBoard } from './BoardTabs';
+import { panelNumberMode, panelNumberShortcut, pickOrder } from './pickOrder';
 import { useCardDrag, useKeyHeld, useMultiPick } from './cardGestures';
-import { type CardAction, ClipCard, isGifItem, preloadCard } from './ClipCard';
+import { type CardAction, ClipCard, preloadCard } from './ClipCard';
+import { isFilePicture } from './filePicture';
 import { pausedUntilLabel, useClipStatus } from './clipStatus';
 import { MaybeConcealed } from './Concealed';
 import { clipDetailPreview, PREVIEW_MAX_CHARS } from './detail';
@@ -123,6 +125,7 @@ export default function PanelView() {
   const blur = !!settings?.clipboard.panelBlur;
   const docked = style === 'bottom' && !!settings?.clipboard.panelDocked;
   const singleClick = !!settings?.clipboard.singleClickPaste;
+  const pasteSeparately = !!settings?.clipboard.pasteFilesIndividually;
   const blurRef = useRef(blur);
   blurRef.current = blur;
   // 页面里不做滑入滑出：用户关了动画；或者 macOS 的底部面板 —— 那里是系统在挪窗口本身（Rust 的 panel::show / dismiss）
@@ -209,7 +212,7 @@ export default function PanelView() {
   // 回车粘贴的照样是第一张
   const [showSel, setShowSel] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
-  // 按住 Ctrl 一小会儿才亮出卡片上的 Ctrl+1–9（Ctrl+P / Ctrl+D 这种一按就松的不闪一下）
+  // 按住 Ctrl / ⌘ 一小会儿才亮出卡片的数字多选提示，避免其他快捷操作时闪烁。
   const [showKeys, setShowKeys] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   // 横向面板的搜索照 Paste 收在中间：平时只是一个放大镜，点它 / 直接打字 / 搜着词 / 选了筛选时才展开成一条搜索框
@@ -281,11 +284,20 @@ export default function PanelView() {
   }, [items, ensureColors]);
 
   const horizontal = style === 'bottom';
+  // 分组对话框通过 Portal 挂在 body 下，和面板共用原生窗口裁剪后的可见区域。
+  useLayoutEffect(() => {
+    if (!horizontal || !reserve) return;
+    const root = document.documentElement;
+    root.style.setProperty('--clip-panel-inset', `${reserve}px`);
+    return () => {
+      root.style.removeProperty('--clip-panel-inset');
+    };
+  }, [horizontal, reserve]);
   const virt = useVirtualizer({
     count: items.length,
     horizontal,
     getScrollElement: () => scrollRef.current,
-    estimateSize: (i) => (horizontal ? CARD_W + CARD_GAP : items[i]?.type === 'image' ? 120 + 8 : 72 + 8),
+    estimateSize: (i) => (horizontal ? CARD_W + CARD_GAP : items[i]?.type === 'image' || (items[i] && isFilePicture(items[i])) ? 120 + 8 : 72 + 8),
     overscan: 3,
     paddingStart: horizontal ? CARD_INSET : 8,
     paddingEnd: horizontal ? CARD_INSET : 8,
@@ -310,8 +322,9 @@ export default function PanelView() {
   // 顶栏的空白处也能按住 Ctrl 拉框（框的还是下面的卡片）
   const barRef = useRef<HTMLElement>(null);
   const { picked, toggle: togglePick, clear: clearPicks } = useMultiPick(scrollRef, visible, [barRef]);
-  /** 勾上的按列表里的顺序排（复制、粘贴时就是这个顺序） */
-  const pickedInOrder = useCallback(() => items.filter((i) => picked.has(i.id)).map((i) => i.id), [items, picked]);
+  /** 复制、拖放、回车和粘贴队列共用卡片上的勾选序号 */
+  const pickRanks = useMemo(() => pickOrder(picked, items), [picked, items]);
+  const pickedInOrder = useCallback(() => [...pickRanks.keys()], [pickRanks]);
   // 换了筛选 / 分组 / 搜索词，勾的那些多半不在眼前了：清掉
   useEffect(() => clearPicks(), [filter, app, range, board, snippetView, debounced, clearPicks]);
   // 筛选面板开着：点它和筛选按钮以外的地方就收起
@@ -412,7 +425,7 @@ export default function PanelView() {
       .catch(notify.error);
   }, [pickedInOrder, t]);
   /**
-   * 顺序粘贴：勾上的按列表顺序排进队列，面板收起；之后在要粘的地方每按一次"粘贴队列里的下一条"粘一条。
+   * 顺序粘贴：按勾选顺序排进队列，面板收起；之后在要粘的地方每按一次"粘贴队列里的下一条"粘一条。
    * 面板收起后面板里的提示就看不到了，用右下角的系统提示说一声（没设快捷键的提醒去设）
    */
   const startQueue = useCallback(() => {
@@ -688,7 +701,7 @@ export default function PanelView() {
       window.setTimeout(go, 150);
     } else go();
   }, []);
-  /** 勾了几张按回车：勾上的按列表里的顺序全部粘贴。一张都不在眼前的列表里就返回 false */
+  /** 勾了几张按回车：按勾选顺序全部粘贴。一张都不在眼前的列表里就返回 false */
   const pastePicked = useCallback(
     (plain: boolean) => {
       const ids = pickedInOrder();
@@ -792,7 +805,7 @@ export default function PanelView() {
       switch (action) {
         case 'preview':
           // 图片在大预览窗口里看（能缩放），文字还在面板里就地看
-          if (item.type === 'image' || isGifItem(item)) {
+          if (item.type === 'image' || isFilePicture(item)) {
             hide();
             void clipboard.previewOpen(item.id).catch(notify.error);
           } else void openPreview(item);
@@ -878,7 +891,7 @@ export default function PanelView() {
     }
     let timer: number | undefined;
     const sync = (e: KeyboardEvent) => {
-      const held = e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+      const held = panelNumberMode(e, isMac) === 'toggle';
       if (!held) {
         window.clearTimeout(timer);
         timer = undefined;
@@ -905,7 +918,10 @@ export default function PanelView() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!visible) return;
+      if (!visible || e.isComposing || e.keyCode === 229) return;
+      // Esc 在捕获阶段就能卸载对话框。按原始事件路径判断，避免顺带关闭面板
+      // 或让确认、取消按钮上的按键触发底下的粘贴。
+      if (e.composedPath().some((node) => node instanceof Element && node.getAttribute('role') === 'dialog')) return;
       // 对话框（新建分组、给卡片起名）里打字：不归面板管
       const active = document.activeElement;
       if ((active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) && active !== searchRef.current) return;
@@ -970,22 +986,23 @@ export default function PanelView() {
           return;
         }
       }
-      // Ctrl+1–9：搜索框里打着字也能直接粘贴
-      if (/^[1-9]$/.test(e.key) && e.ctrlKey && !e.altKey && !e.shiftKey) {
+      const shortcut = !e.defaultPrevented && panelNumberShortcut(e, searching, isMac);
+      if (shortcut) {
         e.preventDefault();
-        paste(items[Number(e.key) - 1]);
+        const target = items[shortcut.index];
+        if (!target || shortcut.action === 'ignore') return;
+        if (shortcut.action === 'toggle') {
+          togglePick(target.id);
+          setSelected(shortcut.index);
+          setShowSel(false);
+        } else paste(target);
         return;
       }
       if (searching) return;
-      if (/^[1-9]$/.test(e.key) && !modKey(e) && !e.altKey) {
-        e.preventDefault();
-        paste(items[Number(e.key) - 1]);
-        return;
-      }
       if (e.key === ' ' && item) {
         e.preventDefault();
         if (preview) setPreview(null);
-        else if (item.type === 'image' || isGifItem(item)) {
+        else if (item.type === 'image' || isFilePicture(item)) {
           hide();
           void clipboard.previewOpen(item.id).catch(notify.error);
         } else void openPreview(item);
@@ -1014,13 +1031,13 @@ export default function PanelView() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [visible, items, selected, showSel, horizontal, preview, snippetDraft, filter, app, range, filterOpen, keyword, smart, clearSmart, hide, paste, pastePicked, openPreview, qc, t, picked, clearPicks, copyPicked]);
+  }, [visible, items, selected, showSel, horizontal, preview, snippetDraft, filter, app, range, filterOpen, keyword, smart, clearSmart, hide, paste, pastePicked, openPreview, qc, t, picked, togglePick, clearPicks, copyPicked]);
 
   // 每张卡片的回调按卡片 id 缓存成固定的函数，调用时再取最新的状态。卡片组件做了 memo，
   // 回调要是每次渲染都新建，memo 就白做了：面板跟着滚动、悬停换卡片一次次重新渲染时，
   // 可见的二十来张卡片会全部重画，滚动时一帧要 20~50ms（2026-11 在 165Hz 屏上量出来的卡顿）
-  const live = useRef({ items, paste, showMenu, togglePick, onCardPointerDown });
-  live.current = { items, paste, showMenu, togglePick, onCardPointerDown };
+  const live = useRef({ items, paste, pastePicked, pickRanks, showMenu, togglePick, onCardPointerDown });
+  live.current = { items, paste, pastePicked, pickRanks, showMenu, togglePick, onCardPointerDown };
   const cardHandlers = useRef(new Map<number, CardHandlers>());
   const handlersFor = (id: number): CardHandlers => {
     let h = cardHandlers.current.get(id);
@@ -1034,7 +1051,11 @@ export default function PanelView() {
       h = {
         onHover: (inside) => setHoverId((cur) => (inside ? id : cur === id ? null : cur)),
         onClick: select,
-        onPaste: () => live.current.paste(find()),
+        onPaste: () => {
+          const action = live.current;
+          if (action.pickRanks.has(id) && action.pastePicked(false)) return;
+          action.paste(find());
+        },
         onContextMenu: (e) => {
           e.preventDefault();
           select();
@@ -1167,12 +1188,7 @@ export default function PanelView() {
         away && 'panel-root--away',
         raised && 'panel-root--raised',
       )}
-      style={
-        {
-          ...(raised && { '--panel-h': `${raised.panelH}px` }),
-          ...(reserve > 0 && horizontal && { top: reserve }),
-        } as React.CSSProperties
-      }
+      style={raised ? ({ '--panel-h': `${raised.panelH}px` } as React.CSSProperties) : undefined}
       data-visible={visible}
       data-smart={orbColor}
     >
@@ -1268,6 +1284,11 @@ export default function PanelView() {
                   label: t('clip.singleClickPaste'),
                   checked: singleClick,
                   onSelect: () => void useSettingsStore.getState().update((d) => void (d.clipboard.singleClickPaste = !singleClick)).catch(notify.error),
+                },
+                {
+                  label: t('clip.pasteFilesIndividually'),
+                  checked: pasteSeparately,
+                  onSelect: () => void useSettingsStore.getState().update((d) => void (d.clipboard.pasteFilesIndividually = !pasteSeparately)).catch(notify.error),
                 },
                 { separator: true },
                 // 暂停记录（和托盘菜单里的一样，只在内存里，重启就恢复）
@@ -1378,6 +1399,7 @@ export default function PanelView() {
                       flashing={flashing === item.id}
                       pickMode={pickMode}
                       picked={picked.has(item.id)}
+                      pickIndex={pickRanks.get(item.id)}
                       onPick={h.onPick}
                       dragging={draggingIds.has(item.id)}
                       onDragPointerDown={h.onDragPointerDown}
@@ -1401,12 +1423,12 @@ export default function PanelView() {
         {preview && (
           <div className="panel__preview" onClick={() => setPreview(null)}>
             <div
-              className={clsx('panel__preview-box cn-glass', (preview.item.type === 'image' || isGifItem(preview.item)) && 'panel__preview-box--image')}
+              className={clsx('panel__preview-box cn-glass', (preview.item.type === 'image' || isFilePicture(preview.item)) && 'panel__preview-box--image')}
               onClick={(e) => e.stopPropagation()}
             >
               {preview.item.type === 'image' ? (
                 <ZoomImage src={assetUrl(preview.item.filePath)} />
-              ) : isGifItem(preview.item) && preview.item.thumbPath ? (
+              ) : isFilePicture(preview.item) && preview.item.thumbPath ? (
                 <ZoomImage src={assetUrl(preview.item.thumbPath)} />
               ) : preview.item.type === 'otp' ? (
                 <div className="panel__preview-text">

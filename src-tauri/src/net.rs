@@ -1,20 +1,61 @@
 //! 联网用的 HTTP 客户端：按设置里的网络选项（系统代理 / 直连 / 自定义代理）构建，设置变了才重建。
 
+use std::future::Future;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tauri::AppHandle;
 
+use crate::error::{AppError, AppResult};
 use crate::state::state;
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 Edg/130.0";
+// 每次进入离线模式都使旧请求失效。即使用户马上重新联网，也不重发原来的内容。
+static DISCONNECT: LazyLock<tokio::sync::watch::Sender<()>> =
+    LazyLock::new(|| tokio::sync::watch::channel(()).0);
+
+pub fn disconnect() {
+    DISCONNECT.send_replace(());
+}
+
+fn offline_error() -> AppError {
+    AppError::msg("已开启完全离线模式，请先在通用设置中关闭后再试")
+}
+
+pub fn require_online(app: &AppHandle) -> AppResult<()> {
+    if state(app).settings.read().general.offline_mode {
+        return Err(offline_error());
+    }
+    Ok(())
+}
+
+/// 先订阅再读设置，避免切换时漏掉通知。离线时不会轮询请求，切换后丢弃进行中的网络 future。
+pub async fn while_online<T>(app: &AppHandle, work: impl Future<Output = AppResult<T>>) -> AppResult<T> {
+    let interrupted = DISCONNECT.subscribe();
+    guarded(interrupted, require_online(app), work).await
+}
+
+async fn guarded<T>(
+    mut interrupted: tokio::sync::watch::Receiver<()>,
+    permission: AppResult<()>,
+    work: impl Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    permission?;
+    tokio::select! {
+        biased;
+        _ = interrupted.changed() => Err(offline_error()),
+        result = work => result,
+    }
+}
+
+pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 Edg/130.0";
 
 /// 翻译请求的兜底超时：比 `translate::time_limit` 给得最多的（90 秒）再长一点，平时轮不到它
 const TRANSLATE_BACKSTOP: Duration = Duration::from_secs(100);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
-    /// 翻译：5 秒还连不上就算了。整个一次翻译等多久由 `translate::time_limit` 管（免费源 5 秒，AI 按原文长度放宽）
+    /// 翻译：5 秒还连不上就算了。整个一次翻译等多久由 `translate::time_limit` 管
     Translate,
     /// AI 对话：流式输出可能持续几分钟，不设总超时，由用户随时停止
     Ai,
@@ -140,5 +181,35 @@ pub fn proxy_for(app: &AppHandle, url: &str) -> Option<String> {
             let hit = matcher.intercept(&url.parse().ok()?)?;
             Some(hit.uri().to_string().trim_end_matches('/').to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_never_polls_the_request_or_replays_it_after_reconnect() {
+        let (tx, rx) = tokio::sync::watch::channel(());
+        let mut started = 0;
+        let work = async { started += 1; Ok(()) };
+        assert!(guarded(rx, Err(offline_error()), work).await.is_err());
+        assert_eq!(started, 0);
+        let old = tx.subscribe();
+        tx.send_replace(());
+        assert!(guarded(old, Ok(()), async { started += 1; Ok(()) }).await.is_err());
+        assert_eq!(started, 0);
+        assert_eq!(guarded(tx.subscribe(), Ok(()), async { Ok(7) }).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn switching_offline_cancels_an_in_progress_request() {
+        let (tx, rx) = tokio::sync::watch::channel(());
+        let pending = guarded(rx, Ok(()), async {
+            tx.send_replace(());
+            std::future::pending::<AppResult<()>>().await
+        });
+        let result = tokio::time::timeout(Duration::from_secs(1), pending).await;
+        assert!(matches!(result, Ok(Err(_))));
     }
 }

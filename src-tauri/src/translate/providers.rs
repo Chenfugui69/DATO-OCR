@@ -4,9 +4,9 @@
 //!
 //! | id | 说明 |
 //! |---|---|
-//! | bing | 必应翻译网页版接口，国内可直连 |
-//! | transmart | 腾讯交互翻译的浏览器插件接口，国内可直连 |
-//! | youdao | 有道翻译网页版接口（先取一次密钥，返回内容是加密的），国内可直连 |
+//! | bing | 必应翻译网页版接口，网页能打开也可能拒绝翻译请求 |
+//! | transmart | 腾讯交互翻译，旧用户仍可检测或使用 |
+//! | youdao | 有道翻译网页版接口（先取一次密钥，返回内容是加密的） |
 //! | google | Chrome 划词扩展用的 clients5 接口；不行再退到 gtx 客户端。国内直连不通 |
 //! | deepl | 用户自填 API Key（Free 版 key 以 `:fx` 结尾） |
 //! | openai | 任意 OpenAI 兼容接口（OpenAI / DeepSeek / 通义 / Kimi …） |
@@ -31,18 +31,22 @@ pub struct Output {
     pub detected: Option<String>,
 }
 
-/// 免费的网页接口回了错误状态码：带着状态码报上去，403 / 429 是被限流了，上层据此先把它排到后面。
+/// 免费的网页接口回了错误状态码：保留 403（拒绝）和 429（限流）的区别。
 /// 回的内容不留：不是网页就是验证码，对用户没用
 fn free_ok(resp: reqwest::Response) -> AppResult<reqwest::Response> {
     let status = resp.status();
     if status.is_client_error() || status.is_server_error() {
-        return Err(AppError::Api {
-            status: status.as_u16(),
-            message: "翻译源拒绝了请求".into(),
-            detail: String::new(),
-        });
+        return Err(free_status(status.as_u16()));
     }
     Ok(resp)
+}
+
+fn free_status(status: u16) -> AppError {
+    AppError::Api {
+        status,
+        message: "翻译服务返回错误".into(),
+        detail: String::new(),
+    }
 }
 
 /// 自己填密钥的源回了错误状态码：和 AI 对话一样整理成一句人话加服务给的原文。
@@ -147,45 +151,43 @@ pub async fn bing(ctx: &Ctx<'_>) -> AppResult<Output> {
             ])
             .send()
             .await?;
-        let body: Value = match free_ok(resp) {
-            // 不是 JSON 也留着原文（日志里要看到对面到底回了什么）
-            Ok(r) => {
-                let raw = r.text().await.unwrap_or_default();
-                serde_json::from_str(&raw).unwrap_or(Value::String(raw))
-            }
-            Err(err) if attempt == 0 => {
-                tracing::debug!("必应翻译令牌可能过期，刷新重试：{err}");
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-        let item = &body[0];
-        match item["translations"][0]["text"].as_str() {
-            Some(text) => {
-                return Ok(Output {
-                    text: text.to_string(),
-                    detected: item["detectedLanguage"]["language"]
-                        .as_str()
-                        .map(normalize_detected),
-                })
-            }
-            // 令牌失效时返回的是 {"statusCode":205} 之类，刷新一次再试
+        // HTTP 拒绝、限流、格式不对都直接报告。以前无条件重发，请求翻倍，最终还常被总超时掩盖。
+        let body: Value = free_ok(resp)?.json().await?;
+        match bing_output(&body)? {
+            Some(output) => return Ok(output),
             None if attempt == 0 => continue,
-            None => return Err(malformed("必应", &body)),
+            None => return Err(AppError::Network("必应翻译页面已失效".into())),
         }
     }
     Err(AppError::Network("必应翻译不可用".into()))
 }
 
-/// 翻译源回的东西认不出来：日志里记下开头一段（是对面改了格式、被限流，还是代理塞了个网页），
-/// 报给上层的错误还是原来那句
-fn malformed(name: &str, body: &Value) -> AppError {
-    let raw = match body {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    let snippet: String = raw.chars().take(200).collect();
-    tracing::warn!(provider = name, len = raw.len(), %snippet, "翻译源返回的内容认不出来");
+/// 必应有时把错误写在成功响应里。仅 205 代表需要重新加载页面。
+fn bing_output(body: &Value) -> AppResult<Option<Output>> {
+    if let Some(status) = body["statusCode"]
+        .as_u64()
+        .or_else(|| body["statusCode"].as_str()?.parse().ok())
+    {
+        match status {
+            205 => return Ok(None),
+            400..=599 => return Err(free_status(status as u16)),
+            _ => {}
+        }
+    }
+    let item = &body[0];
+    let text = item["translations"][0]["text"]
+        .as_str()
+        .ok_or_else(|| malformed("必应"))?;
+    Ok(Some(Output {
+        text: text.to_string(),
+        detected: item["detectedLanguage"]["language"]
+            .as_str()
+            .map(normalize_detected),
+    }))
+}
+
+/// 响应可能回显原文、译文或网页信息，日志只记录源和错误类型。
+fn malformed(name: &str) -> AppError {
     AppError::Network(format!("{name}翻译返回格式异常"))
 }
 
@@ -208,24 +210,40 @@ pub async fn transmart(ctx: &Ctx<'_>, detected: &str) -> AppResult<Output> {
         "target": { "lang": ctx.to },
     });
     let resp = ctx.client.post("https://transmart.qq.com/api/imt").json(&body).send().await?;
-    let resp: Value = free_ok(resp)?
-        .json()
-        .await?;
-    if resp["header"]["ret_code"].as_str() != Some("succ") {
-        return Err(AppError::Network(format!(
-            "腾讯翻译返回错误：{}",
-            resp["header"]["ret_code"].as_str().unwrap_or("未知")
-        )));
+    let resp: Value = free_ok(resp)?.json().await?;
+    transmart_output(&resp, &lines)
+}
+
+fn transmart_output(resp: &Value, lines: &[&str]) -> AppResult<Output> {
+    match resp["header"]["ret_code"].as_str() {
+        Some("succ") => {}
+        Some(_) => return Err(AppError::Network("腾讯翻译未接受这次请求".into())),
+        None => return Err(malformed("腾讯")),
     }
-    let out = resp["auto_translation"]
+    // 不能把服务遗漏的行当成译文为空的成功响应，尤其是截图翻译会依靠行号放回原位。
+    let parts = resp["auto_translation"]
         .as_array()
-        .ok_or_else(|| malformed("腾讯", &resp))?
-        .iter()
-        .map(|v| v.as_str().unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n");
+        .ok_or_else(|| malformed("腾讯"))?;
+    let nonempty = lines.iter().filter(|s| !s.trim().is_empty()).count();
+    let omitted_blanks = parts.len() == nonempty;
+    if !omitted_blanks && parts.len() != lines.len() {
+        return Err(malformed("腾讯"));
+    }
+    let mut parts = parts.iter();
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if omitted_blanks && line.trim().is_empty() {
+            out.push("");
+            continue;
+        }
+        let text = parts.next().and_then(Value::as_str).ok_or_else(|| malformed("腾讯"))?;
+        if !line.trim().is_empty() && text.trim().is_empty() {
+            return Err(malformed("腾讯"));
+        }
+        out.push(text);
+    }
     Ok(Output {
-        text: out,
+        text: out.join("\n"),
         detected: resp["src_lang"].as_str().map(normalize_detected),
     })
 }
@@ -406,8 +424,7 @@ pub async fn youdao(ctx: &Ctx<'_>) -> AppResult<Output> {
                 resp["code"]
             )));
         }
-        let text =
-            youdao_text(&resp).ok_or_else(|| malformed("有道", &resp))?;
+        let text = youdao_text(&resp).ok_or_else(|| malformed("有道"))?;
         // type 形如 "en2zh-CHS"
         let detected = resp["type"]
             .as_str()
@@ -434,6 +451,7 @@ pub async fn google(ctx: &Ctx<'_>) -> AppResult<Output> {
     match google_dict(ctx).await {
         Ok(out) if !out.text.trim().is_empty() => Ok(out),
         Ok(_) => google_gtx(ctx).await,
+        Err(err @ AppError::Api { status: 401 | 403 | 429, .. }) => Err(err),
         Err(err) => {
             tracing::debug!("谷歌 clients5 接口失败，改用 gtx：{err}");
             google_gtx(ctx).await
@@ -458,7 +476,7 @@ async fn google_dict(ctx: &Ctx<'_>) -> AppResult<Output> {
         ),
         None => (first.as_str(), None),
     };
-    let text = text.ok_or_else(|| malformed("谷歌", &resp))?;
+    let text = text.ok_or_else(|| malformed("谷歌"))?;
     Ok(Output {
         text: text.to_string(),
         detected: detected.map(normalize_detected),
@@ -626,6 +644,92 @@ pub(super) fn normalize_detected(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bing_reports_refusal_instead_of_retrying_every_error() {
+        let translated = json!([{
+            "translations": [{"text":"你好"}],
+            "detectedLanguage": {"language":"en"}
+        }]);
+        let out = bing_output(&translated).unwrap().unwrap();
+        assert_eq!(out.text, "你好");
+        assert_eq!(out.detected.as_deref(), Some("en"));
+        assert!(bing_output(&json!({"statusCode":205})).unwrap().is_none());
+        assert!(matches!(
+            bing_output(&json!({"statusCode":"403"})),
+            Err(AppError::Api { status: 403, .. })
+        ));
+        assert!(matches!(
+            bing_output(&json!({"statusCode":429})),
+            Err(AppError::Api { status: 429, .. })
+        ));
+        assert!(bing_output(&json!({"message":"unrecognized"})).is_err());
+    }
+
+    #[test]
+    fn transmart_restores_blank_lines_but_rejects_missing_text() {
+        let translate = |parts: Value| {
+            transmart_output(
+                &json!({"header":{"ret_code":"succ"},"auto_translation":parts,"src_lang":"zh-CN"}),
+                &["第一段", "", "第二段"],
+            )
+        };
+        for parts in [json!(["one", "", "two"]), json!(["one", "two"])] {
+            let out = translate(parts).unwrap();
+            assert_eq!(out.text, "one\n\ntwo");
+            assert_eq!(out.detected.as_deref(), Some("zh"));
+        }
+        for parts in [json!(["one"]), json!(["one", null]), json!(["one", "", ""])] {
+            assert!(translate(parts).is_err());
+        }
+    }
+
+    /// 只提交固定样例，不读本机设置、密钥或翻译记录。默认测试不联网。
+    #[tokio::test]
+    #[ignore]
+    async fn free_providers_live() {
+        let client = reqwest::Client::builder()
+            .user_agent(crate::net::USER_AGENT)
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let ctx = Ctx {
+            client: &client,
+            text: "Hello, world.",
+            from: Some("en"),
+            to: "zh",
+        };
+        let mut failed = vec![];
+        for name in ["bing", "youdao", "google", "transmart"] {
+            let start = Instant::now();
+            let request = async {
+                match name {
+                    "bing" => bing(&ctx).await,
+                    "youdao" => youdao(&ctx).await,
+                    "google" => google(&ctx).await,
+                    "transmart" => transmart(&ctx, "en").await,
+                    _ => unreachable!(),
+                }
+            };
+            let result = tokio::time::timeout(Duration::from_secs(12), request).await;
+            let elapsed = start.elapsed();
+            match result {
+                Ok(Ok(out)) if out.text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) => {
+                    println!("{name} {elapsed:?} ok");
+                }
+                other => {
+                    failed.push(name);
+                    let reason = match other {
+                        Ok(Ok(_)) => "no Chinese translation".to_string(),
+                        Ok(Err(err)) => err.for_log(),
+                        Err(_) => "timeout".to_string(),
+                    };
+                    println!("{name} {elapsed:?} {reason}");
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
 
     /// 真的联网请求有道：`cargo test youdao_live -- --ignored`
     #[tokio::test]

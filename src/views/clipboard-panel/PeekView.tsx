@@ -9,7 +9,7 @@ import { useEvent } from '@/lib/events';
 import { clipboard } from '@/lib/ipc';
 import { assetUrl } from '@/lib/platform';
 
-import { isGifItem } from './ClipCard';
+import { isFilePicture } from './filePicture';
 import { clipDetailPreview, PEEK_MAX_CHARS } from './detail';
 import { OtpBody } from './OtpBody';
 import './peek.css';
@@ -26,7 +26,7 @@ export default function PeekView() {
   if (!d) return <div className="peek" />;
 
   let body: React.ReactNode;
-  if (d.type === 'image' || isGifItem(d)) {
+  if (d.type === 'image' || isFilePicture(d)) {
     body = <img className="peek__image" src={assetUrl(d.type === 'image' ? d.filePath : (d.thumbPath ?? null))} alt="" draggable={false} />;
   } else if (d.type === 'color') {
     const c = (d.preview ?? '').trim();
@@ -58,5 +58,5 @@ export default function PeekView() {
   } else {
     body = <div className="peek__text">{(d.contentText ?? d.preview ?? '').slice(0, 4000)}</div>;
   }
-  return <div className={d.type === 'image' || isGifItem(d) ? 'peek peek--image' : 'peek'}>{body}</div>;
+  return <div className={d.type === 'image' || isFilePicture(d) ? 'peek peek--image' : 'peek'}>{body}</div>;
 }

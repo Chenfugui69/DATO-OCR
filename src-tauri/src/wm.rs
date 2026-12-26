@@ -135,7 +135,23 @@ fn create_main(app: &AppHandle) {
         .and_then(|b| portable_webview(b.on_navigation(allow_navigation)).build());
     crate::webview_env::built(&built);
     match built {
-        Ok(window) => apply_window_effects(app, &window),
+        Ok(window) => {
+            // 双屏测试只摆放尚未显示的主窗口，避免占用正在操作的副屏。
+            if std::env::var_os("CHENOCR_TEST_DATA_DIR").is_some()
+                && std::env::var_os("CHENOCR_TEST_MAIN_ON_PRIMARY").is_some()
+            {
+                if let Some(monitor) = platform::list_monitors()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|m| m.is_primary))
+                {
+                    let scale = monitor.scale_factor.max(0.5);
+                    let width = config.width.min(f64::from(monitor.work_area.width) / scale);
+                    let height = config.height.min(f64::from(monitor.work_area.height) / scale);
+                    let _ = place_on_monitor(&window, &monitor, width, height, Anchor::Center);
+                }
+            }
+            apply_window_effects(app, &window);
+        }
         Err(err) => tracing::error!("创建主窗口失败：{err}"),
     }
 }

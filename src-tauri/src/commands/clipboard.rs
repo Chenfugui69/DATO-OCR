@@ -41,10 +41,10 @@ pub async fn clipboard_get(
     Ok(detail)
 }
 
-/// GIF 卡片的预览：返回数据目录里那份副本的相对路径，早先的记录没有就现在补一份。
+/// 沿用旧的命令名，给单张图片文件和 GIF 补预览。只收历史 ID，不接受前端指定的路径。
 #[tauri::command]
 pub async fn clipboard_gif_preview(app: AppHandle, id: i64) -> AppResult<Option<String>> {
-    tokio::task::spawn_blocking(move || crate::clipboard::ensure_gif_preview(&app, id))
+    tokio::task::spawn_blocking(move || crate::clipboard::ensure_file_preview(&app, id))
         .await
         .map_err(|e| crate::error::AppError::msg(e.to_string()))?
 }

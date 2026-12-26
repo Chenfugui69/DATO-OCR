@@ -6,7 +6,7 @@
 //!   代价是退出以后、在访达里看到的还是默认那款。菜单栏图标是单色的，不跟着换
 //! - Windows：窗口、任务栏、托盘，和指向本程序的快捷方式
 //!
-//! 图片由 `scripts/make-icons.mjs` 生成，配色写在 `icons/variants/variants.json`，界面里的标志也读它。
+//! 完整图标由 `scripts/make-icons.mjs` 生成，Windows 任务栏透明图形见 `scripts/make-taskbar-icons.mjs`。
 
 use tauri::{AppHandle, WebviewWindow};
 
@@ -15,7 +15,7 @@ use crate::state::state;
 use crate::{platform, tray};
 
 /// 安装包、exe 自己的图标是哪一款（和 variants.json 的 default 一致）
-const DEFAULT: &str = "blue";
+pub(crate) const DEFAULT: &str = "blue";
 
 /// 设置里的值 → 要换成第几款；用安装包里那款就是 None
 fn pick(setting: &str) -> Option<usize> {
@@ -37,19 +37,19 @@ pub fn apply(app: &AppHandle) {
     tray::icon_changed(app);
 }
 
-/// 启动时调一次。选的是默认那款就什么都不用做；托盘图标建的时候已经是对的了
+/// Windows 默认款的任务栏图标也需要去掉底板。托盘图标创建时已经按系统主题选好了。
 pub fn start(app: &AppHandle) {
     if let Some(variant) = chosen(app) {
         platform::brand_icon::apply(app, Some(variant));
+    } else {
+        platform::brand_icon::refresh_taskbar(app, None);
     }
 }
 
 /// 新建了一个窗口（在主线程上）：Windows 的图标是一个窗口一个窗口设的
 pub fn on_window(window: &WebviewWindow) {
     use tauri::Manager;
-    if let Some(variant) = chosen(window.app_handle()) {
-        platform::brand_icon::apply_to_window(window, variant);
-    }
+    platform::brand_icon::apply_to_window(window, chosen(window.app_handle()));
 }
 
 #[cfg(test)]
@@ -103,6 +103,35 @@ mod tests {
         // 安装包用的就是默认那款
         let default = std::fs::read(dir.join(format!("{DEFAULT}.ico"))).unwrap();
         assert_eq!(default, std::fs::read(dir.join("../icon.ico")).unwrap());
+    }
+
+    #[test]
+    fn taskbar_marks_are_transparent_at_each_native_size() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("icons/taskbar");
+        let sizes = [16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128, 256];
+        for id in VARIANTS {
+            for theme in ["light", "dark"] {
+                let name = format!("{id}-{theme}.ico");
+                let ico = std::fs::read(dir.join(&name)).unwrap();
+                assert_eq!(&ico[..4], [0, 0, 1, 0], "{name}");
+                assert_eq!(usize::from(u16::from_le_bytes([ico[4], ico[5]])), sizes.len());
+                for (i, side) in sizes.iter().copied().enumerate() {
+                    let entry = &ico[6 + 16 * i..];
+                    assert_eq!(&entry[..2], [side as u8; 2]);
+                    let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+                    let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+                    let frame = image::load_from_memory(&ico[offset..offset + len]).unwrap().to_rgba8();
+                    assert_eq!(frame.dimensions(), (side, side));
+                    // 三行间的空白也应完全透明，不能只去掉圆角外的背景。
+                    for y in [0, 3 * side / 8, 5 * side / 8, side - 1] {
+                        assert!((0..side).all(|x| frame[(x, y)][3] < 16), "{name} {side}px y={y}");
+                    }
+                    for y in [side / 4, side / 2, 3 * side / 4] {
+                        assert!((0..side).any(|x| frame[(x, y)][3] > 180), "{name} {side}px y={y}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

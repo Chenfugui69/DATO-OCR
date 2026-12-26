@@ -627,6 +627,15 @@
 }
 
 /* ── 自绘标题栏（Windows 样式的窗口按钮） ── */
+.cn-wordmark {
+  flex: none;
+  font: 650 15px/22px 'Segoe UI Variable Display', 'Segoe UI', var(--cn-font-sans);
+  letter-spacing: 0.035em;
+  word-spacing: 0.04em;
+  color: var(--cn-label);
+  user-select: none;
+  white-space: nowrap;
+}
 .cn-titlebar {
   position: relative;
   display: flex;

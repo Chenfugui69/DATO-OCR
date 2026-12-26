@@ -86,6 +86,7 @@ fn set(app: &AppHandle, f: impl FnOnce(&mut DownloadStatus)) {
 
 /// 下载并安装。重复调用（已经在下载）直接返回。
 pub async fn install(app: &AppHandle) -> AppResult<()> {
+    net::require_online(app)?;
     // 下载、安装中：界面出问题要自动重启时等它做完（见 `webview_env`）
     let _work = crate::webview_env::working(crate::webview_env::Work::Download);
     if !supported() {
@@ -142,11 +143,7 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
     result
 }
 
-async fn install_inner(app: &AppHandle) -> AppResult<()> {
-    let root = engines_root(&state(app).paths);
-    std::fs::create_dir_all(&root)?;
-    let archive = root.join("paddle.7z.part");
-
+async fn download_archive(app: &AppHandle) -> AppResult<Vec<u8>> {
     let client = net::client(app, net::Purpose::Download);
     let res = client.get(URL).send().await?;
     if !res.status().is_success() {
@@ -180,6 +177,14 @@ async fn install_inner(app: &AppHandle) -> AppResult<()> {
     if data.len() as u64 != SIZE || digest != SHA256 {
         return Err(AppError::msg("下载的文件不完整或被改动过，请重试"));
     }
+    Ok(data)
+}
+
+async fn install_inner(app: &AppHandle) -> AppResult<()> {
+    let root = engines_root(&state(app).paths);
+    std::fs::create_dir_all(&root)?;
+    let archive = root.join("paddle.7z.part");
+    let data = net::while_online(app, download_archive(app)).await?;
     std::fs::write(&archive, &data)?;
     drop(data);
 

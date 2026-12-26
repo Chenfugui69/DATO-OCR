@@ -1,5 +1,16 @@
 /* 剪贴板卡片的多选、拖出去粘贴（cardGestures.ts）：面板和主窗口的剪贴板页共用 */
 
+.clip-order-number {
+  font: 650 11px/1 var(--cn-font-sans);
+  font-variant-numeric: tabular-nums;
+  color: white;
+  /* 按数字实际字高居中，避免字体上下留白使序号偏低。 */
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+  text-align: center;
+  letter-spacing: normal;
+}
+
 /* 框选的框：挂在 body 上、按屏幕坐标摆（cardGestures 里直接改 transform / 宽高） */
 .clip-marquee {
   position: fixed;

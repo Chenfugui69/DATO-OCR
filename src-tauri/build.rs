@@ -21,19 +21,23 @@ fn main() {
 /// 只有给 Windows 编译时用得上，别的平台 tauri-build 不看这一段
 fn icon_resources() -> String {
     let root = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let dir = std::path::Path::new(&root).join("icons").join("variants");
+    let dir = std::path::Path::new(&root).join("icons");
     println!("cargo:rerun-if-changed=src/brand_ids.rs");
-    brand_ids::VARIANTS
-        .iter()
-        .zip(brand_ids::FIRST_RESOURCE..)
-        .map(|(id, number)| {
-            let file = dir.join(format!("{id}.ico"));
+    let mut resources = String::new();
+    for (folder, suffix, first) in [
+        ("variants", "", brand_ids::FIRST_RESOURCE),
+        ("taskbar", "-light", brand_ids::TASKBAR_LIGHT),
+        ("taskbar", "-dark", brand_ids::TASKBAR_DARK),
+    ] {
+        for (id, number) in brand_ids::VARIANTS.iter().zip(first..) {
+            let file = dir.join(folder).join(format!("{id}{suffix}.ico"));
             println!("cargo:rerun-if-changed={}", file.display());
             // RC 文件的字符串里反斜杠要写两遍
             let path = file.display().to_string().replace('\\', "\\\\");
-            format!("{number} ICON \"{path}\"\n")
-        })
-        .collect()
+            resources.push_str(&format!("{number} ICON \"{path}\"\n"));
+        }
+    }
+    resources
 }
 
 #[cfg(target_os = "macos")]

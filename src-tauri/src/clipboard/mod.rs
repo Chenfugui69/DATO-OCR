@@ -7,6 +7,7 @@
 //! 但记成"隐藏内容"（打码、不同步、不给 MCP / AI、不进搜索、到时自动删，见 `privacy_mode`）。
 
 mod app_colors;
+pub(crate) mod file_preview;
 pub mod ghost;
 mod one_by_one;
 pub mod panel;
@@ -181,10 +182,17 @@ static QUEUE_READY: parking_lot::Condvar = parking_lot::Condvar::new();
 const QUEUE_MAX: usize = 32;
 const QUEUE_MAX_IMAGES: usize = 2;
 
-fn enqueue(snap: ClipboardSnapshot) {
+fn enqueue(mut snap: ClipboardSnapshot) {
     let mut q = QUEUE.lock();
     if snap.image.is_some() && q.iter().filter(|s| s.image.is_some()).count() >= QUEUE_MAX_IMAGES {
-        if let Some(pos) = q.iter().position(|s| s.image.is_some()) {
+        // 文件附带的位图只用于预览。队列满时先丢这部分，保留原来的文件记录。
+        if let Some(file) = q.iter_mut().chain(std::iter::once(&mut snap))
+            .find(|s| s.image.is_some() && !s.files.is_empty())
+        {
+            file.image = None;
+            file.image_png = None;
+            file.image_jpeg = None;
+        } else if let Some(pos) = q.iter().position(|s| s.image.is_some()) {
             tracing::info!("剪贴板图片来得太快，丢掉排队中最老的一张");
             q.remove(pos);
         }
@@ -514,12 +522,27 @@ fn ingest(app: &AppHandle, mut snap: ClipboardSnapshot) -> AppResult<()> {
     if let Some(id) = st.db.with(|c| repo::find_duplicate(c, &item.hash))? {
         // 去重：不新增，只让已有那条冒到最前（不改 created_at）。密码管理器又复制了之前普通复制过的
         // 同一段字：那条也改成隐藏内容（打码、从搜索索引里拿掉，之后不再同步）
+        let mut replaced = None;
         st.db.with(|c| {
             if concealed {
                 repo::mark_concealed(c, id)?;
             }
+            // 微信可能反复使用同一个临时路径。去重只看文件路径，预览要跟着这次的图片换。
+            if item.kind == "files" && item.thumb_path.is_some() {
+                let old = repo::get_item(c, id)?;
+                if old.kind == "files" && !old.concealed {
+                    repo::set_file_preview(
+                        c, id, item.thumb_path.as_deref(), item.size_bytes, item.width, item.height,
+                    )?;
+                    replaced = old.thumb_path;
+                    item.thumb_path = None;
+                }
+            }
             repo::touch(c, id)
         })?;
+        if let Some(path) = replaced {
+            let _ = std::fs::remove_file(st.paths.abs(&path));
+        }
         let _ = app.emit(events::CLIPBOARD_CHANGED, ClipChanged { id, is_new: false });
         cleanup_unused_files(app, &item);
         // 用户又复制了一遍：其他设备的剪贴板也跟上
@@ -784,63 +807,41 @@ pub(crate) fn store_otp(
     Ok(id)
 }
 
-fn is_gif(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
-}
-
-struct GifCopy {
-    rel: String,
-    len: u64,
-    /// 宽高（读 GIF 文件头）
-    dims: Option<(u32, u32)>,
-}
-
-/// 复制了一个 GIF 文件：在数据目录里留一份副本当卡片预览（原文件多半在面板读不到的地方，
-/// 之后也可能被挪走）。超过图片大小上限的不留。
-fn gif_copy(app: &AppHandle, path: &Path, max_mb: u32) -> Option<GifCopy> {
-    let len = std::fs::metadata(path).ok()?.len();
-    if len > u64::from(max_mb) * 1024 * 1024 {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    if !bytes.starts_with(b"GIF8") || bytes.len() < 10 {
-        return None;
-    }
-    let dims = Some((
-        u32::from(u16::from_le_bytes([bytes[6], bytes[7]])),
-        u32::from(u16::from_le_bytes([bytes[8], bytes[9]])),
-    ));
+/// 旧记录没有缩略图，实际看到卡片时再补。限制并发，避免首次打开历史同时解码几十张大图。
+pub fn ensure_file_preview(app: &AppHandle, id: i64) -> AppResult<Option<String>> {
+    static BACKFILL: Mutex<()> = Mutex::new(());
+    let _guard = BACKFILL.lock();
     let st = state(app);
-    let rel = st.paths.new_rel_file("clipboard", "gif").ok()?;
-    std::fs::write(st.paths.abs(&rel), &bytes).ok()?;
-    Some(GifCopy { rel, len, dims })
-}
-
-/// 早先复制的 GIF 没留预览副本：卡片显示时补一份（原文件还在的话）。返回副本的相对路径。
-pub fn ensure_gif_preview(app: &AppHandle, id: i64) -> AppResult<Option<String>> {
-    let st = state(app);
-    let detail = st.db.with(|c| repo::get_detail(c, id))?;
-    let item = &detail.item;
-    if let Some(thumb) = &item.thumb_path {
-        return Ok(Some(thumb.clone()));
+    let item = st.db.with(|c| repo::get_item(c, id))?;
+    if item.kind != "files" || item.concealed || item.remote {
+        return Ok(None);
     }
-    let [one] = item.files.as_slice() else {
-        return Ok(None);
-    };
-    let path = Path::new(one);
-    if item.kind != "files" || !is_gif(path) {
-        return Ok(None);
+    let [one] = item.files.as_slice() else { return Ok(None) };
+    // 历史里记录了路径不代表缓存还在，例如用户清理过旧的缩略图。
+    if item.thumb_path.as_ref().is_some_and(|rel| {
+        st.paths.abs(rel).metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+    }) {
+        return Ok(item.thumb_path);
     }
     let max_mb = st.settings.read().clipboard.max_image_mb;
-    let Some(copy) = gif_copy(app, path, max_mb) else {
+    let Some(p) = file_preview::make(app, Path::new(one), item.source_app.as_deref(), max_mb, None) else {
         return Ok(None);
     };
-    st.db.with(|c| {
-        repo::set_thumb(c, id, &copy.rel)?;
-        repo::set_size(c, id, copy.len, copy.dims)
-    })?;
-    Ok(Some(copy.rel))
+    // 解码时可能刚刚又复制过或删了这条，不能覆盖更新的图或留下无主文件。
+    let update = st.db.with(|c| {
+        let cur = repo::get_item(c, id)?;
+        if cur.concealed || cur.remote || cur.thumb_path != item.thumb_path || cur.files != item.files {
+            return Ok(false);
+        }
+        repo::set_file_preview(c, id, Some(&p.rel), p.len, Some(p.width), Some(p.height))?;
+        Ok(true)
+    });
+    if !matches!(update, Ok(true)) {
+        let _ = std::fs::remove_file(st.paths.abs(&p.rel));
+        return update.map(|_| None);
+    }
+    let _ = app.emit(events::CLIPBOARD_CHANGED, ClipChanged { id, is_new: false });
+    Ok(Some(p.rel))
 }
 
 /// 去重命中时，classify 里已经写盘的图片要删掉。
@@ -873,21 +874,28 @@ fn classify(
                     .unwrap_or_default()
             })
             .collect();
-        let gif = match snap.files.as_slice() {
-            [one] if is_gif(one) => gif_copy(app, one, settings.max_image_mb),
+        let picture = match snap.files.as_slice() {
+            [one] if !snap.privacy_flagged || settings.privacy_mode != "protect" => {
+                file_preview::make(
+                    app,
+                    one,
+                    snap.source.as_ref().map(|app| app.name.as_str()),
+                    settings.max_image_mb,
+                    snap.image.as_ref(),
+                )
+            }
             _ => None,
         };
-        let dims = gif.as_ref().and_then(|g| g.dims);
         return Ok(Some(NewClip {
             kind: "files".into(),
             content_text: Some(joined.clone()),
             preview: Some(preview(&names.join("\n"))),
             hash: sha(joined.as_bytes()),
             char_count: Some(files.len() as i64),
-            size_bytes: gif.as_ref().map(|g| g.len as i64),
-            width: dims.map(|(w, _)| i64::from(w)),
-            height: dims.map(|(_, h)| i64::from(h)),
-            thumb_path: gif.map(|g| g.rel),
+            size_bytes: picture.as_ref().and_then(|p| p.len),
+            width: picture.as_ref().map(|p| p.width),
+            height: picture.as_ref().map(|p| p.height),
+            thumb_path: picture.map(|p| p.rel),
             files,
             ..Default::default()
         }));
@@ -1091,6 +1099,9 @@ pub fn icon_colors(app: &AppHandle, icons: &[String]) -> std::collections::HashM
 /// 取不到（Windows 上普通文档取不到）返回 None，卡片用线条图标。
 pub fn file_icon(app: &AppHandle, path: &str) -> Option<String> {
     let path = Path::new(path);
+    if !platform::local_preview_path(path) {
+        return None;
+    }
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -1208,7 +1219,7 @@ pub fn payload_of_many(app: &AppHandle, ids: &[i64], plain: bool) -> AppResult<C
     })
 }
 
-/// 多选粘贴：几条按列表顺序分成几段，一段一段粘。文字和图片 / 文件混在一起时一份剪贴板装不下
+/// 多选粘贴：几条按勾选顺序分成几段，一段一段粘。文字和图片 / 文件混在一起时一份剪贴板装不下
 /// （合成文件列表的话文字就丢了，多数程序也只认一种格式），所以挨着的文字合成一段、图片和文件各自一段。
 /// 只有文字、或者只有图片文件时还是合成一份（`payload_of_many`），一次粘完。
 /// 对方一次只收一个文件的不走这里，见 `one_by_one`

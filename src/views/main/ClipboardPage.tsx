@@ -3,7 +3,7 @@
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { ArrowDown, ArrowUp, Check, Clipboard, Copy, Eraser, File, FolderOpen, FolderPlus, Globe, Image as ImageIcon, KeyRound, Languages, ListOrdered, MoreHorizontal, Palette, Pause, Pencil, Pin, Play, Plus, ScanText, Star, TextQuote, Trash2, Type } from 'lucide-react';
+import { ArrowDown, ArrowUp, Clipboard, Copy, Eraser, File, FolderOpen, FolderPlus, Globe, Image as ImageIcon, KeyRound, Languages, ListOrdered, MoreHorizontal, Palette, Pause, Pencil, Pin, Play, Plus, ScanText, Star, TextQuote, Trash2, Type } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -18,7 +18,10 @@ import { ContextMenu, DropdownMenu, confirmDialog, notify, promptDialog, type Me
 import { clipMenu, moveSnippet, snippetMenu } from '@/views/clipboard-panel/actions';
 import { pausedUntilLabel, useClipStatus } from '@/views/clipboard-panel/clipStatus';
 import { MaybeConcealed } from '@/views/clipboard-panel/Concealed';
+import { isFilePicture, needsFilePicture, pictureCaption } from '@/views/clipboard-panel/filePicture';
+import { FileThumbnail } from '@/views/clipboard-panel/FileThumbnail';
 import { type SnippetDraft, SnippetDialog } from '@/views/clipboard-panel/SnippetEditor';
+import { pickOrder } from '@/views/clipboard-panel/pickOrder';
 import { useCardDrag, useKeyHeld, useMultiPick } from '@/views/clipboard-panel/cardGestures';
 import { PickBar, usePickKeys } from '@/views/clipboard-panel/PickBar';
 import { DeviceIcon, isDeviceKind } from '@/views/clipboard-panel/DeviceIcon';
@@ -86,7 +89,8 @@ export function ClipboardPage() {
   const ctrlHeld = useKeyHeld('Control');
   const pickMode = ctrlHeld || picked.size > 0;
   useEffect(() => clearPicks(), [filter, group, debounced, snippetView, clearPicks]);
-  const pickedInOrder = () => items.filter((i) => picked.has(i.id)).map((i) => i.id);
+  const pickRanks = useMemo(() => pickOrder(picked, items), [picked, items]);
+  const pickedInOrder = () => [...pickRanks.keys()];
   const copyPicked = () => {
     const ids = pickedInOrder();
     if (ids.length) run(clipboard.copyMany(ids).then(() => notify.success(t('clip.copiedMany', { count: ids.length }))));
@@ -344,6 +348,7 @@ export function ClipboardPage() {
                 {vItems.map((v) => {
                   const it = items[v.index]!;
                   const Icon = typeIcon[it.type];
+                  const caption = it.type === 'files' ? pictureCaption(it, t('clip.type.image')) : null;
                   return (
                     <ContextMenu key={it.id} items={toMenuSpec(it, v.index)}>
                       <div
@@ -372,14 +377,18 @@ export function ClipboardPage() {
                               togglePick(it.id);
                             }}
                           >
-                            {picked.has(it.id) && <Check size={11} strokeWidth={3} />}
+                            <span className="clip-order-number">{pickRanks.get(it.id)}</span>
                           </button>
                         )}
                         <span className="clip-row__icon" style={it.type === 'color' ? { background: it.preview ?? undefined } : undefined}>
-                          {it.type === 'image' ? <img src={assetUrl(it.thumbPath)} alt="" loading="lazy" decoding="async" /> : it.type !== 'color' && <Icon size={18} strokeWidth={1.75} />}
+                          {it.type === 'image' ? (
+                            <img src={assetUrl(it.thumbPath)} alt="" loading="lazy" decoding="async" />
+                          ) : caption ? (
+                            <FileThumbnail item={it} fallback={<Icon size={18} strokeWidth={1.75} />} />
+                          ) : it.type !== 'color' && <Icon size={18} strokeWidth={1.75} />}
                         </span>
                         <div className="clip-row__main">
-                          <div className="clip-row__text">
+                          <div className="clip-row__text" title={caption?.name}>
                             {it.snippet && it.snippetTitle && <strong className="clip-row__title">{it.snippetTitle}</strong>}
                             {it.concealed ? (
                               <MaybeConcealed concealed variant="line">
@@ -388,7 +397,7 @@ export function ClipboardPage() {
                             ) : it.type === 'image' ? (
                               t('clip.imageLabel', { w: it.width ?? 0, h: it.height ?? 0 })
                             ) : it.type === 'files' ? (
-                              (it.preview ?? '').split('\n').join('、')
+                              caption?.label ?? (it.preview ?? '').split('\n').join('、')
                             ) : it.type === 'otp' ? (
                               <OtpBody item={it} variant="line" />
                             ) : (
@@ -486,11 +495,14 @@ function ClipDetailPane({ item, onChanged, onEditSnippet }: { item: ClipItem | u
         {item.type === 'image' ? (
           <img src={assetUrl(item.filePath)} alt="" />
         ) : item.type === 'files' ? (
-          item.files.map((f) => (
-            <div key={f} className="clip-detail__file">
-              {f}
-            </div>
-          ))
+          <>
+            {(isFilePicture(item) || needsFilePicture(item)) && <FileThumbnail item={item} />}
+            {item.files.map((f) => (
+              <div key={f} className="clip-detail__file">
+                {f}
+              </div>
+            ))}
+          </>
         ) : item.type === 'color' ? (
           <div className="clip-detail__color" style={{ background: item.preview ?? undefined }} />
         ) : item.type === 'otp' ? (
@@ -509,6 +521,7 @@ function ClipDetailPane({ item, onChanged, onEditSnippet }: { item: ClipItem | u
           <dt>{t('clip.meta.type')}</dt>
           <dd>
             {item.snippet ? `${t('clip.snippet.tab')} · ` : ''}
+            {isFilePicture(item) && `${t('clip.type.image')} · `}
             {t(`clip.type.${item.type}`)}
             {item.concealed ? ` · ${t('clip.concealed')}` : ''}
           </dd>

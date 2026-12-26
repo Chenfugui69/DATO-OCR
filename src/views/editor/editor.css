@@ -129,18 +129,6 @@
 .ed-dock .an-subtoolbar .an-group {
   min-height: 30px;
 }
-/* 三种工具条样式（设置 → 截图）在这里都是一块实底加细边和轻阴影：下面是会滚动的大图，加模糊每滚一下都要重算，会拖慢 */
-.ed-root .ed-dock :is(.an-toolbar, .an-subtoolbar, .an-groupbar) {
-  background: var(--cn-bg-elevated);
-  backdrop-filter: none;
-  border: none;
-  box-shadow:
-    0 0 0 1px var(--cn-edge),
-    var(--cn-shadow-thumb);
-}
-.ed-root .ed-dock :is(.an-toolbar, .an-subtoolbar, .an-groupbar)::before {
-  display: none;
-}
 .ed-main {
   position: relative;
   flex: 1;

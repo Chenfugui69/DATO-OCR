@@ -2,7 +2,7 @@
 //!
 //! 优先级就是设置里翻译源列表的顺序（用户可拖动排序），排第一的可用源是默认源。
 //! 翻译面板可以同时请求多个源（前端逐个指定 provider 并发调用）。
-//! 一个源失败或超时立刻换下一个（免费源 5 秒，用户自己的源按原文长度放宽，见 `time_limit`）；
+//! 一个源失败或超时立刻换下一个（免费源自动降级时 5 秒，指定源时适当放宽，见 `time_limit`）；
 //! 全部失败时给出明确提示，引导去设置里填密钥。
 //! 内置免费源都是非官方网页接口，同一个源两次请求之间要隔一小会儿（`FREE_MIN_INTERVAL`），别把接口打爆。
 
@@ -40,9 +40,9 @@ const FREE_MIN_INTERVAL: Duration = Duration::from_millis(1200);
 const AUTO_MAX_WAIT: Duration = Duration::from_millis(1500);
 /// 指定了源的（面板里每个源一张卡片）没有下一个可换，排久一点也比整排报「请求太频繁」好
 const PICKED_MAX_WAIT: Duration = Duration::from_secs(5);
-/// 免费源一次翻译总共最多这么久。算的是总数不是一个请求：必应令牌过期时要连着发好几个，加起来能到十几秒，
-/// 那张卡片一直转
-const FREE_TOTAL: Duration = Duration::from_secs(5);
+/// 自动换源时避免让后面的源等太久。手动检测或指定某个源时，取页面和提交译文等多步共用更宽的时间预算。
+const FREE_AUTO_TOTAL: Duration = Duration::from_secs(5);
+const FREE_PICKED_TOTAL: Duration = Duration::from_secs(10);
 /// 用户自己的源连上了、等到头也没回完时给的话。「连接超时」会让人去查网络，其实是模型慢
 const TOO_SLOW: &str = "服务太久没回应";
 const MAX_TEXT_CHARS: usize = 20_000;
@@ -180,6 +180,8 @@ pub struct TranslateRequest {
     pub provider: Option<String>,
     /// 不读缓存（设置页"检测"按钮用，要真的发一次请求）
     pub fresh: bool,
+    /// 多源面板自动发出的请求。用户单独选中一个源、点检测或重试时仍可立即请求。
+    pub parallel: bool,
     /// 哪个窗口要的（窗口标签，命令那边填）。None = 后端自己要的，几次请求互不相干，见 `Slots::book`
     #[serde(skip)]
     pub lane: Option<String>,
@@ -345,13 +347,46 @@ pub fn list_providers(app: &AppHandle) -> Vec<ProviderInfo> {
 /// 被限流（429）、超时、连不上的源，这么久之内自动降级时排到最后。
 /// 开着代理的机器上谷歌常年回 429、外网源偶尔超时，每次都先等它失败，一次翻译要十几秒。
 const BENCH_FOR: Duration = Duration::from_secs(300);
-static BENCHED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 
-fn bench(provider: &str) {
+struct Bench {
+    until: Instant,
+    /// 只为免费源的连接故障和明确拒绝暂缓自动请求。这里不存服务的响应正文。
+    pause: Option<(Instant, String)>,
+}
+
+impl Bench {
+    fn new(provider: &str, free: bool, err: &AppError, now: Instant) -> Self {
+        let pause = match err {
+            AppError::Api { status: 401 | 403 | 404 | 410 | 429, .. } => Some(BENCH_FOR),
+            AppError::Network(s) if matches!(
+                s.as_str(),
+                "必应翻译页面格式已变化" | "必应翻译页面已失效" | "腾讯翻译未接受这次请求"
+            ) => Some(BENCH_FOR),
+            AppError::Network(s) if provider == "transmart" && s == "无法连接服务器" => Some(BENCH_FOR),
+            AppError::Network(s) if s == "请求超时" || s == "无法连接服务器" => {
+                Some(Duration::from_secs(30))
+            }
+            _ => None,
+        };
+        Self {
+            until: now + BENCH_FOR,
+            pause: pause.filter(|_| free).map(|duration| (now + duration, free_message(provider, err))),
+        }
+    }
+
+    fn paused(&self, now: Instant) -> Option<AppError> {
+        let (until, reason) = self.pause.as_ref()?;
+        (*until > now).then(|| AppError::msg(format!("{reason}，可手动重试")))
+    }
+}
+
+static BENCHED: Mutex<Option<HashMap<String, Bench>>> = Mutex::new(None);
+
+fn bench(provider: &str, free: bool, err: &AppError) {
     BENCHED
         .lock()
         .get_or_insert_with(HashMap::new)
-        .insert(provider.to_string(), Instant::now() + BENCH_FOR);
+        .insert(provider.to_string(), Bench::new(provider, free, err, Instant::now()));
 }
 
 fn benched(provider: &str) -> bool {
@@ -359,7 +394,18 @@ fn benched(provider: &str) -> bool {
         .lock()
         .as_ref()
         .and_then(|m| m.get(provider))
-        .is_some_and(|until| *until > Instant::now())
+        .is_some_and(|entry| entry.until > Instant::now())
+}
+
+fn paused(provider: &str, automatic: bool, fresh: bool) -> Option<AppError> {
+    if !automatic || fresh {
+        return None;
+    }
+    BENCHED
+        .lock()
+        .as_ref()?
+        .get(provider)?
+        .paused(Instant::now())
 }
 
 /// 上一次没翻出来的源，翻出来一次就去掉。划词面板估高度用：这些源多半又只占标题一行，照着留满的话下面空一大截。
@@ -371,6 +417,10 @@ fn note_outcome(provider: &str, ok: bool) {
     let failed = failed.get_or_insert_with(HashSet::new);
     if ok {
         failed.remove(provider);
+        // 切换网络后手动检测或重试成功，立刻恢复自动请求和用户设置的优先级。
+        if let Some(benched) = BENCHED.lock().as_mut() {
+            benched.remove(provider);
+        }
     } else {
         failed.insert(provider.to_string());
     }
@@ -429,15 +479,11 @@ async fn throttle(app: &AppHandle, provider: &str, lane: Option<&str>, max_wait:
     }
 }
 
-fn cache_key(text: &str, to: &str, provider: &str, glossary: &str) -> String {
+fn cache_key(text: &str, from: Option<&str>, to: &str, provider: &str, glossary: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     // 用到了术语时带上这些术语的指纹：改了术语表（加词、换译法）不会命中旧缓存
-    if glossary.is_empty() {
-        format!("{hex}:{to}:{provider}")
-    } else {
-        format!("{hex}:{to}:{provider}:{glossary}")
-    }
+    format!("{hex}:{}:{to}:{provider}:{glossary}", from.unwrap_or("auto"))
 }
 
 /// AI 大模型类的源：术语直接写进提示词，不用占位符（模型照着译，语序也自然）
@@ -475,31 +521,65 @@ async fn wait_slot(app: &AppHandle, provider: &str) {
     }
 }
 
-/// 指定了源、没翻出来时给界面的话。卡片上名字后面只有一行，说清楚是哪种问题就够了。
-///
-/// - 免费源：没有密钥可查，网站回的英文、我们自己写的「格式异常」对用户都没用，归成四种；
-/// - 自己填密钥的源：服务回了状态码的原样给（「密钥无效或没有权限（401）：…」），不套「网络请求失败」。
-fn explain(free: bool, err: AppError) -> AppError {
+/// 免费网页接口只展示状态码和本地归类，避免把返回的网页、原文或标识符带到界面。
+fn free_message(provider: &str, err: &AppError) -> String {
+    match err {
+        AppError::Api { status: 403, .. } if provider == "bing" => "必应网页接口拒绝访问（403）".into(),
+        AppError::Api { status: 429, .. } => "请求过多（429）".into(),
+        AppError::Api { status: 403, .. } => "服务拒绝访问（403）".into(),
+        AppError::Api { status: 401, .. } => "服务要求登录（401）".into(),
+        AppError::Api { status: 413, .. } => "原文过长，请分段翻译".into(),
+        AppError::Api { status, .. } => format!("翻译服务返回错误（{status}）"),
+        AppError::Network(text) => match text.as_str() {
+            "请求超时" => "连接超时".into(),
+            "无法连接服务器" if provider == "transmart" => "腾讯交互翻译连接失败".into(),
+            "无法连接服务器" => "连不上翻译服务，请检查网络或代理".into(),
+            "必应翻译页面格式已变化" | "必应翻译页面已失效" | "腾讯翻译未接受这次请求" => text.clone(),
+            t if t.starts_with("error decoding") || t.ends_with("格式异常") || t.starts_with("有道翻译") => {
+                "返回的内容认不出来".into()
+            }
+            _ => "暂时不可用".into(),
+        },
+        _ => "暂时不可用".into(),
+    }
+}
+
+/// 自动选源全失败时分别说清每个免费源的结果。只接收本地生成的原因，不展示服务端原文。
+fn free_summary(provider: &str, reason: &str) -> String {
+    let message = crate::i18n::text(reason);
+    if (provider == "bing" && reason.starts_with("必应"))
+        || (provider == "transmart" && reason.starts_with("腾讯"))
+    {
+        return message;
+    }
+    match more::builtin(provider) {
+        Some(p) if p.free => format!("{} · {message}", crate::i18n::text(p.name)),
+        _ => message,
+    }
+}
+
+/// 指定了源、没翻出来时给界面的话。需自填密钥的源保留服务端说明。
+fn explain(provider: &str, free: bool, err: AppError) -> AppError {
+    if free && matches!(err, AppError::Network(_) | AppError::Api { .. }) {
+        return AppError::msg(free_message(provider, &err));
+    }
     match err {
         AppError::Network(text) => AppError::msg(match text.as_str() {
             "请求超时" => "连接超时".to_string(),
             "无法连接服务器" => "连不上".to_string(),
-            _ if free => "暂时不可用".to_string(),
             // 底层库（reqwest）给的英文，按它是哪一步出的错说：回的不是 JSON、地址或密钥里有不能用的字符、发到一半断了
             t if t.starts_with("error decoding") => "返回的内容认不出来".to_string(),
             t if t.starts_with("builder error") => "接口地址或密钥的格式不对".to_string(),
             _ if text.is_ascii() => "连不上".to_string(),
             _ => text,
         }),
-        AppError::Api { status: 403 | 429, .. } if free => AppError::msg("被限流了，过会儿再试"),
-        AppError::Api { .. } if free => AppError::msg("暂时不可用"),
         other => other,
     }
 }
 
 /// 一次翻译最多等多久。
 ///
-/// - 免费源：快则几百毫秒，5 秒还没回来就是不通，等下去没有意义；
+/// - 免费源：自动降级时 5 秒，指定的源（含设置里的检测）总共最多 10 秒；
 /// - AI 模型：要把译文一个字一个字写完才整段回来，原文越长越久（慢的一秒三四十个字）。以前一律 5 秒，
 ///   稍长一点就「连接超时」；
 /// - 别的自己填密钥的（DeepL、百度……）：正常一两秒，慢的时候也给点余地。
@@ -508,7 +588,7 @@ fn explain(free: bool, err: AppError) -> AppError {
 /// 自动降级的后面还有源，少等一会儿。
 fn time_limit(free: bool, writes: bool, chars: usize, picked: bool) -> Duration {
     if free {
-        return FREE_TOTAL;
+        return if picked { FREE_PICKED_TOTAL } else { FREE_AUTO_TOTAL };
     }
     Duration::from_secs(if writes {
         (20 + chars as u64 / 50).min(if picked { 90 } else { 40 })
@@ -626,19 +706,19 @@ pub async fn translate(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
 }
 
 async fn translate_now(app: &AppHandle, req: TranslateRequest) -> AppResult<TranslateResult> {
+    if state(app).settings.read().general.offline_mode {
+        return Err(AppError::msg("已开启离线模式，翻译不可用"));
+    }
+    crate::net::while_online(app, translate_online(app, req)).await
+}
+
+async fn translate_online(app: &AppHandle, req: TranslateRequest) -> AppResult<TranslateResult> {
     let text = req.text.trim();
     if text.is_empty() {
         return Err(AppError::msg("没有要翻译的内容"));
     }
     let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
-    let (settings, offline) = {
-        let st = state(app);
-        let s = st.settings.read();
-        (s.translate.clone(), s.general.offline_mode)
-    };
-    if offline {
-        return Err(AppError::msg("已开启离线模式，翻译不可用"));
-    }
+    let settings = state(app).settings.read().translate.clone();
 
     let from = req.from.filter(|f| f != "auto");
     let detected = from
@@ -679,19 +759,28 @@ async fn translate_now(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
     let hint = glossary::prompt_hint(&terms, &hits);
 
     let mut last_err: Option<AppError> = None;
+    let mut web_errors = Vec::new();
     // 自动降级时，用户自己的源为什么没翻出来（密钥错、额度用完、密钥读不出来、等太久）：后面的免费源也失败的话，
     // 该告诉用户的是这个，不是最后一个免费源怎么了
     let mut own_err: Option<AppError> = None;
     for provider in order {
         let free = is_free(&provider);
         let asked = Instant::now();
-        let key = cache_key(&text, &to, &provider, &glossary_fp);
+        let key = cache_key(&text, from.as_deref(), &to, &provider, &glossary_fp);
         if !req.fresh {
             if let Some(mut hit) = state(app).translate.cache.lock().get(&key) {
                 hit.cached = true;
                 tracing::debug!(%provider, "翻译命中缓存");
                 return Ok(hit);
             }
+        }
+        // 命中缓存照常使用；自动请求暂时跳过刚拒绝或连接失败的源，保留手动检测和重试。
+        if let Some(reason) = paused(&provider, picked.is_none() || req.parallel, req.fresh) {
+            if free && picked.is_none() {
+                web_errors.push(free_summary(&provider, &reason.to_string()));
+            }
+            last_err.get_or_insert(reason);
+            continue;
         }
         let turn = if free {
             throttle(app, &provider, lane.as_deref(), max_wait).await
@@ -780,10 +869,13 @@ async fn translate_now(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
                 // 日志里只记源和错误，不记原文（规格 00 §6.3）
                 tracing::warn!(%provider, chars = text.chars().count(), "翻译失败，换下一个：{}", err.for_log());
                 if should_bench(free, &err) {
-                    bench(&provider);
+                    bench(&provider, free, &err);
                 }
                 if picked.is_some() {
-                    return Err(explain(free, err));
+                    return Err(explain(&provider, free, err));
+                }
+                if free {
+                    web_errors.push(free_summary(&provider, &free_message(&provider, &err)));
                 }
                 let own = match &err {
                     AppError::Api { .. } | AppError::Setup(_) => true,
@@ -791,7 +883,7 @@ async fn translate_now(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
                     _ => false,
                 };
                 if !free && own && own_err.is_none() {
-                    own_err = Some(explain(free, err));
+                    own_err = Some(explain(&provider, free, err));
                 } else {
                     last_err = Some(err);
                 }
@@ -800,7 +892,7 @@ async fn translate_now(app: &AppHandle, req: TranslateRequest) -> AppResult<Tran
     }
     Err(match (own_err, last_err) {
         (Some(err), _) => err,
-        // 免费源回了错误状态码（403 之类）也是这句：能做的就是查网络、换成自己的密钥
+        (None, _) if !web_errors.is_empty() => AppError::msg(web_errors.join("\n")),
         (None, None | Some(AppError::Network(_) | AppError::Api { .. })) => {
             AppError::msg("内置翻译暂时不可用，请检查网络，或在设置中填写自己的翻译密钥")
         }
@@ -850,17 +942,19 @@ mod tests {
         assert!(!should_bench(true, &AppError::msg("翻译结果为空")));
     }
 
-    /// 卡片上只有一行：免费源归成四种说法；自己填密钥的源不套「网络请求失败」
+    /// 保留明确的拒绝、限流、连接和格式错误，不把服务的原文带进免费源卡片。
     #[test]
     fn picked_provider_errors_are_short_and_do_not_blame_the_network() {
-        let say = |free: bool, err: AppError| explain(free, err).to_string();
+        let say = |free: bool, err: AppError| explain("test", free, err).to_string();
         let net = |t: &str| AppError::Network(t.into());
         assert_eq!(say(true, net("请求超时")), "连接超时");
-        assert_eq!(say(true, net("无法连接服务器")), "连不上");
-        assert_eq!(say(true, api(403)), "被限流了，过会儿再试");
-        assert_eq!(say(true, api(429)), "被限流了，过会儿再试");
-        assert_eq!(say(true, api(500)), "暂时不可用");
-        assert_eq!(say(true, net("必应翻译返回格式异常")), "暂时不可用");
+        assert_eq!(say(true, net("无法连接服务器")), "连不上翻译服务，请检查网络或代理");
+        assert_eq!(say(true, api(403)), "服务拒绝访问（403）");
+        assert_eq!(say(true, api(429)), "请求过多（429）");
+        assert_eq!(say(true, api(500)), "翻译服务返回错误（500）");
+        assert_eq!(say(true, net("必应翻译返回格式异常")), "返回的内容认不出来");
+        assert_eq!(say(true, net("必应翻译页面格式已变化")), "必应翻译页面格式已变化");
+        assert_eq!(say(true, net("error decoding response body")), "返回的内容认不出来");
         assert_eq!(say(false, api(401)), "密钥无效或没有权限（401）：Invalid token");
         assert_eq!(say(false, net("请求超时")), "连接超时");
         assert_eq!(say(false, net(TOO_SLOW)), TOO_SLOW);
@@ -913,11 +1007,12 @@ mod tests {
         assert_eq!(latest.0.lock().len(), 3);
     }
 
-    /// 免费源永远 5 秒；自己的源按原文长度放宽，后面还有源可换时少等一会儿
+    /// 免费源指定时给足多步请求的时间，后面还有源可换时少等一会儿。
     #[test]
     fn own_providers_get_time_to_finish_long_texts() {
         let secs = |free, writes, chars, picked| time_limit(free, writes, chars, picked).as_secs();
-        assert_eq!(secs(true, false, 20_000, true), 5);
+        assert_eq!(secs(true, false, 20_000, true), 10);
+        assert_eq!(secs(true, false, 20_000, false), 5);
         // AI：一句话 20 秒，一千来字 40 秒，再长最多一分半
         assert_eq!(secs(false, true, 13, true), 20);
         assert_eq!(secs(false, true, 1_000, true), 40);
@@ -1020,10 +1115,59 @@ mod tests {
         assert!(!is_transient(&api(500)));
 
         assert!(!benched("test-provider"));
-        bench("test-provider");
+        bench("test-provider", true, &api(429));
         assert!(benched("test-provider"));
         let mut order = vec!["test-provider".to_string(), "other".to_string()];
         order.sort_by_key(|p| benched(p));
         assert_eq!(order, ["other", "test-provider"]);
+    }
+
+    #[test]
+    fn only_automatic_free_requests_pause_and_manual_success_restores_priority() {
+        let id = "test-denied";
+        bench(id, true, &api(403));
+        let reason = paused(id, true, false).unwrap().to_string();
+        assert!(reason.contains("403"));
+        assert!(!reason.contains("Invalid token"));
+        assert!(paused(id, false, false).is_none());
+        assert!(paused(id, true, true).is_none());
+        note_outcome(id, true);
+        assert!(!benched(id));
+        assert!(paused(id, true, false).is_none());
+
+        let now = Instant::now();
+        let unavailable = Bench::new("test", true, &AppError::Network("无法连接服务器".into()), now);
+        assert!(unavailable.paused(now).is_some());
+        assert!(unavailable.paused(now + Duration::from_secs(30)).is_none());
+        assert!(Bench::new("test", true, &api(429), now).paused(now + BENCH_FOR).is_none());
+        assert!(Bench::new("test", true, &api(413), now).paused(now).is_none());
+        assert!(Bench::new("test", false, &api(429), now).paused(now).is_none());
+    }
+
+    #[test]
+    fn public_translation_pages_report_real_failures_and_pause_automatic_calls() {
+        let now = Instant::now();
+        for (id, err, message) in [
+            ("bing", api(403), "必应网页接口拒绝访问（403）"),
+            ("transmart", AppError::Network("无法连接服务器".into()), "腾讯交互翻译连接失败"),
+            ("bing", AppError::Network("必应翻译页面格式已变化".into()), "必应翻译页面格式已变化"),
+            ("transmart", AppError::Network("腾讯翻译未接受这次请求".into()), "腾讯翻译未接受这次请求"),
+        ] {
+            let entry = Bench::new(id, true, &err, now);
+            let paused = entry.paused(now + Duration::from_secs(31)).unwrap().to_string();
+            assert!(paused.starts_with(message));
+            assert!(entry.paused(now + BENCH_FOR).is_none());
+            assert_eq!(explain(id, true, err).to_string(), message);
+            assert_eq!(free_summary(id, message), crate::i18n::text(message));
+        }
+        assert_eq!(free_message("bing", &api(429)), "请求过多（429）");
+        assert_eq!(free_message("transmart", &api(403)), "服务拒绝访问（403）");
+    }
+
+    #[test]
+    fn switching_the_source_language_does_not_reuse_the_previous_result() {
+        let key = |from| cache_key("gift", from, "zh", "bing", "");
+        assert_ne!(key(Some("de")), key(Some("en")));
+        assert_ne!(key(None), key(Some("en")));
     }
 }

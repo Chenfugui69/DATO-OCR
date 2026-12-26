@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -29,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_METRICS_INDEX, SM_CXICON, SM_CXSMICON, WM_SETICON,
 };
 
-use crate::brand_ids::{FIRST_RESOURCE, VARIANTS};
+use crate::brand_ids::{FIRST_RESOURCE, TASKBAR_DARK, TASKBAR_LIGHT, VARIANTS};
 
 /// exe 自己的图标（tauri-build 用的号）
 const EXE_ICON: u16 = 32512;
@@ -41,27 +42,67 @@ fn resource(variant: Option<usize>) -> u16 {
     }
 }
 
+/// 任务栏和托盘只显示三行点线，默认款也不能回退到带底板的 exe 图标。
+fn mark(variant: Option<usize>, dark: bool) -> u16 {
+    let index = variant.filter(|&i| i < VARIANTS.len()).unwrap_or_else(|| {
+        VARIANTS
+            .iter()
+            .position(|&id| id == crate::brand_icon::DEFAULT)
+            .unwrap_or(0)
+    });
+    let first = if dark { TASKBAR_DARK } else { TASKBAR_LIGHT };
+    first + index as u16
+}
+
 /// 换成第几款；None = 换回默认那款。主线程上调
 pub fn apply(app: &AppHandle, variant: Option<usize>) {
-    let id = resource(variant);
+    refresh_taskbar(app, variant);
+}
+
+/// 多个系统事件（例如省电模式）共用主题通知，只有任务栏图形或配色变了才刷新。
+pub fn refresh_taskbar(app: &AppHandle, variant: Option<usize>) -> bool {
+    static CURRENT: AtomicU16 = AtomicU16::new(0);
+    let id = mark(variant, super::system_info::dark_taskbar());
+    if CURRENT.swap(id, Ordering::Relaxed) == id {
+        return false;
+    }
     for window in app.webview_windows().values() {
         set_window_icon(window, id);
     }
-    update_shortcuts(id);
+    update_shortcuts(resource(variant), id);
+    true
 }
 
 /// 新建的窗口补上。主线程上调
-pub fn apply_to_window(window: &WebviewWindow, variant: usize) {
-    set_window_icon(window, resource(Some(variant)));
+pub fn apply_to_window(window: &WebviewWindow, variant: Option<usize>) {
+    set_window_icon(window, mark(variant, super::system_info::dark_taskbar()));
 }
 
-/// 托盘图标，按系统要的大小取（小尺寸那几档图形画得更大，看得清）
+/// 透明图标已包含 Windows 常用缩放比例对应的帧，系统直接按像素取用。
 pub fn tray(variant: Option<usize>) -> Option<Image<'static>> {
     // SAFETY: 只读系统参数
     let side = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.max(16) as u32;
-    Image::from_icon_resource(resource(variant), side, side)
+    let id = mark(variant, super::system_info::dark_taskbar());
+    Image::from_icon_resource(id, side, side)
         .map_err(|err| tracing::warn!("取托盘图标失败：{err}"))
         .ok()
+}
+
+#[test]
+fn taskbar_and_tray_use_unframed_marks_for_both_themes() {
+    assert_eq!(resource(None), EXE_ICON);
+    for (i, &name) in VARIANTS.iter().enumerate() {
+        assert_eq!(resource(Some(i)), FIRST_RESOURCE + i as u16);
+        for (dark, first) in [(false, TASKBAR_LIGHT), (true, TASKBAR_DARK)] {
+            let id = mark(Some(i), dark);
+            assert_eq!(id, first + i as u16);
+            assert_ne!(id, resource(Some(i)));
+            if name == crate::brand_icon::DEFAULT {
+                assert_eq!(mark(None, dark), id);
+                assert_eq!(mark(Some(usize::MAX), dark), id);
+            }
+        }
+    }
 }
 
 /// 小的（标题栏、Alt+Tab 的角标）和大的（任务栏、Alt+Tab）都要设，Tauri 的 `set_icon` 只设小的
@@ -118,14 +159,13 @@ fn load(id: u16, metric: SYSTEM_METRICS_INDEX, dpi: u32) -> Option<isize> {
 // ───────────────────────── 快捷方式 ─────────────────────────
 
 /// 开始菜单、桌面、固定在任务栏上的快捷方式跟着换。只动指向本程序的，出错只记日志
-fn update_shortcuts(id: u16) {
+fn update_shortcuts(id: u16, pinned_id: u16) {
     // 测试实例（数据放在别处）不碰用户的快捷方式
     if std::env::var_os("CHENOCR_TEST_DATA_DIR").is_some() {
         return;
     }
     // 连点着换几款时，只做最后一次
     static LATEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    use std::sync::atomic::Ordering;
     let turn = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
     let spawned = std::thread::Builder::new()
         .name("brand-icon".into())
@@ -139,7 +179,7 @@ fn update_shortcuts(id: u16) {
                 if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
                     return;
                 }
-                scan(id);
+                scan(id, pinned_id);
                 CoUninitialize();
             }
         });
@@ -149,25 +189,29 @@ fn update_shortcuts(id: u16) {
 }
 
 /// 调用前这条线程要初始化过 COM
-unsafe fn scan(id: u16) {
+unsafe fn scan(id: u16, pinned_id: u16) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let pinned = known_folder(&FOLDERID_RoamingAppData)
         .map(|p| p.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
-    // 公共桌面、所有用户的开始菜单要管理员权限，不碰
-    let mut links = Vec::new();
-    for dir in [known_folder(&FOLDERID_Programs), known_folder(&FOLDERID_Desktop), pinned]
-        .into_iter()
-        .flatten()
-    {
-        collect_links(&dir, 0, &mut links);
+    // 默认启动、只切换系统深浅色时，不去遍历桌面和开始菜单。
+    static DESKTOP: AtomicU16 = AtomicU16::new(EXE_ICON);
+    let mut folders = vec![(pinned, pinned_id)];
+    if DESKTOP.swap(id, Ordering::Relaxed) != id {
+        folders.push((known_folder(&FOLDERID_Programs), id));
+        folders.push((known_folder(&FOLDERID_Desktop), id));
     }
-    for link in links {
-        match unsafe { retarget(&link, &exe, id) } {
-            Ok(true) => tracing::info!(id, "快捷方式的图标换好了"),
-            Ok(false) => {}
-            Err(err) => tracing::warn!("换快捷方式的图标失败：{err}"),
+    for (dir, id) in folders {
+        let Some(dir) = dir else { continue };
+        let mut links = Vec::new();
+        collect_links(&dir, 0, &mut links);
+        for link in links {
+            match unsafe { retarget(&link, &exe, id) } {
+                Ok(true) => tracing::info!(id, "快捷方式的图标换好了"),
+                Ok(false) => {}
+                Err(err) => tracing::warn!("换快捷方式的图标失败：{err}"),
+            }
         }
     }
 }

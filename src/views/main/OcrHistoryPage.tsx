@@ -10,6 +10,7 @@ import { assetUrl, modKey } from '@/lib/platform';
 import { useOcrHistory } from '@/lib/queries';
 import { EmptyState, Spinner } from '@/ui/controls';
 import { ContextMenu, confirmDialog, notify } from '@/ui/overlays';
+import { pickOrder } from '@/views/clipboard-panel/pickOrder';
 import { useCardDrag, useKeyHeld, useMultiPick } from '@/views/clipboard-panel/cardGestures';
 import { ghostItem, PickBar, PickCheck, usePickKeys } from '@/views/clipboard-panel/PickBar';
 
@@ -49,7 +50,8 @@ export function OcrHistoryPage() {
   const ctrlHeld = useKeyHeld('Control');
   const pickMode = ctrlHeld || picked.size > 0;
   useEffect(() => clearPicks(), [debounced, clearPicks]);
-  const pickedInOrder = () => items.filter((r) => picked.has(r.id)).map((r) => r.id);
+  const pickRanks = useMemo(() => pickOrder(picked, items), [picked, items]);
+  const pickedInOrder = () => [...pickRanks.keys()];
   const copyPicked = () => {
     const ids = pickedInOrder();
     if (ids.length)
