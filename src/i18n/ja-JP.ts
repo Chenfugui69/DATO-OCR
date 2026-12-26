@@ -190,6 +190,8 @@ const jaJP: Dict = {
     mosaicAuto: '自動モザイク',
     mosaicAutoBusy: '検索中…',
     mosaicAutoHint: '文字を認識して、電話番号・メール・身分証番号などを自動で隠します',
+    maskFrost: 'ぼかし',
+    maskFrostTip: 'すりガラス越しのように見えます。下の文字はダミーに置き換えてあります',
     maskSoft: 'ソフト',
     maskSoftTip: '周囲の色になじませて隠します。画像から復元できません',
     maskCells: 'タイル',

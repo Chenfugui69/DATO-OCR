@@ -4,7 +4,9 @@
 
 type Rgba = [number, number, number, number];
 interface Gradient {
+  x0: number;
   y0: number;
+  x1: number;
   y1: number;
   stops: [number, Rgba][];
   addColorStop(at: number, color: string): void;
@@ -23,6 +25,7 @@ interface State {
   strokeStyle: string | Gradient;
   lineWidth: number;
   globalCompositeOperation: string;
+  globalAlpha: number;
   imageSmoothingEnabled: boolean;
 }
 
@@ -38,7 +41,7 @@ const parse = (css: string): Rgba => {
 const SUB = 8;
 
 export class SoftContext {
-  private s: State = { k: 1, tx: 0, ty: 0, clip: null, fillStyle: '#000', strokeStyle: '#000', lineWidth: 1, globalCompositeOperation: 'source-over', imageSmoothingEnabled: true };
+  private s: State = { k: 1, tx: 0, ty: 0, clip: null, fillStyle: '#000', strokeStyle: '#000', lineWidth: 1, globalCompositeOperation: 'source-over', globalAlpha: 1, imageSmoothingEnabled: true };
   private stack: State[] = [];
   private path: Shape[] = [];
   private pen: { x: number; y: number }[] = [];
@@ -50,7 +53,6 @@ export class SoftContext {
   shadowColor = '';
   shadowOffsetY = 0;
   imageSmoothingQuality = 'low';
-  globalAlpha = 1;
   constructor(readonly canvas: SoftCanvas) {}
 
   get fillStyle() { return this.s.fillStyle; }
@@ -61,6 +63,8 @@ export class SoftContext {
   set lineWidth(v) { this.s.lineWidth = v; }
   get globalCompositeOperation() { return this.s.globalCompositeOperation; }
   set globalCompositeOperation(v) { this.s.globalCompositeOperation = v; }
+  get globalAlpha() { return this.s.globalAlpha; }
+  set globalAlpha(v) { this.s.globalAlpha = v; }
   get imageSmoothingEnabled() { return this.s.imageSmoothingEnabled; }
   set imageSmoothingEnabled(v) { this.s.imageSmoothingEnabled = v; }
 
@@ -124,12 +128,23 @@ export class SoftContext {
     }
   }
   private blend(i: number, c: Rgba, cover: number) {
-    const a = c[3] * cover * (this.s.clip ? this.s.clip[i]! : 1);
-    if (!a) return;
+    const clipped = cover * (this.s.clip ? this.s.clip[i]! : 1);
+    const a = c[3] * this.s.globalAlpha * clipped;
     const px = this.canvas.px;
     const o = i * 4;
+    // 按画上去的有多实留多少。没画到的地方浏览器会整个擦掉，这里只管画到的那一片，用的人都是整片画满
+    if (this.s.globalCompositeOperation === 'destination-in') {
+      for (let k = 0; k < 4; k += 1) px[o + k]! *= 1 - clipped + a;
+      return;
+    }
     const under = px[o + 3]!;
     const op = this.s.globalCompositeOperation;
+    // 只留原来有东西的地方，换成画上去的颜色。没画到的地方同上
+    if (op === 'source-in') {
+      for (let k = 0; k < 4; k += 1) px[o + k] = px[o + k]! * (1 - clipped) + (k < 3 ? c[k as 0]! : 1) * a * under;
+      return;
+    }
+    if (!a) return;
     // source-atop 只画在已经有东西的地方，原来多透明还是多透明
     const amount = op === 'source-atop' ? a * under : a;
     if (op === 'destination-out') {
@@ -140,21 +155,26 @@ export class SoftContext {
     for (let k = 0; k < 3; k += 1) px[o + k] = c[k as 0]! * amount + px[o + k]! * (1 - a);
     px[o + 3] = amount + under * (1 - a);
   }
-  private colorOf(style: string | Gradient): (y: number) => Rgba {
+  private colorOf(style: string | Gradient): (x: number, y: number) => Rgba {
     if (typeof style === 'string') {
       const c = parse(style);
       return () => c;
     }
-    const [[, a], [, b]] = style.stops as [[number, Rgba], [number, Rgba]];
-    const { k, ty } = this.s;
-    return (y) => {
-      const t = Math.max(0, Math.min(1, ((y + 0.5 - ty) / k - style.y0) / (style.y1 - style.y0)));
-      return a.map((v, i) => v + (b[i]! - v) * t) as Rgba;
+    const { stops, x0, y0 } = style;
+    const { k, tx, ty } = this.s;
+    const dx = style.x1 - x0;
+    const dy = style.y1 - y0;
+    return (x, y) => {
+      const t = Math.max(0, Math.min(1, (((x + 0.5 - tx) / k - x0) * dx + ((y + 0.5 - ty) / k - y0) * dy) / (dx * dx + dy * dy)));
+      const n = Math.max(1, stops.findIndex(([at]) => at >= t));
+      const [from, a] = stops[n - 1]!;
+      const [to, b] = stops[n]!;
+      return a.map((v, i) => v + (b[i]! - v) * ((t - from) / (to - from))) as Rgba;
     };
   }
   fill() {
     const color = this.colorOf(this.s.fillStyle);
-    if (this.path.length) this.cover(this.path, (i, _x, y, a) => this.blend(i, color(y), a));
+    if (this.path.length) this.cover(this.path, (i, x, y, a) => this.blend(i, color(x, y), a));
   }
   stroke() {
     const pts = this.pen;
@@ -164,7 +184,7 @@ export class SoftContext {
     if (c) {
       const out = c.r + r;
       const ring: Shape = { box: [c.x - out, c.y - out, c.x + out, c.y + out], depth: (x, y) => r - Math.abs(Math.hypot(x - c.x, y - c.y) - c.r) };
-      this.cover([ring], (i, _x, y, a) => this.blend(i, color(y), a));
+      this.cover([ring], (i, x, y, a) => this.blend(i, color(x, y), a));
     }
     // 长度是零的那几段不画，和浏览器一样
     const lines = pts.slice(1).flatMap((b, i) => (b.x === pts[i]!.x && b.y === pts[i]!.y ? [] : [{ a: pts[i]!, b }]));
@@ -182,7 +202,7 @@ export class SoftContext {
         },
       };
     });
-    this.cover(shapes, (i, _x, y, a) => this.blend(i, color(y), a));
+    this.cover(shapes, (i, x, y, a) => this.blend(i, color(x, y), a));
   }
   clip() {
     const { width, height } = this.canvas;
@@ -201,7 +221,7 @@ export class SoftContext {
   }
   fillRect(x: number, y: number, w: number, h: number) {
     const color = this.colorOf(this.s.fillStyle);
-    this.box(x, y, w, h, (i, _x, py, a) => this.blend(i, color(py), a));
+    this.box(x, y, w, h, (i, px, py, a) => this.blend(i, color(px, py), a));
   }
   clearRect(x: number, y: number, w: number, h: number) {
     this.box(x, y, w, h, (i, _x, _y, a) => a >= 1 && this.canvas.px.fill(0, i * 4, i * 4 + 4));
@@ -227,12 +247,13 @@ export class SoftContext {
         const [p, q, r, s] = [pick(x, y), pick(x + 1, y), pick(x, y + 1), pick(x + 1, y + 1)];
         c = p.map((_, m) => (p[m]! * (1 - fx) + q[m]! * fx) * (1 - fy) + (r[m]! * (1 - fx) + s[m]! * fx) * fy) as Rgba;
       }
-      if (c[3]) this.blend(i, [c[0] / c[3], c[1] / c[3], c[2] / c[3], c[3]], a);
+      const solid = c[3] || 1;
+      this.blend(i, [c[0] / solid, c[1] / solid, c[2] / solid, c[3]], a);
     });
   }
-  createLinearGradient(_x0: number, y0: number, _x1: number, y1: number): Gradient {
+  createLinearGradient(x0: number, y0: number, x1: number, y1: number): Gradient {
     const stops: [number, Rgba][] = [];
-    return { y0, y1, stops, addColorStop: (at, color) => void stops.push([at, parse(color)]) };
+    return { x0, y0, x1, y1, stops, addColorStop: (at, color) => void stops.push([at, parse(color)]) };
   }
   createImageData(width: number, height: number) { return { width, height, data: new Uint8ClampedArray(width * height * 4) }; }
   putImageData(img: { width: number; height: number; data: Uint8ClampedArray }) { this.canvas.load(img.data); }

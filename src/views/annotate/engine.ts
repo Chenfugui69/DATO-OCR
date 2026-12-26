@@ -24,6 +24,7 @@ import {
   type Rect,
 } from '@/views/capture/geometry';
 
+import { FrostScreen, warmFrost } from './frostLayer';
 import { MaskFades } from './maskFade';
 import { DEFAULT_FILL_OPACITY, newId, type Annotation, type TextStyle, type Tool, type ToolOptions, type Watermark } from './model';
 import {
@@ -31,6 +32,8 @@ import {
   drawAnnotation,
   drawSpotlights,
   drawWatermark,
+  frostAreas,
+  frostCovers,
   isMask,
   LABEL_REVEAL_MS,
   maskGroups,
@@ -47,6 +50,7 @@ import { strokeRects, type FramePart } from './veil';
 
 type Spotlight = Extract<Annotation, { kind: 'spotlight' }>;
 const isSpotlight = (a: Annotation): a is Spotlight => a.kind === 'spotlight';
+const isFrost = (a: Annotation) => isMask(a) && a.mode === 'frost';
 /** 有矩形范围、能拖八个控制点改大小的标注 */
 const isBoxed = (a: Annotation): a is Extract<Annotation, { rect: Rect }> =>
   a.kind === 'rect' || a.kind === 'ellipse' || a.kind === 'mosaicRect' || a.kind === 'label' || a.kind === 'highlightRect' || a.kind === 'spotlight';
@@ -222,6 +226,11 @@ export class AnnotationEngine {
   private veilSeed = newSeed();
   /** 打码换颜色时缓着走，走到哪了 */
   private fades = new MaskFades(still);
+  /** 打码的「模糊」画在屏幕上：没算好的先铺别的，算好了缓着换 */
+  private frost = new FrostScreen(still);
+  /** 选着「模糊」：趁还没开始拖先算好（见 `expectFrost`） */
+  private frostWanted = false;
+  private warming: ReturnType<typeof setTimeout> | undefined;
   /** 和正在画的那块挨着、靠它取过颜色的打码（id）：那块挪开以后还得再看它们一次 */
   private stirred = new Set<string>();
   /** 排在下一帧的重画：'draft' 正在画的那一笔，'committed' 已画好的那一层 */
@@ -250,6 +259,8 @@ export class AnnotationEngine {
     this.cancelPending();
     releaseVeils();
     this.fades.clear();
+    this.frost.clear();
+    clearTimeout(this.warming);
     this.stirred.clear();
     this.veilSeed = newSeed();
     this.lockedGroups.clear();
@@ -276,8 +287,11 @@ export class AnnotationEngine {
    * 裁掉，聚光灯、水印照外接矩形铺；打码不看留不下来的地方是什么颜色
    */
   setClip(clip: Rect | null, parts: readonly FramePart[] | null = null) {
+    const frosted = this.annotations.some(isFrost);
+    if (frosted) this.frost.clipMoved(performance.now());
     this.clip = clip;
     this.clipParts = clip ? parts : null;
+    if (frosted || this.frostWanted) this.warm(200);
     // 拖选区时每帧都会走到这里。没有标注时画布本来就是空的，不用再整块清一遍
     // （4K 画布清一次就要几毫秒，还得把整张画布重新上传给合成器）
     if (this.annotations.length === 0 && !this.watermark && this.committedEmpty) return;
@@ -292,10 +306,37 @@ export class AnnotationEngine {
   }
 
   setBackdrop(b: Backdrop) {
-    if (b.pixels !== this.backdrop.pixels) this.fades.clear();
+    if (b.pixels !== this.backdrop.pixels) {
+      this.fades.clear();
+      this.frost.clear();
+    }
     this.backdrop = b;
     this.renderCommitted();
     this.renderDraft();
+    if (this.frostWanted) this.warm();
+  }
+
+  /** 选没选着打码的「模糊」。选着的时候，看得到的那一片趁还没开始拖先算好，换图、滚动、改选区以后接着算 */
+  expectFrost(on: boolean) {
+    this.frostWanted = on;
+    if (on) this.warm();
+    else clearTimeout(this.warming);
+  }
+
+  /** 每次只算几毫秒，不挡着界面。`wait`：过多久开始（选区还在拖着变，等停下来） */
+  private warm(wait = 0) {
+    clearTimeout(this.warming);
+    const run = () => {
+      const c = this.committed;
+      const px = this.backdrop.pixels;
+      if (!c || !px || !this.clip) return;
+      // 正在拖着画：画的那边自己会算
+      if (this.maskDraft) return void (this.warming = setTimeout(run, 100));
+      const visible = this.onCanvas(c);
+      const { frame, scale, seed, masks } = this.paintEnv(this.annotations, visible);
+      if (!warmFrost({ px, frame, covers: frostCovers(masks), scale, seed }, visible, performance.now() + 4, this.zoom)) this.warming = setTimeout(run, 0);
+    };
+    this.warming = setTimeout(run, wait);
   }
 
   // ───────────────────────── 历史 ─────────────────────────
@@ -1162,6 +1203,7 @@ export class AnnotationEngine {
   setView(origin: Point, zoom: number) {
     this.origin = origin;
     this.zoom = zoom;
+    if (this.frostWanted || this.annotations.some(isFrost)) this.warm(60);
     this.renderCommitted();
     if (!this.draft) return;
     this.clearCanvas(this.drafting);
@@ -1196,10 +1238,12 @@ export class AnnotationEngine {
     this.committedEmpty = empty;
     this.useImageSpace(ctx);
     this.fades.begin(performance.now());
+    this.frost.begin(performance.now(), this.zoom);
     this.withClip(ctx, () => this.drawAll(ctx, list, true, this.onCanvas(c)));
     this.fades.sweep(this.draft?.id);
-    // 有打码在换颜色：接着画下一帧，走完就停
-    if (this.fades.moving) this.schedule('committed');
+    this.frost.sweep(this.draft?.id);
+    // 有打码在换颜色、「模糊」还没算完：接着画下一帧，走完就停
+    if (this.fades.moving || this.frost.moving) this.schedule('committed');
   }
 
   /** 正在画的那块打码 */
@@ -1220,16 +1264,22 @@ export class AnnotationEngine {
     const m = 10 * this.scale;
     const b = annotationBounds(d);
     const around = { x: b.x - m, y: b.y - m, width: b.width + m * 2, height: b.height + m * 2 };
+    // 「模糊」不看四周的颜色，可是哪几条边淡出、照片糊得多重要看挨着的（隔着别的几块连成一片的，那几块里总有一块挨着，重画
+    // 是整层一起）；别的样式盖住的地方它不能看，照片上旁边一大格的颜色也跟着变
+    const n = isFrost(d) ? m : 40 * this.scale;
+    const reach = { x: b.x - n, y: b.y - n, width: b.width + n * 2, height: b.height + n * 2 };
     const near = new Set<string>();
     let turned = false;
     for (const a of env.masks) {
       const group = env.groups.get(a.id);
-      if (a === d || !group) continue;
-      if (group.masks.includes(d) || intersect(group.area, around)) near.add(a.id);
+      const frost = isFrost(a);
+      if (a === d || !(group || frost)) continue;
+      const touch = group ? group.masks.includes(d) || intersect(group.area, around) : intersect(annotationBounds(a), reach);
+      if (touch) near.add(a.id);
       else if (!this.stirred.has(a.id)) continue;
       // 整个压在正在画的框底下的看不到，不用为它重画那一层
       if (d.kind === 'mosaicRect' && inside(annotationBounds(a), d.rect)) continue;
-      turned ||= maskTurned(a, env);
+      turned ||= frost || maskTurned(a, env);
     }
     this.stirred = near;
     return turned;
@@ -1246,7 +1296,7 @@ export class AnnotationEngine {
   private screenEnv(list: readonly Annotation[], visible: Rect): PaintEnv {
     const d = this.maskDraft;
     const env = this.paintEnv(d ? [...list, d] : list, visible);
-    return { ...env, live: !!d || !!this.transform?.moved, fades: this.fades, drafting: d };
+    return { ...env, live: !!d || !!this.transform?.moved, fades: this.fades, frost: this.frost, drafting: d };
   }
 
   /** 直接就是该有的颜色。导出、对照图用 */
@@ -1260,7 +1310,8 @@ export class AnnotationEngine {
       return rect ? [{ ...c, rect }] : [];
     });
     const frame = kept.length ? kept : [{ rect: whole }];
-    return { bg: this.backdrop, masks, groups: maskGroups(masks, this.scale), frame, visible, scale: this.scale, seed: this.veilSeed };
+    const areas = frostAreas(masks, this.scale);
+    return { bg: this.backdrop, masks, groups: maskGroups(masks, this.scale), areas, covers: areas.size ? frostCovers(masks) : [], frame, visible, scale: this.scale, seed: this.veilSeed };
   }
 
   /**
@@ -1299,8 +1350,9 @@ export class AnnotationEngine {
     this.lastDraftBounds = b;
     const env = this.screenEnv(this.annotations, this.onCanvas(c));
     this.fades.begin(performance.now());
+    this.frost.begin(performance.now(), this.zoom);
     this.withClip(ctx, () => drawAnnotation(ctx, d, env), { x: b.x - 2, y: b.y - 2, width: b.width + 4, height: b.height + 4 });
-    if (this.fades.moving) this.schedule('draft');
+    if (this.fades.moving || this.frost.moving) this.schedule('draft');
   }
 
   private get visible(): Annotation[] {

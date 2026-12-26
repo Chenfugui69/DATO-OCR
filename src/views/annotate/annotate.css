@@ -267,14 +267,23 @@ html[data-bar-drag] * {
   display: flex;
   align-items: center;
   gap: 2px;
-  height: 40px;
+  /* 屏幕放不下整条（竖屏、缩放开得大，宽度上限由用的地方给）：整组整组地换行，不把一组拆在两行里。
+     换行后分隔线落在行头行尾，藏起来（留着位置：真去掉的话宽度一变又排回一行，来回跳） */
+  flex-wrap: wrap;
+  row-gap: 2px;
+  width: max-content;
+  min-height: 40px;
   padding: 5px;
   user-select: none;
+}
+.an-subtoolbar--wrapped .an-sep {
+  visibility: hidden;
 }
 .an-group {
   display: flex;
   align-items: center;
   gap: 2px;
+  min-height: 30px;
 }
 .an-size,
 .an-choice {
@@ -324,6 +333,7 @@ html[data-bar-drag] * {
 .an-choice__text {
   padding: 0 8px;
   font: 500 13px/1 var(--cn-font-sans);
+  white-space: nowrap;
 }
 /* 二级工具条里的文字输入（水印文字）：和旁边的按钮一样高 */
 .an-input {

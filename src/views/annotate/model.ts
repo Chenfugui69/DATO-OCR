@@ -32,8 +32,11 @@ export type Numbering = 'arabic' | 'chinese' | 'letter' | 'roman';
 export type TextStyle = 'plain' | 'fill' | 'outline';
 /** 荧光笔的形状：涂抹、矩形、聚光灯（压暗框外） */
 export type HighlightShape = 'brush' | 'rect' | 'spotlight' | 'magnifier';
-/** 打码的样子：柔和、方格、纯色。前两个名字沿用以前的（存着的模板里就是这么写的，旧模板直接按新样子画） */
-export type MaskMode = 'blur' | 'pixelate' | 'solid';
+/**
+ * 打码的样子：模糊（frost）、柔和（blur）、方格、纯色。柔和、方格的名字沿用以前的（存着的模板里就是这么写的，旧模板直接按
+ * 新样子画），所以「模糊」只好另起一个
+ */
+export type MaskMode = 'frost' | 'blur' | 'pixelate' | 'solid';
 
 export type Annotation =
   | { kind: 'rect'; id: string; rect: Rect; color: string; lineWidth: number; filled: boolean; fillOpacity?: number; dash?: Dash }
@@ -57,7 +60,7 @@ export type Annotation =
   | { kind: 'angle'; id: string; vertex: Point; a: Point; b: Point; color: string; lineWidth: number }
   /** 序号：实心圆里一个编号，`size` 是圆的直径 */
   | { kind: 'counter'; id: string; at: Point; n: number; numbering: Numbering; color: string; size: number }
-  /** 打码（涂抹）。`color` 只有纯色用；几种样子怎么画、为什么推不回去见 veil.ts */
+  /** 打码（涂抹）。`color` 只有纯色用；几种样子怎么画、为什么推不回去见 veil.ts、frost.ts */
   | { kind: 'mosaic'; id: string; points: Point[]; brushSize: number; mode: MaskMode; color?: string }
   /** 打码（框选）：框住的一整块。`cell` 是以前的格子大小，现在不用了，旧模板里还有 */
   | { kind: 'mosaicRect'; id: string; rect: Rect; cell?: number; mode: MaskMode; color?: string }

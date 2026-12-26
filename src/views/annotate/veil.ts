@@ -6,6 +6,8 @@
 // 改这个文件时守住这一条：盖在打码块下面的像素一个都不许用（见 `coveredBy`）。"只取一个颜色、取整过"也不行：
 // 试过从里面取几个中位数，小字号的姓名能分出十几种结果，候选本来就少，再猜一轮就中了。
 // 以前的马赛克每格是这一格的平均色，模糊是固定半径的低通，拿 200 个号码去试，次次都能对出来。
+//
+// 「模糊」（frost.ts）是另一条规矩：它要看里面，但只许拿很粗的版面，能拿什么写在那个文件开头。别照着它来改这里。
 
 import type { Point, Rect } from '@/views/capture/geometry';
 
@@ -126,7 +128,7 @@ function toSegment(x: number, y: number, a: Point, b: Point, mx = 0, my = 0): nu
   return d ? d - (ox * mx + oy * my) / d : 0;
 }
 
-const meets = (a: Rect, b: Rect, m: number) => a.x < b.x + b.width + m && b.x < a.x + a.width + m && a.y < b.y + b.height + m && b.y < a.y + a.height + m;
+export const meets = (a: Rect, b: Rect, m: number) => a.x < b.x + b.width + m && b.x < a.x + a.width + m && a.y < b.y + b.height + m && b.y < a.y + a.height + m;
 
 /**
  * 返回"以这个点为中心的一小格（宽 2·mx、高 2·my）有没有碰到哪块打码"。看整格，不只看中心那个点：从位图上取点时，
@@ -202,6 +204,77 @@ function keptBy(patch: Rect, frame: readonly FramePart[], mx: number, my: number
       };
     });
   return (x, y) => parts.some((kept) => kept(x, y));
+}
+
+/**
+ * 一片小格（一格 `cell` 像素，从第 `left` 列、第 `top` 行开始）里，哪些整格都会留下来。「模糊」用：它看里面的颜色，
+ * 选区外面、拼图的空处、自由画的圈外面一样不许看，化开的颜色会把外面有什么带进来
+ */
+export function wholeIn(frame: readonly FramePart[], g: { cell: number; left: number; top: number; cols: number; rows: number }): Uint8Array {
+  const out = new Uint8Array(g.cols * g.rows);
+  const { cell } = g;
+  for (const part of frame) {
+    const r = part.rect;
+    const c0 = Math.max(0, Math.ceil(r.x / cell) - g.left);
+    const c1 = Math.min(g.cols, Math.floor((r.x + r.width) / cell) - g.left);
+    const r0 = Math.max(0, Math.ceil(r.y / cell) - g.top);
+    const r1 = Math.min(g.rows, Math.floor((r.y + r.height) / cell) - g.top);
+    if (c1 <= c0) continue;
+    if (!outlineOf(part)) {
+      for (let y = r0; y < r1; y += 1) out.fill(1, y * g.cols + c0, y * g.cols + c1);
+      continue;
+    }
+    // 轮廓有上千段：十六格见方一片一片地挑出附近的几段再比
+    for (let y = r0; y < r1; y += 16) {
+      for (let x = c0; x < c1; x += 16) {
+        const w = Math.min(16, c1 - x);
+        const h = Math.min(16, r1 - y);
+        const kept = keptBy({ x: (g.left + x) * cell, y: (g.top + y) * cell, width: w * cell, height: h * cell }, [part], cell / 2, cell / 2);
+        for (let v = y; v < y + h; v += 1) for (let u = x; u < x + w; u += 1) if (kept((g.left + u + 0.5) * cell, (g.top + v + 0.5) * cell)) out[v * g.cols + u] = 1;
+      }
+    }
+  }
+  return out;
+}
+
+/** 别的样式的打码块。`key`：挪了、改了大小就变 */
+export interface Cover {
+  key: string;
+  shape: MaskShape;
+  bounds: Rect;
+}
+
+/**
+ * 一片小格里，哪些碰到了 `covers`（碰到一点也算）。一个都没碰到返回 null。「模糊」不看这些格：别的样式从来不看底下是什么，
+ * 上面再叠一块模糊，不能把已经藏住的又画出来
+ */
+export function coveredIn(covers: readonly Cover[], g: { cell: number; left: number; top: number; cols: number; rows: number }): Uint8Array | null {
+  const { cell, left, top, cols, rows } = g;
+  const area = { x: left * cell, y: top * cell, width: cols * cell, height: rows * cell };
+  let out: Uint8Array | null = null;
+  for (const { shape, bounds } of covers) {
+    if (!meets(area, bounds, 2)) continue;
+    const marks = (out ??= new Uint8Array(cols * rows));
+    const each = (r: Rect, hit: (x: number, y: number) => boolean) => {
+      const c0 = Math.max(0, Math.floor(r.x / cell) - left);
+      const c1 = Math.min(cols, Math.ceil((r.x + r.width) / cell) - left);
+      const r0 = Math.max(0, Math.floor(r.y / cell) - top);
+      const r1 = Math.min(rows, Math.ceil((r.y + r.height) / cell) - top);
+      for (let y = r0; y < r1; y += 1) for (let x = c0; x < c1; x += 1) if (hit((left + x + 0.5) * cell, (top + y + 0.5) * cell)) marks[y * cols + x] = 1;
+    };
+    if ('rect' in shape) {
+      each(shape.rect, () => true);
+      continue;
+    }
+    // 边上有半透明的一圈，多算一个像素
+    const reach = shape.width / 2 + 1.45;
+    shape.points.forEach((b, k) => {
+      const a = shape.points[k - 1] ?? b;
+      const box = { x: Math.min(a.x, b.x) - reach, y: Math.min(a.y, b.y) - reach, width: Math.abs(a.x - b.x) + reach * 2, height: Math.abs(a.y - b.y) + reach * 2 };
+      if (meets(area, box, 0)) each(box, (x, y) => toSegment(x, y, a, b, cell / 2, cell / 2) <= reach);
+    });
+  }
+  return out;
 }
 
 /** `around` 这一带哪些会留下来，写成一小串：选区、轮廓在这一带没变，这串就不变（认算好的颜色还能不能接着用） */

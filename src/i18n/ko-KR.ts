@@ -190,6 +190,8 @@ const koKR: Dict = {
     mosaicAuto: '자동 모자이크',
     mosaicAutoBusy: '찾는 중…',
     mosaicAutoHint: '글자를 인식해 전화번호·이메일·신분증 번호 등을 자동으로 가립니다',
+    maskFrost: '흐림',
+    maskFrostTip: '불투명 유리 너머처럼 보입니다. 아래 글자는 가짜로 바꿔 놓았습니다',
     maskSoft: '은은하게',
     maskSoftTip: '주변 색에 맞춰 눈에 띄지 않게 가립니다. 이미지에서 되돌릴 수 없습니다',
     maskCells: '타일',

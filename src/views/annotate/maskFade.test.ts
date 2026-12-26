@@ -25,6 +25,7 @@ const halves = () => fill((x) => (x < 120 ? [255, 255, 255] : [27, 29, 34]));
 const photo = () => fill((x, y) => [(x * 200) / W + ((x * 7 + y * 13) % 40), (y * 180) / H + ((x * 5 + y * 3) % 50), 120 + ((x * y) % 60)]);
 
 const box = (id: string, x: number, y: number, width: number, height: number, mode: MaskMode): Annotation => ({ kind: 'mosaicRect', id, rect: { x, y, width, height }, mode });
+/** 会跟着四周换颜色的样式。「模糊」不看四周、没有颜色要换，走的也不是这一套（见 frostLayer.ts），单测在 frost.test.ts */
 const MODES: MaskMode[] = ['pixelate', 'blur'];
 
 describe('缓着走', () => {

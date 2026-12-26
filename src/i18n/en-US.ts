@@ -166,6 +166,8 @@ const enUS: Dict = {
     mosaicAuto: 'Auto redact',
     mosaicAutoBusy: 'Searching…',
     mosaicAutoHint: 'Reads the text and covers phone numbers, emails, IDs and the like',
+    maskFrost: 'Blur',
+    maskFrostTip: 'Like looking through frosted glass. The text underneath is swapped for fake strokes',
     maskSoft: 'Soft',
     maskSoftTip: 'Blends in with what is around it. Cannot be undone from the image',
     maskCells: 'Pixels',

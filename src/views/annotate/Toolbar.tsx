@@ -1031,6 +1031,7 @@ export const SubToolbar = forwardRef<
     case 'mosaic': {
       const o = options.mosaic;
       const modes: [MaskMode, string, string][] = [
+        ['frost', t('tools.maskFrost'), t('tools.maskFrostTip')],
         ['blur', t('tools.maskSoft'), t('tools.maskSoftTip')],
         ['pixelate', t('tools.maskCells'), t('tools.maskCellsTip')],
         ['solid', t('tools.maskSolid'), t('tools.maskSolidTip')],
@@ -1070,7 +1071,7 @@ export const SubToolbar = forwardRef<
               </Choice>
             ))}
           </div>
-          {/* 画出来的和底下的内容没关系，深浅、格子大小不影响安全，所以不给调；粗细只在涂抹时有用 */}
+          {/* 深浅、格子大小、糊得多重都不影响安全，所以不给调；粗细只在涂抹时有用 */}
           {o.shape === 'brush' && (
             <>
               <Sep />

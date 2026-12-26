@@ -190,6 +190,8 @@ const zhTW: Dict = {
     mosaicAuto: '自動打碼',
     mosaicAutoBusy: '正在找…',
     mosaicAutoHint: '辨識文字，自動蓋住手機號碼、電子郵件、證件號碼等',
+    maskFrost: '模糊',
+    maskFrostTip: '像隔著毛玻璃，底下的字已經換成假的',
     maskSoft: '柔和',
     maskSoftTip: '顏色跟著周圍走，不搶眼，也還原不了',
     maskCells: '方格',

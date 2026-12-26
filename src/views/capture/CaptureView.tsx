@@ -2650,7 +2650,8 @@ function Toolbars({
       {subTool && !group && (
         <SubToolbar
           ref={subRef}
-          style={{ transform: `translate(${subX}px, ${subY}px)`, ...glassAt(subX, subY) }}
+          className={sub.height > 56 ? 'an-subtoolbar--wrapped' : undefined}
+          style={{ transform: `translate(${subX}px, ${subY}px)`, maxWidth: viewport.width - 8, ...glassAt(subX, subY) }}
           tool={subTool}
           options={subOptions}
           onChange={(o) => {
@@ -2722,6 +2723,9 @@ export default function CaptureView() {
   useEffect(() => {
     engine.setWatermark(session ? watermarkOf(options.watermark, engine.scale) : null);
   }, [options.watermark, session]);
+  // 选着打码的「模糊」：趁还没开始拖，先把选区里的算好
+  const frost = !!session && tool === 'mosaic' && options.mosaic.mode === 'frost';
+  useEffect(() => engine.expectFrost(frost), [frost]);
   const [windowSize, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
   // 不截图时 macOS 上遮罩窗口缩成 1×1 点省内存，铺回整屏后的 resize 事件可能比第一帧晚到，
   // 会话期间按这块屏本身的大小排版

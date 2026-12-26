@@ -15,6 +15,7 @@ import {
   type Dash,
   type Watermark,
 } from './model';
+import { drawFrost, releaseFrost, type FrostScreen } from './frostLayer';
 import type { Field, MaskFades, Paint } from './maskFade';
 import type { PixelSource } from './pixels';
 import {
@@ -24,19 +25,21 @@ import {
   cellSize,
   clusterBoxes,
   colorAt,
+  type Cover,
   frameKey,
+  type FramePart,
   liftOf,
   lighten,
+  type MaskShape,
   NEUTRAL,
   PATCH,
   plainAt,
-  rimPatches,
-  softShade,
-  toneOf,
-  type FramePart,
-  type MaskShape,
   type Rgb,
+  rimPatches,
+  shapeBounds,
+  softShade,
   type Tone,
+  toneOf,
 } from './veil';
 
 type Ctx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -98,6 +101,12 @@ export interface PaintEnv {
   live?: boolean;
   /** 画到屏幕上时给：换颜色缓着走（见 maskFade.ts）。导出不给，直接就是该有的颜色 */
   fades?: MaskFades;
+  /** 画到屏幕上时给：「模糊」一帧算一点、算好了缓着换（见 frostLayer.ts）。导出不给，一口气算完 */
+  frost?: FrostScreen;
+  /** 「模糊」的每块和挨着的几块合起来的外框，按 id（见 `frostAreas`）。没有这个样式的是空的 */
+  areas: ReadonlyMap<string, Rect>;
+  /** 别的样式的打码块：「模糊」不看它们盖住的地方（见 `frostCovers`）。没有「模糊」的是空的 */
+  covers: readonly Cover[];
   /** 正在画、还没落到这一层的那块。它也在 `masks` 里（别的打码取颜色、看角时要算上它），只是放大镜的圆里先不画 */
   drafting?: Mask | null;
   /** 打码块四周多盖几个像素。放大镜里用：放大时相邻像素之间要过渡，挨着边的那两排会淡淡地透出来 */
@@ -120,9 +129,28 @@ export function maskGroups(masks: readonly Mask[], scale: number): Map<string, M
   return new Map(list.map((m, i) => [m.id, { masks: groups.get(boxes[i]!)!, area: boxes[i]! }]));
 }
 
+/** 挨在一起的「模糊」合起来多大：一张大脸分好几笔涂的，照整张脸的大小定糊得多重 */
+export function frostAreas(masks: readonly Mask[], scale: number): Map<string, Rect> {
+  const list = masks.filter((m) => m.mode === 'frost');
+  const boxes = list.length ? clusterBoxes(list.map((m) => outset(annotationBounds(m))), 4 * scale) : [];
+  return new Map(list.map((m, i) => [m.id, boxes[i]!]));
+}
+
+/**
+ * 「模糊」不许看的地方：别的样式盖着的。不管谁叠在上面：把一块用纯色盖住了，再在上面（或者先在底下）放一块模糊，
+ * 不能又看出底下哪里有字
+ */
+export const frostCovers = (masks: readonly Mask[]): Cover[] =>
+  masks
+    .filter((m) => m.mode !== 'frost')
+    .map((m) => {
+      const shape = m.kind === 'mosaicRect' ? shapeOf(m) : { points: m.points, width: m.brushSize + SPILL * 2 };
+      return { key: shapeKey(m), shape, bounds: shapeBounds(shape) };
+    });
+
 // ───────────────────────── 打码 ─────────────────────────
 //
-// 颜色怎么来的、为什么推不回去，见 veil.ts。这里只管画：看一圈四周的颜色，定下底色，再铺一片（柔和）或者
+// 颜色怎么来的、为什么推不回去，见 veil.ts（「模糊」见 frost.ts）。这里只管画：看一圈四周的颜色，定下底色，再铺一片（柔和）或者
 // 一格格（方格）。画出来的每一步都是不透明的。
 
 /** 往外凑到整数像素：半个像素的边盖不严，会淡淡地透出底下的一行 */
@@ -147,7 +175,11 @@ const newLook = (tone: Tone): Look => ({ tone, fields: new Map(), tiles: new Map
 
 /** 按图存：换了图（像素源换了），以前的自然就不要了 */
 let looks = new WeakMap<PixelSource, { kept: Map<string, Look>; live: Map<string, Look> }>();
-const MAX_LOOKS = 200;
+/**
+ * 最多存几份。一屏看得到的打码块要都放得下：满了就全扔掉，放不下的话每画一遍都从头取一轮色。长截图自动打码能有几百块，缩到整张看
+ * 时全看得到。一份通常几 K，照片上很大的一块一百多 K，存满了多半也就十来兆
+ */
+const MAX_LOOKS = 2000;
 /** 拖着画时留几份：停下来、缓着换颜色的那十来帧里形状没变，不用重新取色；挨着的那几块也要算一份 */
 const MAX_LIVE = 8;
 const MAX_TILES = 64;
@@ -160,6 +192,7 @@ const BAND = 2048;
 
 /** 换图、截图结束、关编辑窗口时放掉（整屏涂抹过的话底板有几十兆） */
 export function releaseVeils() {
+  releaseFrost();
   looks = new WeakMap();
   if (strokeBoard) {
     strokeBoard.width = 0;
@@ -189,7 +222,13 @@ function lookOf(env: PaintEnv, group: MaskGroup): Look {
   let look = kept.get(key) ?? live.get(key);
   if (!look) {
     const patches = group.masks.flatMap((o) => rimPatches(shapeOf(o), env.scale));
-    const samples = src.samplePatches(patches.map((p) => p.rect), PATCH);
+    let samples: Uint8ClampedArray;
+    try {
+      samples = src.samplePatches(patches.map((p) => p.rect), PATCH);
+    } catch {
+      // 读不到像素（内存不够）：不能抛出去，这一块和后面还没画的就全露着了。用灰的盖，下次再试
+      return newLook(NEUTRAL);
+    }
     look = newLook(toneOf(patches, samples, near.map(shapeOf), env.frame, env.scale));
     if (env.live) {
       if (live.size >= MAX_LIVE) live.delete(live.keys().next().value!);
@@ -235,15 +274,19 @@ function litField(f: Field, lift: (y: number) => number): Uint8ClampedArray {
   return out;
 }
 
-/** 像素 → 一张小画布 */
+/** 像素 → 一张小画布。内存不够时建画布、建像素都可能抛错：没画成就是 null，底下先铺的那层实色还在 */
 function bitmapOf(w: number, h: number, data: Uint8ClampedArray): AnyCanvas | null {
-  const canvas = createCanvas(w, h);
-  const ctx = context2d(canvas);
-  if (!ctx) return null;
-  const image = ctx.createImageData(w, h);
-  image.data.set(data);
-  ctx.putImageData(image, 0, 0);
-  return canvas;
+  try {
+    const canvas = createCanvas(w, h);
+    const ctx = context2d(canvas);
+    if (!ctx) return null;
+    const image = ctx.createImageData(w, h);
+    image.data.set(data);
+    ctx.putImageData(image, 0, 0);
+    return canvas;
+  } catch {
+    return null;
+  }
 }
 
 /** 正在画的一块打码：颜色从哪来、现在画成什么样 */
@@ -257,6 +300,8 @@ interface Job {
   paint: Paint;
   /** 颜色已经到位：用得上存着的小图。换到一半的每帧都不一样，不存 */
   settled: boolean;
+  /** 给「模糊」垫底：一直用快的放大。不然拖着和松手以后差那 1 级，会看出一跳 */
+  under?: boolean;
 }
 
 /** 柔和：图上 y 这个高度挪多少明暗 */
@@ -264,7 +309,7 @@ const softLift = (tone: Tone, area: Rect, scale: number, y: number) =>
   liftOf(softShade(tone, Math.max(0, Math.min(1, (y - area.y) / area.height)), area.height / scale), tone.up);
 
 /** 柔和：平底上就是一片（大块的上下有一点渐变），照片上是四周颜色调出来的一片 */
-function paintSoft(ctx: Ctx, { env, look, area, own, paint, settled }: Job, vis: Rect) {
+function paintSoft(ctx: Ctx, { env, look, area, own, paint, settled, under }: Job, vis: Rect) {
   const [top, low] = paint.lifts as [number, number];
   const { field } = paint;
   if (!field) {
@@ -287,7 +332,7 @@ function paintSoft(ctx: Ctx, { env, look, area, own, paint, settled }: Job, vis:
   }
   ctx.imageSmoothingEnabled = true;
   // 拖着的时候用快的放大：5K 图上 Chromium 的 high 一帧要两百多毫秒。看着最多差 1 级
-  ctx.imageSmoothingQuality = env.live || !settled ? 'low' : 'high';
+  ctx.imageSmoothingQuality = env.live || !settled || under ? 'low' : 'high';
   ctx.drawImage(canvas, field.x - field.mx / 2, field.y - field.my / 2, field.w * field.mx, field.h * field.my);
 }
 
@@ -421,8 +466,41 @@ interface Skin {
   fill: (ctx: Ctx, vis: Rect) => void;
 }
 
+/**
+ * 模糊：露出那张固定在图上的假模糊图（见 frost.ts）。没算好的、图上没有的地方先铺「柔和」。直角：墨迹到边上就淡没了，
+ * 平底上本来就看不出框
+ */
+function frostSkin(a: Mask, env: PaintEnv): Skin {
+  const own = outset(annotationBounds(a));
+  let soft: Omit<Job, 'settled'> | null = null;
+  // 平时用不到：框选的、算好了的就不去看四周
+  const softly = () => (soft ??= jobOf({ ...a, mode: 'blur' }, env));
+  // 垫底的颜色也缓着换：拖过不同底色的地方，直接换会一跳一跳的
+  const now = () => {
+    const job = softly();
+    const paint = env.fades?.step(a.id, job.paint, job.own) ?? job.paint;
+    return { ...job, paint, settled: paint === job.paint, under: true };
+  };
+  const under = (ctx: Ctx, vis: Rect) => paintSoft(ctx, now(), vis);
+  const base = a.kind === 'mosaicRect' ? NEUTRAL.base : softly().paint.base;
+  const px = env.bg.pixels;
+  if (!px) return { under: base, round: [], fill: under };
+  const { width, height } = env.areas.get(a.id) ?? own;
+  // 只有挨着的才用得着
+  const near = { x: own.x - 2, y: own.y - 2, width: own.width + 4, height: own.height + 4 };
+  const mask = {
+    id: a.id,
+    box: a.kind === 'mosaicRect' ? own : null,
+    others: env.masks.filter((o) => o !== a && intersect(annotationBounds(o), near)).map((o) => outset(annotationBounds(o))),
+    short: Math.min(width, height),
+  };
+  const job = { px, frame: env.frame, covers: env.covers, scale: env.scale, seed: env.seed };
+  return { under: base, round: [], fill: (ctx, vis) => drawFrost(ctx, job, vis, mask, under, env.frost ?? null) };
+}
+
 /** 图案固定在图上、不看四周的样式，在最前面直接返回自己的那份就行：没有颜色要换，用不着 `fades` */
 function skinOf(a: Mask, env: PaintEnv): Skin {
+  if (a.mode === 'frost') return frostSkin(a, env);
   const job = jobOf(a, env);
   const paint = env.fades?.step(a.id, job.paint, job.own) ?? job.paint;
   const now: Job = { ...job, paint, settled: paint === job.paint };
@@ -438,6 +516,59 @@ function fillPixels(ctx: Ctx, r: Rect) {
   const box = outset({ x: r.x * k + e, y: r.y * k + f, width: r.width * k, height: r.height * k });
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillRect(box.x, box.y, box.width, box.height);
+}
+
+/** 往外凑到画布上的整像素，返回的还是图上的坐标 */
+function onPixels(ctx: Ctx, r: Rect): Rect {
+  const { a: k, e, f } = ctx.getTransform();
+  // 已经在整数上的，算出来会差一点点零头，不能又多凑一格
+  const x = Math.floor(r.x * k + e + 1e-4);
+  const y = Math.floor(r.y * k + f + 1e-4);
+  const right = Math.ceil((r.x + r.width) * k + e - 1e-4);
+  const low = Math.ceil((r.y + r.height) * k + f - 1e-4);
+  return { x: (x - e) / k, y: (y - f) / k, width: (right - x) / k, height: (low - y) / k };
+}
+
+/**
+ * 框选的一块。`box` 已经凑到画布的整像素（见 onPixels）：编辑窗口缩放时框的边会落在半个像素上，两块挨着的各盖一半，中间就
+ * 淡淡地透出一条原图
+ */
+function drawBox(ctx: Ctx, box: Rect, env: PaintEnv, skin: Skin) {
+  const k = ctx.getTransform().a;
+  // 缩放时多画一个画布像素：看得到的范围的边也可能落在半个像素上
+  const m = k === 1 ? 0 : 1 / k;
+  const { visible: v } = env;
+  const seen = intersect(box, { x: v.x - m, y: v.y - m, width: v.width + m * 2, height: v.height + m * 2 });
+  if (!seen) return;
+  const vis = outset(seen);
+  // 先铺一层实的：后面哪一步没画成，留下的也是盖严的一块
+  ctx.fillStyle = css(skin.under);
+  ctx.fillRect(seen.x, seen.y, seen.width, seen.height);
+  // 整个框都要盖严，圆角切掉的小角也不能露出底下的东西：先补上，再画圆角的一块（哪几个角圆见 roundOf）
+  const r = cornerOf(box, env.scale);
+  const q = Math.min(Math.ceil(r) + 1, box.width, box.height);
+  const right = box.x + box.width - q;
+  const low = box.y + box.height - q;
+  // 圆角、直角换到一半：先整个铺满，角上再淡淡地盖一层底色
+  if (skin.round.some((n) => n > 0 && n < 1)) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(box.x, box.y, box.width, box.height);
+    ctx.clip();
+    skin.fill(ctx, vis);
+    ctx.restore();
+  }
+  const radii = ([[box.x, box.y], [right, box.y], [right, low], [box.x, low]] as const).map(([x, y], i) => {
+    const n = skin.round[i] ?? 0;
+    if (!n) return 0;
+    ctx.fillStyle = css(skin.under, n);
+    ctx.fillRect(x, y, q, q);
+    return r;
+  });
+  ctx.beginPath();
+  ctx.roundRect(box.x, box.y, box.width, box.height, radii);
+  ctx.clip();
+  skin.fill(ctx, vis);
 }
 
 function drawMask(ctx: Ctx, a: Mask, env: PaintEnv) {
@@ -459,31 +590,8 @@ function drawMask(ctx: Ctx, a: Mask, env: PaintEnv) {
   }
   const skin = skinOf(a, env);
   if (a.kind === 'mosaicRect') {
-    // 整个框都要盖严，圆角切掉的小角也不能露出底下的东西：先补上，再画圆角的一块（哪几个角圆见 roundOf）
-    const r = cornerOf(box, env.scale);
-    const q = Math.min(Math.ceil(r) + 1, box.width, box.height);
-    const right = box.x + box.width - q;
-    const low = box.y + box.height - q;
-    // 圆角、直角换到一半：先整个铺满，角上再淡淡地盖一层底色
-    if (skin.round.some((k) => k > 0 && k < 1)) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(box.x, box.y, box.width, box.height);
-      ctx.clip();
-      skin.fill(ctx, vis);
-      ctx.restore();
-    }
-    const radii = ([[box.x, box.y], [right, box.y], [right, low], [box.x, low]] as const).map(([x, y], i) => {
-      const k = skin.round[i] ?? 0;
-      if (!k) return 0;
-      ctx.fillStyle = css(skin.under, k);
-      ctx.fillRect(x, y, q, q);
-      return r;
-    });
-    ctx.beginPath();
-    ctx.roundRect(box.x, box.y, box.width, box.height, radii);
-    ctx.clip();
-    return skin.fill(ctx, vis);
+    drawBox(ctx, onPixels(ctx, box), env, skin);
+    return;
   }
   // 涂抹：先直接描一遍底色。底板要是没建成（太大、内存不够），留下的也是盖严实的一笔
   ctx.fillStyle = ctx.strokeStyle = css(skin.under);

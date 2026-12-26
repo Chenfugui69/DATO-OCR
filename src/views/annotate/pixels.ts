@@ -1,4 +1,4 @@
-// 原始像素源：放大镜、取色、打码看四周的颜色都直接读原始像素，不经过任何已叠加标注的画布。
+// 原始像素源：放大镜、取色、打码看颜色都直接读原始像素，不经过任何已叠加标注的画布。
 
 import { context2d, createCanvas, type AnyCanvas } from '@/lib/canvas';
 import { isMac } from '@/lib/platform';
@@ -14,6 +14,11 @@ export interface PixelSource {
    * 平滑会把旁边的像素也带进来，挨着打码块的就带上了底下的内容（见 veil.ts 开头）。图外面的点给白的
    */
   samplePatches(rects: readonly Rect[], n: number): Uint8ClampedArray;
+  /**
+   * 一整块像素（不能超出图），一个像素一个 32 位数：0xffBBGGRR。透明的地方按白底算。打码的「模糊」认版面用。
+   * `step`：横竖各隔几个取一个（缩得很小看长图时用），宽高是除下来往上凑整
+   */
+  pixels(rect: Rect, step?: number): Uint32Array;
 }
 
 /** 解析我们自己编码的 24bpp 自下而上 BMP（`imaging::encode_bmp24`）。 */
@@ -32,10 +37,19 @@ export function bmpSource(buffer: ArrayBuffer): PixelSource | null {
   const data = new Uint8Array(buffer);
   const offsetOf = (x: number, y: number) => dataOffset + (topDown ? y : height - 1 - y) * stride + x * bytes;
 
-  return makeSource(width, height, (x, y) => {
+  const source = makeSource(width, height, (x, y) => {
     const o = offsetOf(x, y);
     return [data[o + 2] ?? 0, data[o + 1] ?? 0, data[o] ?? 0];
   });
+  // 一次几十万个像素，一个个调上面的 read 太慢
+  source.pixels = (r, step = 1) => {
+    const out = new Uint32Array(Math.ceil(r.width / step) * Math.ceil(r.height / step));
+    for (let y = 0, i = 0; y < r.height; y += step) {
+      for (let x = 0, o = offsetOf(r.x, r.y + y); x < r.width; x += step, i += 1, o += bytes * step) out[i] = data[o + 2]! | (data[o + 1]! << 8) | (data[o]! << 16) | (255 << 24);
+    }
+    return out;
+  };
+  return source;
 }
 
 /** 任意 RGBA 像素数组（编辑器里的图片解码后）。 */
@@ -52,6 +66,12 @@ export function rgbaSource(width: number, height: number, data: Uint8ClampedArra
  */
 export function bitmapSource(bitmap: ImageBitmap): PixelSource {
   const TILE = 256;
+  /**
+   * 从位图上取点用的画布要不要打"常要读回"的标记。WebKit 上位图在显卡里，画到有标记的画布会先把整张搬回内存（5K 图一次 6ms，
+   * 六十几块就是 400ms；不要标记总共 1ms）。可是一边超过 16384 的图显卡放不下，本来就在内存里，没有标记反而每画一下都把整张
+   * 送过去一遍：1080×32000 的长图取四十块要 1 秒，有标记 1ms。Chromium 上位图都在内存里，要标记最快（0.2ms，不要 7ms）
+   */
+  const readBack = !isMac || Math.max(bitmap.width, bitmap.height) > 16384;
   const tiles = new Map<string, ImageData>();
   const ctx = context2d(createCanvas(TILE, TILE), { willReadFrequently: true });
   const tileOf = (tx: number, ty: number): ImageData | null => {
@@ -79,9 +99,7 @@ export function bitmapSource(bitmap: ImageBitmap): PixelSource {
     // 改宽高会清空画布、把设置都复位
     board.width = n;
     board.height = rows;
-    // WebKit 上位图在显卡里，画到"常要读回"的画布会先把整张搬回内存（5K 图一次 6ms，六十几块就是 400ms；不要这个
-    // 标记总共 1ms）；Chromium 反过来，位图在内存里，直接在内存里取点最快（0.2ms，不要标记 7ms）
-    const c = context2d(board, { willReadFrequently: !isMac });
+    const c = context2d(board, { willReadFrequently: readBack });
     if (!c) return new Uint8ClampedArray(rows * n * 4).fill(255);
     // 透明的地方按白底算：编辑窗口里图就垫在白底上
     c.fillStyle = '#fff';
@@ -90,6 +108,18 @@ export function bitmapSource(bitmap: ImageBitmap): PixelSource {
     c.imageSmoothingEnabled = false;
     rects.forEach((r, i) => c.drawImage(bitmap, r.x, r.y, r.width, r.height, 0, i * n, n, n));
     return c.getImageData(0, 0, n, rows).data;
+  };
+  source.pixels = (r, step = 1) => {
+    const w = Math.ceil(r.width / step);
+    const h = Math.ceil(r.height / step);
+    // 用完就扔：反复用一块大的，几兆一直占着
+    const c = context2d(createCanvas(w, h), { willReadFrequently: readBack });
+    if (!c) return new Uint32Array(w * h).fill(0xffffffff);
+    c.fillStyle = '#fff';
+    c.fillRect(0, 0, w, h);
+    c.imageSmoothingEnabled = false;
+    c.drawImage(bitmap, r.x, r.y, r.width, r.height, 0, 0, r.width / step, r.height / step);
+    return new Uint32Array(c.getImageData(0, 0, w, h).data.buffer);
   };
   return source;
 }
@@ -101,6 +131,16 @@ function makeSource(width: number, height: number, read: (x: number, y: number) 
     get(x, y) {
       if (x < 0 || y < 0 || x >= width || y >= height) return null;
       return read(Math.floor(x), Math.floor(y));
+    },
+    pixels(r, step = 1) {
+      const out = new Uint32Array(Math.ceil(r.width / step) * Math.ceil(r.height / step));
+      for (let y = 0, i = 0; y < r.height; y += step) {
+        for (let x = 0; x < r.width; x += step, i += 1) {
+          const p = read(r.x + x, r.y + y);
+          out[i] = p[0] | (p[1] << 8) | (p[2] << 16) | (255 << 24);
+        }
+      }
+      return out;
     },
     samplePatches(rects, n) {
       const out = new Uint8ClampedArray(rects.length * n * n * 4).fill(255);

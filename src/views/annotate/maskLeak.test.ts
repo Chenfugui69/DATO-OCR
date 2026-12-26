@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { Point, Rect } from '@/views/capture/geometry';
 
@@ -10,13 +10,28 @@ import type { FramePart } from './veil';
 
 // 比的是最后的成图：标注层叠到原图上，底下写的是什么都不该有一个像素的差别。只看标注层自己的话，圆角切掉的小角、
 // 笔画半透明的边都看不出来 —— 那些地方标注层是"对"的，可原图从那里露出来了。
+//
+// 「模糊」要看里面，底下换成乱码成图当然会变，这一条对它不成立：换成别的一样多的字不变由 frost.test.ts 守着，
+// 这里守它的四边四角盖得严、留不下来的地方不带进来。
 
 const W = 240;
 const H = 120;
 
+/** 排着下一帧要画的 */
+let frames: (() => void)[] = [];
 beforeAll(() => {
   (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas = SoftCanvas;
+  vi.stubGlobal('requestAnimationFrame', (f: () => void) => frames.push(f));
+  vi.stubGlobal('cancelAnimationFrame', () => undefined);
 });
+/** 「模糊」一帧只算一点：一直画到不用再画 */
+const settle = () => {
+  while (frames.length) {
+    const run = frames;
+    frames = [];
+    run.forEach((f) => f());
+  }
+};
 
 type Rgb = [number, number, number];
 const fill = (color: (x: number, y: number) => Rgb) => {
@@ -73,8 +88,8 @@ function variants(image: Uint8ClampedArray, where: (x: number, y: number) => boo
   });
 }
 
-/** 真引擎画一遍，叠到原图上 */
-function shots(images: Uint8ClampedArray[], list: Annotation[], o: { clip?: Rect; parts?: FramePart[]; scale?: number; how?: 'layer' | 'compare' } = {}): Uint8ClampedArray[] {
+/** 真引擎画一遍，叠到原图上。`over`：改叠到别的图上；`bitmap`：放大镜放大的换成别的图 */
+function shots(images: Uint8ClampedArray[], list: Annotation[], o: { clip?: Rect; parts?: FramePart[]; scale?: number; how?: 'layer' | 'compare'; over?: Uint8ClampedArray; bitmap?: Uint8ClampedArray } = {}): Uint8ClampedArray[] {
   const engine = new AnnotationEngine();
   engine.scale = o.scale ?? 1;
   const clip = o.clip ?? { x: 0, y: 0, width: W, height: H };
@@ -82,12 +97,13 @@ function shots(images: Uint8ClampedArray[], list: Annotation[], o: { clip?: Rect
   // 三张图用同一个引擎：花纹的种子不变，比出来的差别只可能来自底下
   return images.map((data) => {
     const layer = new SoftCanvas(W, H);
-    const bitmap = new SoftCanvas(W, H).load(data);
+    const bitmap = new SoftCanvas(W, H).load(o.bitmap ?? data);
     engine.setBackdrop({ pixels: rgbaSource(W, H, data), bitmap: bitmap as unknown as CanvasImageSource });
     if (!engine.annotations.length) engine.addAll(list);
     if (o.how === 'compare') engine.drawMasks(layer.getContext() as unknown as CanvasRenderingContext2D, clip);
     else engine.attach(layer as unknown as HTMLCanvasElement, null);
-    return composite(data, layer);
+    settle();
+    return composite(o.over ?? data, layer);
   });
 }
 
@@ -104,6 +120,8 @@ function differ(a: Uint8ClampedArray, b: Uint8ClampedArray, where: (x: number, y
 }
 
 const MODES: MaskMode[] = ['blur', 'pixelate', 'solid'];
+/** 留不下来的地方，哪种样式都不许带进来 */
+const ALL: MaskMode[] = ['frost', ...MODES];
 const SCENES: Record<string, (m: MaskMode) => Annotation[]> = {
   一块: (m) => [box('a', 30, 30, 150, 24, m)],
   框是小数: (m) => [box('a', 30.4, 30.6, 150.3, 23.2, m)],
@@ -133,6 +151,24 @@ describe('成图里没有底下的内容', { timeout: 20_000 }, () => {
       });
     }
   }
+
+  it('模糊：四边四角盖得严，叠到黑图、白图上成图一样，放大镜的圆里也一样', () => {
+    const black = fill(() => [0, 0, 0]);
+    const white = fill(() => [255, 255, 255]);
+    const magnifier: Annotation = { kind: 'magnifier', id: 'z', source: { x: 40, y: 20, width: 40, height: 40 }, center: { x: 180, y: 60 }, radius: 57, color: '#ff0000' };
+    for (const image of [page(), photo()]) {
+      for (const [scene, make] of Object.entries(SCENES)) {
+        const list = make('frost');
+        const covered = touchedBy(list);
+        const [a, b] = [black, white].map((over) => shots([image], list, { over })[0]!) as [Uint8ClampedArray, Uint8ClampedArray];
+        expect(differ(a, b, covered), scene).toBe(0);
+      }
+      const list = SCENES['涂抹、框叠着']!('frost');
+      const hidden = touchedBy(SCENES['涂抹、框叠着']!('solid'));
+      const [c, d] = variants(image, hidden).map((bitmap) => shots([image], [...list, magnifier], { bitmap })[0]!) as [Uint8ClampedArray, Uint8ClampedArray];
+      expect(differ(c, d), '放大镜').toBe(0);
+    }
+  });
 
   it('平底上：单独一块的角是圆的，补的是底色；挨着的两块接得上，中间没有缺口', () => {
     const [out] = shots([page()], [box('a', 30, 42, 150, 18, 'blur'), box('b', 30, 60, 120, 18, 'blur')]) as [Uint8ClampedArray];
@@ -194,7 +230,7 @@ describe('留不下来的地方是什么颜色，成图里看不出来', { timeo
     const kept = (x: number) => x < 100 || x >= 140;
     for (const image of [page, photo]) {
       const images = variants(image(), (x) => !kept(x));
-      for (const mode of MODES) {
+      for (const mode of ALL) {
         const [a, b, c] = shots(images, masks(mode), { parts }) as [Uint8ClampedArray, Uint8ClampedArray, Uint8ClampedArray];
         expect(differ(a, b, kept), mode).toBe(0);
         expect(differ(a, c, kept), mode).toBe(0);
@@ -217,10 +253,25 @@ describe('留不下来的地方是什么颜色，成图里看不出来', { timeo
     const parts: FramePart[] = [{ rect: { x: 4, y: 4, width: 233, height: 113 }, shape }];
     for (const image of [page, photo]) {
       const images = variants(image(), (x, y) => !kept(x, y));
-      for (const mode of MODES) {
+      for (const mode of ALL) {
         const [a, b, c] = shots(images, masks(mode), { clip: parts[0]!.rect, parts }) as [Uint8ClampedArray, Uint8ClampedArray, Uint8ClampedArray];
         expect(differ(a, b, kept), mode).toBe(0);
         expect(differ(a, c, kept), mode).toBe(0);
+      }
+    }
+  });
+
+  it('选区的边没对齐小格（宽窄不是 4 的倍数）：外面的一点都不带进来', () => {
+    for (const [x, y, width, height] of [[33, 21, 150, 71], [30, 18, 155, 74], [35, 23, 149, 73]] as const) {
+      const clip = { x, y, width, height };
+      const inside = (u: number, v: number) => u >= x && u < x + width && v >= y && v < y + height;
+      for (const image of [page(), photo()]) {
+        const images = variants(image, (u, v) => !inside(u, v));
+        for (const mode of ALL) {
+          const [a, b, c] = shots(images, [box('a', 10, 5, 210, 105, mode)], { clip }) as [Uint8ClampedArray, Uint8ClampedArray, Uint8ClampedArray];
+          expect(differ(a, b, inside), `${mode} ${x}`).toBe(0);
+          expect(differ(a, c, inside), `${mode} ${x}`).toBe(0);
+        }
       }
     }
   });

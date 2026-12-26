@@ -69,6 +69,9 @@ export default function EditorView() {
   useEffect(() => {
     engine.setWatermark(watermarkOf(options.watermark, engine.scale));
   }, [options.watermark]);
+  // 选着打码的「模糊」：趁还没开始拖，先把看得到的算好
+  const frost = tool === 'mosaic' && options.mosaic.mode === 'frost';
+  useEffect(() => engine.expectFrost(frost), [frost]);
   const [ready, setReady] = useState(false);
   const [shown, setShown] = useState(false);
   const [busy, setBusy] = useState(false);

@@ -191,6 +191,8 @@ const zhCN = {
     mosaicAuto: '自动打码',
     mosaicAutoBusy: '正在找…',
     mosaicAutoHint: '识别文字，自动盖住手机号、邮箱、证件号等',
+    maskFrost: '模糊',
+    maskFrostTip: '像隔着毛玻璃，底下的字已经换成假的',
     maskSoft: '柔和',
     maskSoftTip: '颜色跟着周围走，不抢眼，也还原不了',
     maskCells: '方格',
