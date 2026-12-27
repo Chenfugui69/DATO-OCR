@@ -6,6 +6,7 @@ import '@/views/ocr/ocr.css';
 import './editor.css';
 
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { Minus, Plus } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
@@ -32,6 +33,8 @@ import { GroupBar, SubToolbar, TOOL_KEYS, Toolbar, useGroupAnchor, useToolAnchor
 
 import { clampZoom, fitZoom, nextTarget, PAD, snapZoom, stepZoom, wholeZoom, zoomLimits, zoomOf, type Room, type Zoom } from './zoom';
 import { CollageEditor } from './CollageEditor';
+import { CollagePicker } from './CollagePicker';
+import { switchDocument, type EditorDocuments } from './editorDocuments';
 
 const engine = new AnnotationEngine();
 /** 图下面留的空：工具条离底 14、二级菜单在它上面 8（高 40），再留 12。按两条都在算，不跟着二级菜单开关变 ——
@@ -45,15 +48,15 @@ const wheelStep = createStepper();
 const canScroll = (el: HTMLElement) => el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1;
 
 /** 只在截图时有用的按钮（编辑一张已有的图没有长截图、录制、识别选区） */
-const CAPTURE_ONLY = ['longshot', 'collage', 'record', 'qr', 'table', 'formula'];
+const CAPTURE_ONLY = ['longshot', 'record', 'qr', 'table', 'formula'];
 const EDITOR_HOTKEYS = { cancel: 'Ctrl+W' };
 
 export default function EditorView() {
-  const [source, setSource] = useState<EditorDoc | null>(null);
+  const [{ image, layout }, setDocuments] = useState<EditorDocuments>({ image: null, layout: null });
   const sequence = useRef(0);
   const adopt = useCallback((d: EditorDoc | null) => {
     sequence.current++;
-    setSource(d);
+    setDocuments((prev) => switchDocument(prev, d));
   }, []);
   useEvent('editor-open', adopt);
   useEffect(() => {
@@ -79,12 +82,17 @@ export default function EditorView() {
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [adopt]);
 
-  // 同一个窗口切换模式。排版时不挂载标注引擎，回车、撤销和拖动都只由当前模式处理。
-  if (source?.collage) return <CollageEditor key={source.id} docId={source.id} collage={source.collage} />;
-  return <ImageEditor doc={source} />;
+  return (
+    <>
+      {(!layout || image) && <ImageEditor doc={image} paused={!!layout} />}
+      {layout?.collage && (
+        <CollageEditor key={layout.id} docId={layout.id} collage={layout.collage} canReturn={!!layout.previousId} />
+      )}
+    </>
+  );
 }
 
-function ImageEditor({ doc }: { doc: EditorDoc | null }) {
+function ImageEditor({ doc, paused }: { doc: EditorDoc | null; paused: boolean }) {
   const { t } = useTranslation();
   const cfg = useSettings()?.capture;
   const groups = cfg?.toolbarGroups ?? DEFAULT_GROUPS;
@@ -114,6 +122,10 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
   const chat = useChatRedact(ready ? engine.backdrop.pixels : null, profile.kinds, engine.scale);
   const [shown, setShown] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [picking, setPicking] = useState(false);
+  useLayoutEffect(() => {
+    if (paused) setPicking(false);
+  }, [paused]);
   const exporting = useRef(false);
   const [box, setBox] = useState({ width: 800, height: 600 });
   /** 悬停时的指针；'tool' = 当前工具自己的指针 */
@@ -147,6 +159,7 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
   useLayoutEffect(() => {
     const gen = ++generation.current;
     engine.reset();
+    setPicking(false);
     setReady(false);
     setShown(false);
     setTool(null);
@@ -330,6 +343,11 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
     [hold],
   );
   const target = doc ? nextTarget(z, img, room) : null;
+  const [minZoom, maxZoom] = zoomLimits(img, room);
+  const changeZoom = useCallback((dir: 1 | -1) => {
+    const g = geo.current;
+    zoomTo(stepZoom(g.z, dir, zoomLimits(g.img, g.room)));
+  }, [zoomTo]);
   const toggleZoom = useCallback(() => {
     const { img, room, z } = geo.current;
     const to = nextTarget(z, img, room);
@@ -371,7 +389,7 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
   };
 
   const finish = useCallback(
-    async (action: EditorAction) => {
+    async (action: EditorAction, shotIds?: number[]) => {
       if (!doc || exporting.current || blockDuringRedact()) return false;
       if (engine.text) engine.commitText();
       const gen = generation.current;
@@ -380,7 +398,7 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
       try {
         const layer = await engine.exportLayer();
         if (gen !== generation.current) return false;
-        await editor.finish({ docId: doc.id, action, annotationAt: layer?.at ?? null }, layer?.png ?? new Uint8Array());
+        await editor.finish({ docId: doc.id, action, annotationAt: layer?.at ?? null, shotIds }, layer?.png ?? new Uint8Array());
         return gen === generation.current;
       } catch (err) {
         notify.error(err);
@@ -429,10 +447,19 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
     setOpenGroup(null);
   };
 
+  const openPicker = useCallback(() => {
+    if (!ready || exporting.current || blockDuringRedact()) return;
+    if (engine.text) engine.commitText();
+    setOpenGroup(null);
+    setPanKey(false);
+    setPicking(true);
+  }, [ready]);
+
   const onAction = (id: ActionId) => {
     if (id === 'cancel') void getCurrentWindow().close();
     else if (id === 'done') void done();
-    else if (id !== 'longshot' && id !== 'collage' && id !== 'record' && id !== 'undo' && id !== 'qr' && id !== 'table' && id !== 'formula') void finish(id);
+    else if (id === 'collage') openPicker();
+    else if (id !== 'longshot' && id !== 'record' && id !== 'undo' && id !== 'qr' && id !== 'table' && id !== 'formula') void finish(id);
   };
 
   // 滚轮。选着画笔 / 涂抹时：图能滚动，滚轮就只管滚图，按着 ⌥（Alt）滚才调粗细；整张图都在眼前、没什么可滚的，直接滚就是调粗细。
@@ -484,6 +511,7 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
   // 按着空格拖动挪图。焦点是用键盘移过去的，空格照旧是按下那个按钮；鼠标点过的按钮也有焦点，那种不算
   // （得在拿到焦点的那一刻看：Chromium 一按键盘，:focus-visible 就变成真的了）
   useEffect(() => {
+    if (picking || paused) return;
     let byKeyboard = false;
     const onFocus = (e: FocusEvent) => {
       byKeyboard = (e.target as Element).matches(':focus-visible');
@@ -506,11 +534,13 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
       window.removeEventListener('keyup', onSpace);
       window.removeEventListener('blur', off);
     };
-  }, []);
+  }, [picking, paused]);
 
   useEffect(() => {
+    if (picking || paused) return;
     const onKey = (e: KeyboardEvent) => {
-      if (engine.text) return;
+      if (engine.text || e.defaultPrevented) return;
+      if (e.key === 'Enter' && (e.target as Element | null)?.closest?.('.ed-zoom-controls button:focus-visible')) return;
       // 水印文字之类的输入框里打字：不当快捷键
       if ((e.target as Element | null)?.closest?.('input, textarea')) return;
       if (e.key === 'Escape' && engine.waitingSecondClick) return void (e.preventDefault(), engine.cancelDraft());
@@ -523,8 +553,7 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
       if (ctrl && !e.altKey && '=+-_0'.includes(k)) {
         e.preventDefault();
         if (k === '0') return toggleZoom();
-        const g = geo.current;
-        return zoomTo(stepZoom(g.z, k === '=' || k === '+' ? 1 : -1, zoomLimits(g.img, g.room)));
+        return changeZoom(k === '=' || k === '+' ? 1 : -1);
       }
       if (ctrl && k === 'z') return void (e.preventDefault(), engine.undo());
       // 选中的标注调图层：⌘] 上移、⌘[ 下移，加 Shift 直接到最上 / 最下
@@ -541,6 +570,7 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
       if (ctrl && k === 't') return void (e.preventDefault(), finish('translate'));
       if (ctrl && k === 'w') return void (e.preventDefault(), getCurrentWindow().close());
       if (!ctrl && !e.altKey) {
+        if (k === 'b' && !e.repeat) return void (e.preventDefault(), openPicker());
         const next = (Object.keys(TOOL_KEYS) as Tool[]).find((x) => TOOL_KEYS[x] === e.key.toUpperCase());
         if (next) {
           engine.select(null);
@@ -551,20 +581,30 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [finish, done, toggleZoom, zoomTo]);
+  }, [finish, done, toggleZoom, changeZoom, openPicker, picking, paused]);
 
   const zoomTip = t('editor.zoomTip', { key: isMac ? '⌘' : 'Ctrl' });
+  const actionLabels = { collage: `${t('settings.page.collage')} · ${t('editor.pickerTitle')}` };
+  const disabledActions = { done: busy, save: busy, upload: busy, collage: !ready || busy || redacting };
   return (
-    <div className="ed-root">
+    <div className="ed-root" aria-hidden={paused || undefined} data-paused={paused || undefined}>
       <TitleBar
         title={doc ? `${t('editor.title')}  ·  ${doc.width} × ${doc.height}` : t('editor.title')}
         extra={
           doc && (
-            <Tooltip content={target ? `${t(`editor.zoom_${target}`)} · ${zoomTip}` : zoomTip} shortcut={target ? 'Ctrl+0' : undefined}>
-              <button type="button" className="ed-zoom cn-numeric" aria-label={`${Math.round(z * 100)}%${target ? ` · ${t(`editor.zoom_${target}`)}` : ''}`} onClick={toggleZoom}>
-                {Math.round(z * 100)}%
+            <div className="ed-zoom-controls">
+              <button type="button" className="ed-zoom-step" aria-label={t('clip.zoomOut')} disabled={z <= minZoom} onClick={() => changeZoom(-1)}>
+                <Minus size={15} aria-hidden />
               </button>
-            </Tooltip>
+              <Tooltip content={target ? `${t(`editor.zoom_${target}`)} · ${zoomTip}` : zoomTip} shortcut={target ? 'Ctrl+0' : undefined}>
+                <button type="button" className="ed-zoom cn-numeric" aria-label={`${Math.round(z * 100)}%${target ? ` · ${t(`editor.zoom_${target}`)}` : ''}`} onClick={toggleZoom}>
+                  {Math.round(z * 100)}%
+                </button>
+              </Tooltip>
+              <button type="button" className="ed-zoom-step" aria-label={t('clip.zoomIn')} disabled={z >= maxZoom} onClick={() => changeZoom(1)}>
+                <Plus size={15} aria-hidden />
+              </button>
+            </div>
           )
         }
       />
@@ -688,6 +728,8 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
               group={group}
               tool={tool}
               hidden={editorHidden}
+              actionLabels={actionLabels}
+              disabledActions={disabledActions}
               disabledTools={{ mosaic: !ready }}
               redacting={redacting}
               hints={chat.hint ? ['mosaic'] : undefined}
@@ -736,7 +778,8 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
             actions={[cfg?.toolbarActions?.length ? cfg.toolbarActions : MID_ACTIONS, cfg?.toolbarOrder?.length ? cfg.toolbarOrder : TAIL_ACTIONS]}
             onAction={onAction}
             disabledTools={{ mosaic: !ready }}
-            disabledActions={{ done: busy, save: busy, upload: busy }}
+            actionLabels={actionLabels}
+            disabledActions={disabledActions}
             redacting={redacting}
             chatHint={chat.hint}
             // 这里 Esc 不关窗口，「取消」上别写它
@@ -744,6 +787,14 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
           />
         </footer>
       </div>
+      {picking && !paused && doc && (
+        <CollagePicker
+          excludeId={doc.screenshotId}
+          busy={busy}
+          onClose={() => { if (!exporting.current) setPicking(false); }}
+          onConfirm={(ids) => void finish('collage', ids)}
+        />
+      )}
     </div>
   );
 }

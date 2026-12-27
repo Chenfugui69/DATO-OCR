@@ -195,7 +195,7 @@ export interface Settings {
 }
 
 /** 软件图标的几款配色（和 settings.rs 的 APP_ICONS 一致）。default = 跟着安装包里的默认图标走 */
-export const APP_ICONS = ['default', 'blue', 'black', 'white', 'yellow', 'orange', 'pink', 'purple', 'wine'] as const;
+export const APP_ICONS = ['default', 'blue', 'black', 'white', 'classic', 'orange', 'pink', 'gray', 'wine'] as const;
 export type AppIconId = (typeof APP_ICONS)[number];
 
 /** 验证码：输入框旁边提示的小条。打码、自动删这些老设置还在 `clipboard` 里 */
@@ -791,6 +791,7 @@ export interface EditorDoc {
   height: number;
   screenshotId: number | null;
   collage?: EditorCollage;
+  previousId?: string | null;
 }
 
 export interface EditorCollage {
@@ -800,7 +801,7 @@ export interface EditorCollage {
   padding: number;
 }
 
-export type EditorAction = 'copy' | 'save' | 'pin' | 'ocr' | 'translate' | 'ai' | 'upload' | 'annotate';
+export type EditorAction = 'copy' | 'save' | 'pin' | 'ocr' | 'translate' | 'ai' | 'upload' | 'annotate' | 'collage' | 'cancelCollage';
 
 // ───────────────────────── 剪贴板 ─────────────────────────
 

@@ -23,4 +23,37 @@ describe('软件图标的配色', () => {
       expect(Object.keys(dict.settings.appearance.icons)).toEqual(ids);
     }
   });
+
+  it('保留原版的配色和资源号，白底蓝色与白底灰色可分别选择', () => {
+    expect(table.default).toBe('black');
+    expect(table.displayOrder).toEqual(['black', 'classic', 'white', 'gray', 'blue', 'orange', 'pink', 'wine']);
+    expect([...table.displayOrder].sort()).toEqual([...ids].sort());
+    expect(table.variants[0]).toMatchObject({ id: 'blue', vertical: true });
+    expect(zhCN.settings.appearance.icons.blue).toBe('浅蓝');
+    expect(ids).not.toContain('yellow');
+    expect(table.variants[3]).toMatchObject({
+      id: 'classic',
+      plate: ['#2A2D36', '#0C0D10'],
+      mark: ['#E9FF5A', '#2DF5B0'],
+    });
+    expect(zhCN.settings.appearance.icons.classic).toBe('原版');
+    expect(ids).not.toContain('purple');
+    expect(table.variants[2]).toMatchObject({ id: 'white', mark: ['#48A9FA', '#1A6DE6'] });
+    expect(table.variants[6]?.id).toBe('gray');
+    expect(zhCN.settings.appearance.icons.gray).toBe('浅灰');
+  });
+
+  it('各款都有独立的明暗底色、渐变点线和浅色托盘配色', () => {
+    for (const v of table.variants) {
+      expect(new Set(v.plate).size).toBeGreaterThan(1);
+      expect(new Set(v.mark).size).toBe(2);
+      expect(v.trayLight).toHaveLength(2);
+      expect(v.trayDark ?? v.mark).toHaveLength(2);
+    }
+    expect(table.dotOpacity).toEqual([0.38, 0.58, 0.78]);
+    expect(table.smallDotOpacity).toHaveLength(3);
+    for (const [i, opacity] of table.dotOpacity.entries()) {
+      expect(table.smallDotOpacity[i]).toBeGreaterThan(opacity);
+    }
+  });
 });

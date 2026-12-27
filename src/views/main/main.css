@@ -450,6 +450,33 @@ html[data-view='main'][data-glass='on'] body:has(> #root > .main-root) {
   /* 字底下 20，再往下 20 羽化：羽化那一段图是清楚的，字不能压在上面 */
   --edge-drop: 40px;
 }
+/* 截图库的缩略图明暗反差大，让底色和模糊沿日期下方缓缓淡出，避免出现亮带。 */
+.library-tools.edge-glass::before {
+  --edge-drop: 62px;
+  --fade: linear-gradient(to bottom,
+    #000 calc(100% - 56px),
+    rgb(0 0 0 / 0.977) calc(100% - 50px),
+    rgb(0 0 0 / 0.90) calc(100% - 44px),
+    rgb(0 0 0 / 0.77) calc(100% - 38px),
+    rgb(0 0 0 / 0.60) calc(100% - 32px),
+    rgb(0 0 0 / 0.40) calc(100% - 25px),
+    rgb(0 0 0 / 0.22) calc(100% - 18px),
+    rgb(0 0 0 / 0.09) calc(100% - 12px),
+    rgb(0 0 0 / 0.02) calc(100% - 6px),
+    transparent);
+  -webkit-mask-image: var(--fade);
+  mask-image: var(--fade);
+}
+:root:not([data-glass='off']) .library-tools.edge-glass::before {
+  background: linear-gradient(to bottom,
+    color-mix(in srgb, var(--cn-bg-base) 98%, transparent),
+    color-mix(in srgb, var(--cn-bg-base) 92%, transparent) calc(100% - 64px),
+    color-mix(in srgb, var(--cn-bg-base) 84%, transparent) calc(100% - 40px),
+    color-mix(in srgb, var(--cn-bg-base) 50%, transparent) calc(100% - 12px),
+    transparent);
+  -webkit-backdrop-filter: blur(14px) saturate(110%);
+  backdrop-filter: blur(14px) saturate(110%);
+}
 .lib-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));

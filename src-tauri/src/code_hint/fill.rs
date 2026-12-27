@@ -216,17 +216,15 @@ fn paste(app: &AppHandle, code: &str, there: &mut dyn FnMut() -> bool) -> AppRes
         return Ok(Typed::Stopped(0));
     }
     let backup = platform::clipboard_backup();
-    clipboard::write_secret(app, &text(code))?;
-    let ours = platform::clipboard_sequence();
+    let ours = clipboard::write_secret_tracked(app, &text(code), None)?;
     let sent = if there() { platform::send_paste().map(|()| Typed::All) } else { Ok(Typed::Stopped(0)) };
     if matches!(sent, Ok(Typed::All)) {
         // 对方要一点时间来读
         std::thread::sleep(Duration::from_millis(400));
     }
     // 粘没粘成都要放回去。这期间用户自己又复制了别的，就不动了
-    if let Some(backup) = backup.filter(|_| platform::clipboard_sequence() == ours) {
-        let _ignore = clipboard::IgnoreGuard::begin(app);
-        platform::clipboard_restore(backup);
+    if let Some(backup) = backup {
+        clipboard::restore_if_unchanged(app, backup, ours);
     }
     sent
 }

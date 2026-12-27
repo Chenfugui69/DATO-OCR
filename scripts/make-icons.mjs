@@ -1,20 +1,22 @@
 // 生成软件图标：各款配色的 ico、程序坞图片，和安装包用的默认图标。
 //
-//   node scripts/make-icons.mjs            # 全部重新生成
+//   node scripts/make-icons.mjs            # 在 Mac 上全部重新生成
 //   node scripts/make-icons.mjs blue wine  # 只生成这几款（默认款在里面的话，安装包的图标也跟着重做）
+//   node scripts/make-icons.mjs --portable-assets blue wine  # 非 Mac 需明确指定款式，macOS 26 暂用同款普通图
 //
 // 配色只写在 src-tauri/icons/variants/variants.json 一处，界面里的标志（src/ui/AppIcon.tsx）也读它。
 // 换默认款：改 variants.json 的 default 和 src-tauri/src/brand_icon.rs 的 DEFAULT，再跑一遍这个脚本。
-// 加一款：variants.json 的最后加一条，再往后加 brand_ids.rs 的 VARIANTS、platform/macos/brand_icon.rs 的 IMAGES、
+// 加一款：variants.json 的 variants 最后加一条，displayOrder 指定显示位置，再往后加 brand_ids.rs 的 VARIANTS、platform/macos/brand_icon.rs 的 IMAGES、
 // settings.rs 和 types.ts 的 APP_ICONS、五份文案里的名字。上面这些有单测盯着，漏了会报。
 //
 // 只用仓库里已有的工具（Tauri CLI 能直接把 SVG 变成 ico / icns / png）。程序坞图片里 macOS 26 用的那份要请系统来画，
 // 所以这个脚本只在 Mac 上能跑全，结果都入库，平时编译用不到它。
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { appIconSvg } from './icon-svg.mjs';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const ICONS = join(ROOT, 'src-tauri/icons');
@@ -22,66 +24,17 @@ const OUT = join(ICONS, 'variants');
 const CLI = join(ROOT, 'node_modules/@tauri-apps/cli/tauri.js');
 const { default: DEFAULT, variants } = JSON.parse(readFileSync(join(OUT, 'variants.json'), 'utf8'));
 
-if (process.platform !== 'darwin') {
-  console.error('只能在 Mac 上跑：macOS 26 的程序坞图片要请系统来画');
+const nativeMac = process.platform === 'darwin';
+const args = process.argv.slice(2);
+const only = args.filter((arg) => arg !== '--portable-assets');
+if (!nativeMac && (!args.includes('--portable-assets') || !only.length)) {
+  console.error('非 Mac 请指定要生成的款式，例如 node scripts/make-icons.mjs --portable-assets blue wine');
   process.exit(1);
 }
-const only = process.argv.slice(2);
 const unknown = only.filter((id) => !variants.some((v) => v.id === id));
 if (unknown.length) {
   console.error(`没有这款：${unknown.join('、')}`);
   process.exit(1);
-}
-
-// ── 图形 ──
-// 左边散开的点是图片里的像素，往右连成线 = 认出来的字。三行：y、几个点、线到哪儿为止
-
-const ROWS = [
-  [352, 1, 760],
-  [512, 3, 664],
-  [672, 2, 728],
-];
-/** 图形放大多少：平常 1.12；32 像素及以下用 1.42，不然三行线糊成一团 */
-const SCALE = 1.12;
-const SCALE_SMALL = 1.42;
-/** Mac 图标四周要留边，底板缩到这么大才和别的软件一样大 */
-const MAC_PLATE = 0.85833;
-/** 黑、白两款有一圈细边，不然黑图标在深色任务栏上、白图标在白底上看不出形状。小图里要画粗些才看得见 */
-const EDGE = 12;
-const EDGE_SMALL = 36;
-
-const stops = (colors) => colors.map((color, i) => `<stop offset="${i / (colors.length - 1)}" stop-color="${color}"/>`).join('');
-
-function svg(v, { mac = false, small = false, edge = true } = {}) {
-  const circles = ROWS.map(([y, dots]) => Array.from({ length: dots }, (_, i) => `<circle cx="${272 + i * 104}" cy="${y}" r="38"/>`).join('')).join('');
-  const lines = ROWS.map(([y, dots, end]) => `<path d="M ${272 + dots * 104} ${y} H ${end}"/>`).join('');
-  // 只有海蓝有光晕，其余都是平底
-  const glow = v.glow
-    ? `    <radialGradient id="g" gradientUnits="userSpaceOnUse" cx="300" cy="32" r="932"><stop offset="0" stop-color="${v.glow.color}" stop-opacity="${v.glow.opacity}"/><stop offset="1" stop-color="${v.glow.color}" stop-opacity="0"/></radialGradient>\n`
-    : '';
-  const plate = mac ? `translate(512 512) scale(${MAC_PLATE}) translate(-512 -512)` : 'scale(1)';
-  // 描在里面，不把底板撑大
-  const w = small ? EDGE_SMALL : EDGE;
-  const border =
-    edge && v.edge
-      ? `<rect x="${32 + w / 2}" y="${32 + w / 2}" width="${960 - w}" height="${960 - w}" rx="${216 - w / 2}" fill="none" stroke="${v.edge.color}" stroke-opacity="${v.edge.opacity}" stroke-width="${w}"/>`
-      : '';
-  const rect = (fill) => `<rect x="32" y="32" width="960" height="960" rx="216" fill="url(#${fill})"/>`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <!-- 由 scripts/make-icons.mjs 按 variants/variants.json 生成，不要手改 -->
-  <defs>
-    <linearGradient id="b" x1="0.33" y1="0" x2="0.62" y2="1">${stops(v.plate)}</linearGradient>
-${glow}    <linearGradient id="d" gradientUnits="userSpaceOnUse" x1="0" y1="314" x2="0" y2="710"><stop offset="0" stop-color="${v.dots[0]}"/><stop offset="1" stop-color="${v.dots[1]}"/></linearGradient>
-  </defs>
-  <g transform="${plate}">
-    ${rect('b')}${v.glow ? rect('g') : ''}${border}
-    <g transform="translate(512 512) scale(${small ? SCALE_SMALL : SCALE}) translate(-516 -512)">
-      <g fill="url(#d)">${circles}</g>
-      <g stroke="${v.line}" stroke-width="76" stroke-linecap="round" fill="none">${lines}</g>
-    </g>
-  </g>
-</svg>
-`;
 }
 
 // ── 拼 ico / icns：大尺寸用平常那张，小尺寸换成图形放大的那张 ──
@@ -135,7 +88,8 @@ function trimIcns(file, out) {
 
 // ── 生成 ──
 
-const work = mkdtempSync(join(tmpdir(), 'dato-icons-'));
+const tempRoot = realpathSync(tmpdir());
+const work = mkdtempSync(join(tempRoot, 'dato-icons-'));
 const tauriIcon = (input, dir, ...args) => execFileSync(process.execPath, [CLI, 'icon', input, '-o', dir, ...args], { stdio: 'pipe' });
 
 /** 出一整套（ico、icns、各尺寸 png），返回所在文件夹 */
@@ -143,7 +97,7 @@ function render(v, name, options) {
   const dir = join(work, `${v.id}-${name}`);
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'source.svg');
-  writeFileSync(file, svg(v, options));
+  writeFileSync(file, appIconSvg(v, options));
   tauriIcon(file, dir);
   return dir;
 }
@@ -188,7 +142,7 @@ for i in stride(from: 0, to: args.count, by: 2) {
 }
 
 const jobs = [];
-for (const v of variants.filter((v) => !only.length || only.includes(v.id))) {
+function generate(v) {
   const win = render(v, 'win');
   const small = render(v, 'small', { small: true });
   // 给系统画的那份不描边：系统自己会加亮边和阴影，描了会叠出双边，黑的那款还会丢掉系统给的玻璃质感
@@ -198,14 +152,17 @@ for (const v of variants.filter((v) => !only.length || only.includes(v.id))) {
   mergeIco(join(win, 'icon.ico'), join(small, 'icon.ico'), join(OUT, `${v.id}.ico`));
   const icns = join(work, `${v.id}.icns`);
   trimIcns(join(mac, 'icon.icns'), icns);
-  copyFileSync(join(macPlain, 'icon.png'), join(OUT, `${v.id}-mac.png`));
-  jobs.push({ id: v.id, icns, out: join(OUT, `${v.id}-mac26.png`) });
+  const plain = join(OUT, `${v.id}-mac.png`);
+  const rendered = join(OUT, `${v.id}-mac26.png`);
+  copyFileSync(join(macPlain, 'icon.png'), plain);
+  if (nativeMac) jobs.push({ id: v.id, icns, out: rendered });
+  else copyFileSync(plain, rendered);
   console.log(`✓ ${v.id}`);
 
-  if (v.id !== DEFAULT) continue;
-  // 安装包、窗口、程序坞平时用的那一份。android / ios 两个文件夹是早先一并生成的，没有这两个平台，不管
-  writeFileSync(join(ICONS, 'icon.svg'), svg(v));
-  writeFileSync(join(ICONS, 'icon-mac.svg'), svg(v, { mac: true }));
+  if (v.id !== DEFAULT) return;
+  // 安装包、桌面快捷方式和程序坞用的那一份。android / ios 两个文件夹是早先一并生成的，没有这两个平台，不管
+  writeFileSync(join(ICONS, 'icon.svg'), appIconSvg(v));
+  writeFileSync(join(ICONS, 'icon-mac.svg'), appIconSvg(v, { mac: true }));
   copyFileSync(join(OUT, `${v.id}.ico`), join(ICONS, 'icon.ico'));
   copyFileSync(icns, join(ICONS, 'icon.icns'));
   for (const name of readdirSync(win)) {
@@ -215,10 +172,18 @@ for (const v of variants.filter((v) => !only.length || only.includes(v.id))) {
   }
   console.log(`  安装包用的图标也换成了 ${v.id}`);
 }
-systemRender(jobs);
-rmSync(work, { recursive: true, force: true });
+try {
+  for (const v of variants) if (!only.length || only.includes(v.id)) generate(v);
+  if (nativeMac) systemRender(jobs);
+  else console.log(`macOS 26 暂用同款普通图。请在 Mac 上执行 node scripts/make-icons.mjs ${only.join(' ')} 生成系统高光和阴影。`);
+} finally {
+  // 只清理由这次运行创建的临时目录。路径被替换或重定向时保留现场。
+  if (dirname(work) === tempRoot && realpathSync(work) === work) rmSync(work, { recursive: true, force: true });
+}
 
 // 项目在 exFAT 盘上时 macOS 会给每个新文件生成 ._ 伴生文件，别留在图标目录里
-for (const dir of [ICONS, OUT]) {
-  for (const name of readdirSync(dir)) if (name.startsWith('._')) rmSync(join(dir, name), { force: true });
+if (nativeMac) {
+  for (const dir of [ICONS, OUT]) {
+    for (const name of readdirSync(dir)) if (name.startsWith('._')) rmSync(join(dir, name), { force: true });
+  }
 }

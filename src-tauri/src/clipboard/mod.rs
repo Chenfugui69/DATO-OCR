@@ -97,29 +97,32 @@ pub fn expect_echo(text: &str, backup: Option<ClipboardBackup>) {
     });
 }
 
-/// 这次变化是不是划词翻译的回声；是的话顺手把原内容恢复回去。
+/// 只认紧接着的纯文字回声。一旦夹进了别的复制，旧备份也就作废了。
+fn take_echo(pending: &mut Option<Echo>, snap: &ClipboardSnapshot) -> Option<Echo> {
+    let echo = pending.take()?;
+    if Instant::now() > echo.until || snap.image.is_some() || !snap.files.is_empty() || snap.own_secret {
+        return None;
+    }
+    (normalize_text(snap.text.as_deref()?) == echo.text).then_some(echo)
+}
+
+/// 入库线程可能晚于系统剪贴板好几次变化，只能覆盖刚才确认过的那份文字。
 fn swallow_echo(app: &AppHandle, snap: &ClipboardSnapshot) -> bool {
-    let mut echo = ECHO.lock();
-    let Some(e) = echo.as_ref() else { return false };
-    if Instant::now() > e.until {
-        *echo = None;
-        return false;
-    }
-    let same = snap
-        .text
-        .as_deref()
-        .is_some_and(|t| normalize_text(t) == e.text);
-    if !same {
-        return false;
-    }
-    let backup = echo.take().and_then(|e| e.backup);
-    drop(echo);
-    tracing::debug!("划词翻译的剪贴板回声，不记录并恢复原内容");
-    if let Some(backup) = backup {
-        let _ignore = IgnoreGuard::begin(app);
-        platform::clipboard_restore(backup);
+    let Some(echo) = take_echo(&mut ECHO.lock(), snap) else { return false };
+    if let Some(backup) = echo.backup {
+        restore_if_unchanged(app, backup, snap.sequence);
     }
     true
+}
+
+/// 取字和回声共用。等待打开系统剪贴板时若已有新复制，既不覆盖它，也不忽略它的历史。
+pub(crate) fn restore_if_unchanged(app: &AppHandle, backup: ClipboardBackup, expected: u32) -> bool {
+    let ignore = IgnoreGuard::begin(app);
+    let restored = platform::clipboard_restore_if_unchanged(backup, expected);
+    if !restored {
+        ignore.finish_at(expected);
+    }
+    restored
 }
 
 #[derive(Clone, Serialize)]
@@ -245,10 +248,13 @@ pub fn start(app: &AppHandle) {
     let app = app.clone();
     let _ = std::thread::Builder::new()
         .name("clipboard-ingest".into())
-        .spawn(move || loop {
-            let snapshot = dequeue();
-            if let Err(err) = ingest(&app, snapshot) {
-                tracing::warn!("剪贴板入库失败：{err}");
+        .spawn(move || {
+            let mut last_image = None;
+            loop {
+                let snapshot = dequeue();
+                if let Err(err) = ingest(&app, snapshot, &mut last_image) {
+                    tracing::warn!("剪贴板入库失败：{err}");
+                }
             }
         });
 }
@@ -286,25 +292,26 @@ pub fn write_own(app: &AppHandle, payload: &ClipboardPayload, touch: Option<i64>
 /// 写收到的验证码（短信、邮件）：自己的历史照常记（`touch` 是已经存好的那条），
 /// 但标上让别的剪贴板工具别记、不经系统的云剪贴板传走
 pub fn write_code(app: &AppHandle, payload: &ClipboardPayload, touch: Option<i64>) -> AppResult<()> {
+    write_secret_tracked(app, payload, touch).map(|_| ())
+}
+
+/// 写入时记录本次序号。等到要还原或清空时，不能把后来复制的截图当作自己的内容。
+pub(crate) fn write_secret_tracked(app: &AppHandle, payload: &ClipboardPayload, touch: Option<i64>) -> AppResult<u32> {
     let token = begin_range(app);
     let result = platform::clipboard_write_secret(payload);
-    finish_ignore(app, token, touch);
+    finish_ignore_at(app, token, touch, result.as_ref().ok().copied());
     result
 }
 
 /// 写两步验证码、框住了两步验证二维码的图：能粘贴，但自己的历史不记，也标上让别的剪贴板工具别记、
 /// 不经系统的云剪贴板传走（见 `platform::clipboard_write_secret`）
 pub fn write_secret(app: &AppHandle, payload: &ClipboardPayload) -> AppResult<()> {
-    let _ignore = IgnoreGuard::begin(app);
-    platform::clipboard_write_secret(payload)
+    write_code(app, payload, None)
 }
 
-/// 把自己写进去的东西清掉（复制的验证码过期了）。清空也算一次变化，同样不进历史
-pub fn clear_own(app: &AppHandle) {
-    let _ignore = IgnoreGuard::begin(app);
-    if let Err(err) = platform::clipboard_clear() {
-        tracing::debug!("清空剪贴板失败：{err}");
-    }
+/// 验证码到期时只清掉当时写进去的那份。还原空备份也会在持有剪贴板时复核序号。
+pub fn clear_own(app: &AppHandle, expected: u32) -> bool {
+    restore_if_unchanged(app, ClipboardBackup::default(), expected)
 }
 
 /// 两步验证的密钥不进历史（不进历史也就不会同步、不会被 MCP 和手机网页读到）：
@@ -334,8 +341,11 @@ fn keep_out(app: &AppHandle, snap: &ClipboardSnapshot) -> bool {
             png: snap.image_png.clone(),
             scale: snap.image_scale.max(1.0),
         };
-        if let Err(err) = write_secret(app, &payload) {
-            tracing::warn!("给剪贴板里的图补标记失败：{err}");
+        let ignore = IgnoreGuard::begin(app);
+        match platform::clipboard_mark_secret_if_unchanged(&payload, snap.sequence) {
+            Ok(true) => {}
+            Ok(false) => ignore.finish_at(snap.sequence),
+            Err(err) => tracing::warn!("给剪贴板里的图补标记失败：{err}"),
         }
     }
     crate::totp::guard::tell_kept_out(app);
@@ -351,6 +361,7 @@ fn keep_out(app: &AppHandle, snap: &ClipboardSnapshot) -> bool {
 pub struct IgnoreGuard {
     app: AppHandle,
     token: u64,
+    end: Option<u32>,
 }
 
 impl IgnoreGuard {
@@ -358,13 +369,19 @@ impl IgnoreGuard {
         Self {
             app: app.clone(),
             token: begin_range(app),
+            end: None,
         }
+    }
+
+    /// 模拟复制只忽略已确认的那一次写入，不能把等待期间的截图一并挡在历史外。
+    pub(crate) fn finish_at(mut self, end: u32) {
+        self.end = Some(end);
     }
 }
 
 impl Drop for IgnoreGuard {
     fn drop(&mut self) {
-        finish_ignore(&self.app, self.token, None);
+        finish_ignore_at(&self.app, self.token, None, self.end);
     }
 }
 
@@ -386,6 +403,10 @@ fn begin_range(app: &AppHandle) -> u64 {
 }
 
 fn finish_ignore(app: &AppHandle, token: u64, touch: Option<i64>) {
+    finish_ignore_at(app, token, touch, None);
+}
+
+fn finish_ignore_at(app: &AppHandle, token: u64, touch: Option<i64>, end: Option<u32>) {
     let st = state(app);
     let mut ig = st.clipboard.ignore.lock();
     if let Some(range) = ig
@@ -393,7 +414,7 @@ fn finish_ignore(app: &AppHandle, token: u64, touch: Option<i64>) {
         .iter_mut()
         .find(|r| r.token == token && r.end.is_none())
     {
-        range.end = Some(platform::clipboard_sequence());
+        range.end = Some(end.unwrap_or_else(platform::clipboard_sequence));
         range.touch = touch;
     }
 }
@@ -474,7 +495,14 @@ fn blacklisted(settings: &ClipboardSettings, snapshot: &ClipboardSnapshot) -> bo
     settings.blacklist.contains(&exe)
 }
 
-fn ingest(app: &AppHandle, mut snap: ClipboardSnapshot) -> AppResult<()> {
+fn ingest(
+    app: &AppHandle,
+    mut snap: ClipboardSnapshot,
+    last_image: &mut Option<platform::LocalImage>,
+) -> AppResult<()> {
+    // 只认紧挨着本机截图的那一次变化。任何其他复制（包括不进历史的内容）
+    // 都使上一次失效。重复的同一号系统通知不算另一次复制。
+    let previous = last_image.take_if(|old| old.sequence != snap.sequence);
     if let Some(touch) = should_ignore(app, snap.sequence) {
         if let Some(id) = touch {
             let st = state(app);
@@ -493,9 +521,18 @@ fn ingest(app: &AppHandle, mut snap: ClipboardSnapshot) -> AppResult<()> {
     }
     let st = state(app);
     let settings = st.settings.read().clipboard.clone();
-    if !settings.enabled || snap.is_empty() {
+    if !settings.enabled {
         return Ok(());
     }
+    if snap.is_empty() {
+        if let Some(old) = previous.filter(|_| !snap.privacy_flagged && !blacklisted(&settings, &snap)) {
+            platform::check_image_echo(app, old, snap.sequence);
+        }
+        return Ok(());
+    }
+    // 以收到本机截图的时间为准，避免大图扫码和生成缩略图影响时间校验。
+    let local_copy = (cfg!(windows) && !snap.privacy_flagged && snap.image.is_some()
+        && platform::is_own_image(snap.sequence)).then(std::time::SystemTime::now);
     if keep_out(app, &snap) {
         return Ok(());
     }
@@ -513,6 +550,15 @@ fn ingest(app: &AppHandle, mut snap: ClipboardSnapshot) -> AppResult<()> {
     let Some(mut item) = classify(app, &mut snap, &settings)? else {
         return Ok(());
     };
+    // 复用去重时已经算好的像素指纹。敏感、暂停、黑名单等情况均已在上面排除。
+    if let (Some(recorded), Some(image), "image") = (local_copy, &snap.image, item.kind.as_str()) {
+        *last_image = Some(platform::LocalImage {
+            sequence: snap.sequence,
+            recorded,
+            dimensions: image.dimensions(),
+            hash: item.hash.clone(),
+        });
+    }
     item.concealed = concealed;
     if concealed {
         // 密码的 HTML / RTF 格式用不上，少存一份明文
@@ -578,7 +624,7 @@ fn ingest(app: &AppHandle, mut snap: ClipboardSnapshot) -> AppResult<()> {
     Ok(())
 }
 
-fn image_hash(img: &image::RgbaImage) -> String {
+pub(crate) fn image_hash(img: &image::RgbaImage) -> String {
     let mut hasher = Sha256::new();
     hasher.update(img.width().to_le_bytes());
     hasher.update(img.height().to_le_bytes());
@@ -1173,7 +1219,12 @@ pub fn payload_of(app: &AppHandle, id: i64, plain: bool) -> AppResult<ClipboardP
             let bytes = std::fs::read(st.paths.abs(&rel))?;
             let image = imaging::decode(&bytes)?;
             let scale = imaging::png_density(&bytes).unwrap_or(1.0);
-            let png = imaging::has_alpha(&image).then_some(bytes);
+            // Windows 直接复用历史里的无损文件，和刚截图时提供相同格式。勿把 JPEG 当 PNG。
+            let png = if cfg!(windows) {
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes)
+            } else {
+                imaging::has_alpha(&image).then_some(bytes)
+            };
             ClipboardPayload::Image { image, png, scale }
         }
         "files" => ClipboardPayload::Files(detail.item.files.iter().map(Into::into).collect()),
@@ -1258,6 +1309,31 @@ pub fn paste_runs(app: &AppHandle, ids: &[i64], plain: bool) -> AppResult<Vec<Cl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intervening_copy_cancels_old_selection_echo() {
+        let pending = || Some(Echo {
+            text: "one\ntwo".into(),
+            until: Instant::now() + ECHO_WINDOW,
+            backup: None,
+        });
+        let text = || ClipboardSnapshot {
+            text: Some(" one\r\ntwo ".into()),
+            ..Default::default()
+        };
+        let mut next = pending();
+        assert!(take_echo(&mut next, &text()).is_some());
+        assert!(next.is_none());
+        for other in [
+            ClipboardSnapshot { image: Some(image::RgbaImage::new(2, 2)), ..text() },
+            ClipboardSnapshot { files: vec!["new.png".into()], ..text() },
+            ClipboardSnapshot { text: Some("new".into()), ..Default::default() },
+        ] {
+            let mut next = pending();
+            assert!(take_echo(&mut next, &other).is_none());
+            assert!(take_echo(&mut next, &text()).is_none());
+        }
+    }
 
     #[test]
     fn detects_links_and_colors() {

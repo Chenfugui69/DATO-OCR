@@ -316,6 +316,27 @@ pub fn focus_window(window: WindowHandle) -> AppResult<()> {
     sys::input::focus_window(window)
 }
 
+/// 截图遮罩拿走键盘之前，记住原窗口内正在接收输入的控件。
+pub fn focused_child(window: WindowHandle) -> Option<WindowHandle> {
+    #[cfg(windows)]
+    return sys::input::focused_child(window);
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+pub fn restore_focus(window: WindowHandle, child: Option<WindowHandle>) -> AppResult<()> {
+    #[cfg(windows)]
+    return sys::input::restore_focus(window, child);
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+        focus_window(window)
+    }
+}
+
 /// 点了开始录制，把焦点交给选区下面的窗口。和 `focus_window` 的差别只在 Windows：不挂输入队列、
 /// 不等对方回应。底下多半是刚打开的资源管理器，它正忙的时候挂上去，我们的主线程会跟着停，而收录制框的
 /// 路（工具条、热键、托盘）全要经过主线程。用户刚点过我们的窗口，切前台本来就有权限，用不着绕
@@ -849,9 +870,12 @@ pub fn start_clipboard_listener(tx: Sender<ClipboardSnapshot>) -> AppResult<()> 
 }
 
 pub fn clipboard_write(payload: &ClipboardPayload) -> AppResult<()> {
-    sys::clipboard::write(payload, false)?;
+    // Windows 在关闭剪贴板前登记，监听线程还会核对系统补齐格式后的最终序号。
+    // 这里不能再用关闭前的序号覆盖它。
+    let _sequence = sys::clipboard::write(payload, false)?;
+    #[cfg(not(windows))]
     if matches!(payload, ClipboardPayload::Image { .. }) {
-        OWN_IMAGE.store(u64::from(sys::clipboard::sequence_number()), std::sync::atomic::Ordering::SeqCst);
+        OWN_IMAGE.store(u64::from(_sequence), std::sync::atomic::Ordering::SeqCst);
     }
     Ok(())
 }
@@ -859,13 +883,12 @@ pub fn clipboard_write(payload: &ClipboardPayload) -> AppResult<()> {
 /// 写带密钥的内容（两步验证码、框住了两步验证二维码的图）：照样能粘贴，但标上「别记」，
 /// 守规矩的剪贴板工具不会留下它，也不经通用剪贴板 / 云剪贴板传到别的设备。
 /// 只写系统剪贴板；要让自己的历史也不记，用 `clipboard::write_secret`
-pub fn clipboard_write_secret(payload: &ClipboardPayload) -> AppResult<()> {
+pub fn clipboard_write_secret(payload: &ClipboardPayload) -> AppResult<u32> {
     sys::clipboard::write(payload, true)
 }
 
-/// 清空系统剪贴板
-pub fn clipboard_clear() -> AppResult<()> {
-    sys::clipboard::clear()
+pub fn clipboard_mark_secret_if_unchanged(payload: &ClipboardPayload, expected: u32) -> AppResult<bool> {
+    sys::clipboard::mark_secret_if_unchanged(payload, expected)
 }
 
 /// 我们自己最近一次往剪贴板里写图片之后的序列号（`u64::MAX` = 还没写过）
@@ -874,6 +897,21 @@ static OWN_IMAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// 这一号剪贴板内容是不是我们自己写的图片（截图、长截图、贴图……）
 pub fn is_own_image(sequence: u32) -> bool {
     OWN_IMAGE.load(std::sync::atomic::Ordering::SeqCst) == u64::from(sequence)
+}
+
+/// 只保留上一张已经通过隐私检查的本机图片的指纹，不另存一份截图。
+pub(crate) struct LocalImage {
+    pub sequence: u32,
+    pub recorded: std::time::SystemTime,
+    pub dimensions: (u32, u32),
+    pub hash: String,
+}
+
+pub(crate) fn check_image_echo(app: &AppHandle, image: LocalImage, sequence: u32) {
+    #[cfg(windows)]
+    sys::clipboard::check_image_echo(app, image, sequence);
+    #[cfg(not(windows))]
+    let _ = (app, image, sequence);
 }
 
 pub fn clipboard_read_text() -> Option<String> {
@@ -921,15 +959,16 @@ pub fn clipboard_backup() -> Option<ClipboardBackup> {
     sys::clipboard::backup().map(ClipboardBackup)
 }
 
-pub fn clipboard_restore(backup: ClipboardBackup) {
-    sys::clipboard::restore(backup.0)
+/// 在平台侧取得剪贴板后才核对，避免等锁期间有新的截图或复制。
+pub fn clipboard_restore_if_unchanged(backup: ClipboardBackup, expected: u32) -> bool {
+    sys::clipboard::restore_if_unchanged(backup.0, expected)
 }
 
 pub fn clipboard_sequence() -> u32 {
     sys::clipboard::sequence_number()
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ClipboardBackup(sys::clipboard::Backup);
 
 // ───────────────────────── 输入模拟 / 钩子 ─────────────────────────

@@ -318,6 +318,8 @@ const LATE_COPY_WATCH: Duration = Duration::from_millis(1500);
 /// 正在模拟复制取字（[`grab_selection`]），同一时间只许有一次。两次交错的话，后一次备份到的是前一次复制出来的字：
 /// 最后"恢复"回去的就是它，用户原来的剪贴板没了；读到的也可能是前一次刚恢复的旧内容，翻出来的不是选中的字
 static GRABBING: Mutex<()> = Mutex::new(());
+/// 旧的后台观察不能把下一次划词读到的内容恢复掉。
+static GRAB_ID: AtomicU64 = AtomicU64::new(0);
 
 fn grab_selection(app: &AppHandle) -> AppResult<Option<String>> {
     // 终端里 Ctrl+C 是"中断"，模拟复制等于把用户正在跑的命令杀掉。不按键，
@@ -327,45 +329,73 @@ fn grab_selection(app: &AppHandle) -> AppResult<Option<String>> {
         tracing::debug!("划词：前台是终端，不模拟 Ctrl+C");
         return Ok(None);
     }
-    let backup = platform::clipboard_backup();
+    let id = GRAB_ID.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     let before = platform::clipboard_sequence();
+    let backup = platform::clipboard_backup();
+    if platform::clipboard_sequence() != before {
+        return Ok(None);
+    }
     // 守卫保证无论从哪返回（包括下面 send_copy 出错），忽略区间都会收尾
     let ignore = clipboard::IgnoreGuard::begin(app);
     platform::send_copy()?;
 
     let deadline = Instant::now() + COPY_WAIT;
-    let mut changed = false;
     while Instant::now() < deadline {
-        if platform::clipboard_sequence() != before {
-            changed = true;
-            // 有的程序分几步写剪贴板，稍等它写完
-            std::thread::sleep(Duration::from_millis(40));
-            break;
+        let changed = platform::clipboard_sequence();
+        if changed != before {
+            return Ok(read_copy(app, ignore, before, changed, backup));
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    if !changed {
-        watch_late_copy(ignore, before, backup);
-        return Ok(None);
-    }
-    let text = platform::clipboard_read_text();
-    drop(ignore);
-
-    if let Some(backup) = backup.clone() {
-        let _restore = clipboard::IgnoreGuard::begin(app);
-        platform::clipboard_restore(backup);
-    }
-    if let Some(text) = &text {
-        clipboard::expect_echo(text, backup);
-    }
-    Ok(text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()))
+    watch_late_copy(app.clone(), ignore, id, before, backup);
+    Ok(None)
 }
 
-/// 模拟复制没等到变化：在后台接着盯一会儿。复制晚到了（序列号变了）就把备份恢复回去，
-/// 那次变化和恢复都落在 `ignore` 这段区间里，不进历史。盯完（或恢复完）守卫丢掉，区间收尾。
-/// 这段时间里用户自己复制的东西也会被当成晚到的复制 —— 时间很短，按下翻译后马上又复制的情况少见。
-fn watch_late_copy(
+/// 打开剪贴板可能要重试。读之前和读完后都核对同一个序列号。
+fn stable_text(
+    changed: u32,
+    sequence: impl Fn() -> u32,
+    read: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if sequence() != changed {
+        return None;
+    }
+    let text = read()?;
+    (sequence() == changed && !text.trim().is_empty()).then(|| text.trim().to_string())
+}
+
+fn read_copy(
+    app: &AppHandle,
     ignore: clipboard::IgnoreGuard,
+    before: u32,
+    changed: u32,
+    backup: Option<platform::ClipboardBackup>,
+) -> Option<String> {
+    // 有的程序分几步写剪贴板。等待期间若发生新的复制，不能恢复到这次划词前的内容。
+    std::thread::sleep(Duration::from_millis(40));
+    // 截图写入后用户通常会立刻粘贴，连打开剪贴板读取文字的短暂占用也省掉。
+    if platform::is_own_image(changed) {
+        ignore.finish_at(before);
+        return None;
+    }
+    let text = stable_text(changed, platform::clipboard_sequence, platform::clipboard_read_text);
+    ignore.finish_at(if text.is_some() { changed } else { before });
+    let text = text?;
+    if let Some(original) = backup {
+        if clipboard::restore_if_unchanged(app, original.clone(), changed) {
+            clipboard::expect_echo(&text, Some(original));
+        }
+    } else {
+        clipboard::expect_echo(&text, None);
+    }
+    Some(text)
+}
+
+/// 晚到的模拟复制也只能恢复同一份文字。截图或其他非文字变化原样保留。
+fn watch_late_copy(
+    app: AppHandle,
+    ignore: clipboard::IgnoreGuard,
+    id: u64,
     before: u32,
     backup: Option<platform::ClipboardBackup>,
 ) {
@@ -374,19 +404,19 @@ fn watch_late_copy(
         .name("selection-late-copy".into())
         .spawn(move || {
             let deadline = Instant::now() + LATE_COPY_WATCH;
-            while Instant::now() < deadline {
-                if platform::clipboard_sequence() != before {
-                    // 和上面一样，等它分几步写完再恢复
-                    std::thread::sleep(Duration::from_millis(40));
-                    if let Some(backup) = backup {
-                        platform::clipboard_restore(backup);
+            while Instant::now() < deadline && GRAB_ID.load(Ordering::SeqCst) == id {
+                let changed = platform::clipboard_sequence();
+                if changed != before {
+                    let Some(_one) = GRABBING.try_lock() else { break };
+                    if GRAB_ID.load(Ordering::SeqCst) == id {
+                        let _ = read_copy(&app, ignore, before, changed, backup);
+                        return;
                     }
-                    tracing::debug!("划词：模拟复制晚到了，已恢复原剪贴板");
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
-            drop(ignore);
+            ignore.finish_at(before);
         });
 }
 
@@ -1307,9 +1337,32 @@ fn hide_button(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{language_of, pressed_at, reading_order, skip_list, usable_as_is};
+    use super::{language_of, pressed_at, reading_order, skip_list, stable_text, usable_as_is};
     use crate::platform::{PhysicalRect, SelectedText};
     use crate::settings::SelectionTranslateSettings;
+
+    #[test]
+    fn only_stable_nonempty_selection_text_is_restorable() {
+        assert_eq!(stable_text(11, || 11, || Some(" 译文 ".into())).as_deref(), Some("译文"));
+        // 普通或晚到的截图只带图片，不应拿划词前的旧备份覆盖它。
+        assert_eq!(stable_text(11, || 11, || None), None);
+        assert_eq!(stable_text(11, || 11, || Some(" \t ".into())), None);
+    }
+
+    #[test]
+    fn newer_copy_during_settle_or_read_cancels_selection_restore() {
+        assert_eq!(stable_text(11, || 12, || unreachable!()), None);
+        let sequence = std::cell::Cell::new(11);
+        let text = stable_text(
+            11,
+            || sequence.get(),
+            || {
+                sequence.set(12);
+                Some("old".into())
+            },
+        );
+        assert_eq!(text, None);
+    }
 
     #[test]
     fn chinese_system_skips_both_scripts() {

@@ -150,7 +150,8 @@ if (MAC_PREBUILT) {
 
   // 绿色版：程序 + OCR 引擎 + portable 标记，打成 zip（解压即用，数据放在旁边的 data 里）。
   // 用系统自带的 bsdtar 打 zip：Git Bash 里的 GNU tar 不会打 zip
-  const exe = join(ROOT, 'src-tauri/target/release/chenocr.exe');
+  const { mainBinaryName } = JSON.parse(readFileSync(join(ROOT, 'src-tauri/tauri.windows.conf.json'), 'utf8'));
+  const exe = join(ROOT, 'src-tauri/target/release', `${mainBinaryName}.exe`);
   const ocr = join(ROOT, 'src-tauri/target/release/ocr');
   if (!existsSync(exe) || !existsSync(ocr)) fail(`找不到 ${exe} 或 ${ocr}`);
   const portable = `DATO-OCR_${version}_x64-portable.zip`;

@@ -1,7 +1,7 @@
 import './collage.css';
 
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Check, Columns2, Pencil, Pin, RotateCcw, Rows2, Save, Undo2 } from 'lucide-react';
+import { ArrowLeft, Check, Columns2, Pencil, Pin, RotateCcw, Rows2, Save, Undo2 } from 'lucide-react';
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -24,9 +24,9 @@ interface Drag {
   preview: Tile[];
 }
 
-type Output = 'copy' | 'pin' | 'save' | 'annotate';
+type Output = 'copy' | 'pin' | 'save' | 'annotate' | 'cancelCollage';
 
-export function CollageEditor({ docId, collage }: { docId: string; collage: EditorCollage }) {
+export function CollageEditor({ docId, collage, canReturn }: { docId: string; collage: EditorCollage; canReturn: boolean }) {
   const { t } = useTranslation();
   const board = useRef<HTMLDivElement>(null);
   const room = useElementSize(board, { width: 640, height: 320 });
@@ -79,10 +79,10 @@ export function CollageEditor({ docId, collage }: { docId: string; collage: Edit
   }
 
   async function finish(action: Output, close = false) {
-    if (!ready) return;
+    if (action === 'cancelCollage' ? locked || !canReturn : !ready) return;
     setBusy(action);
     try {
-      const placements = tiles.map(({ index, x, y }) => ({ index, x, y }));
+      const placements = action === 'cancelCollage' ? undefined : tiles.map(({ index, x, y }) => ({ index, x, y }));
       await editor.finish({ docId, action, annotationAt: null, placements }, new Uint8Array());
       if (close && alive.current) await getCurrentWindow().close();
     } catch (err) {
@@ -102,7 +102,8 @@ export function CollageEditor({ docId, collage }: { docId: string; collage: Edit
         return;
       }
       if (locked) return;
-      if (ctrl && key === 'z') undo();
+      if (key === 'escape' && canReturn) void finish('cancelCollage');
+      else if (ctrl && key === 'z') undo();
       else if (ctrl && key === 's') void finish('save');
       else if (ctrl && key === 'p') void finish('pin');
       else if (ctrl && key === 'c') void finish('copy');
@@ -122,7 +123,15 @@ export function CollageEditor({ docId, collage }: { docId: string; collage: Edit
 
   return (
     <div className="ed-root">
-      <TitleBar title={t('editor.layout')} extra={<span className="ed-layout__size cn-numeric">{bounds.width} × {bounds.height}</span>} />
+      <TitleBar
+        title={t('editor.layout')}
+        leading={canReturn && (
+          <Tooltip content={t('editor.backToImage')} shortcut="Esc">
+            <IconButton icon={ArrowLeft} label={t('editor.backToImage')} disabled={locked} onClick={() => void finish('cancelCollage')} />
+          </Tooltip>
+        )}
+        extra={<span className="ed-layout__size cn-numeric">{bounds.width} × {bounds.height}</span>}
+      />
       <div
         ref={board}
         className="ed-layout"

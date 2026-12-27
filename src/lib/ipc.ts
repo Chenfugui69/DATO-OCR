@@ -225,6 +225,7 @@ export const editor = {
     docId: string;
     action: EditorAction;
     annotationAt: [number, number] | null;
+    shotIds?: number[];
     placements?: { index: number; x: number; y: number }[];
   }, png: Uint8Array) =>
     callRaw<void>('editor_finish', meta, png),

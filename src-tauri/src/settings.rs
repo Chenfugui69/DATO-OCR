@@ -454,7 +454,7 @@ pub struct AppearanceSettings {
 
 /// 软件图标的几款配色。default = 跟着安装包里的默认图标走（以后换了默认款也跟着换），其余是指定某一款
 pub const APP_ICONS: [&str; 9] = [
-    "default", "blue", "black", "white", "yellow", "orange", "pink", "purple", "wine",
+    "default", "blue", "black", "white", "classic", "orange", "pink", "gray", "wine",
 ];
 
 impl Default for AppearanceSettings {
@@ -1982,7 +1982,12 @@ impl Settings {
         self.record.sanitize();
         self.codes.sanitize();
         self.general.scroll_speed = self.general.scroll_speed.clamp(50, 200);
-        if !APP_ICONS.contains(&self.appearance.app_icon.as_str()) {
+        // 升级和导入旧设置时，换成沿用原资源号的图标。
+        if self.appearance.app_icon == "yellow" {
+            self.appearance.app_icon = "classic".into();
+        } else if self.appearance.app_icon == "purple" {
+            self.appearance.app_icon = "gray".into();
+        } else if !APP_ICONS.contains(&self.appearance.app_icon.as_str()) {
             self.appearance.app_icon = "default".into();
         }
         // 手改出极大的天数时，自动清理里 `现在 - 天数` 会越界；十年足够当"很久以前"
@@ -2869,6 +2874,17 @@ mod tests {
         assert_eq!(s.appearance.theme, "dark");
         assert_eq!((s.ai.panel.width, s.ai.panel.height), (700, 800));
         assert!(!s.general.close_to_tray);
+    }
+
+    #[test]
+    fn old_app_icons_migrate_to_their_replacements() {
+        for (old, new) in [("yellow", "classic"), ("purple", "gray")] {
+            let saved = serde_json::json!({"appearance":{"appIcon":old,"theme":"dark"}});
+            let settings = serde_json::from_value::<Settings>(saved).unwrap().sanitized();
+            assert_eq!(settings.appearance.app_icon, new);
+            assert_eq!(settings.appearance.theme, "dark");
+            assert_eq!(settings.sanitized().appearance.app_icon, new);
+        }
     }
 
     /// 用户清掉的录制快捷键（空串）不能又被补上默认值

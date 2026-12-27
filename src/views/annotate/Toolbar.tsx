@@ -313,6 +313,7 @@ export interface ToolbarProps {
   chatHint?: boolean;
   /** 能对现在这个选区起作用的全局快捷键（显示用的写法）。没有的就不写，别提示一个按了没反应的键 */
   hotkeys?: Partial<Record<ActionId, string>>;
+  actionLabels?: Partial<Record<ActionId, string>>;
   /** 设置里藏起来的按钮 */
   hidden?: string[];
   /** 按钮组（顺序里写作 `group:组名`） */
@@ -378,6 +379,7 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
     redacting,
     chatHint,
     hotkeys,
+    actionLabels,
     hidden,
     groups,
     openGroup,
@@ -497,7 +499,7 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
               <ToolButton
                 key={id}
                 icon={ACTION_ICONS[id]}
-                label={t(`actions.${id}`)}
+                label={actionLabels?.[id] ?? t(`actions.${id}`)}
                 shortcut={hotkeys?.[id] || ACTION_KEYS[id]}
                 active={activeAction === id || undefined}
                 primary={id === 'done'}
@@ -548,6 +550,7 @@ export const GroupBar = forwardRef<
     tool: Tool | null;
     hidden?: string[];
     disabledActions?: Partial<Record<ActionId, boolean>>;
+    actionLabels?: Partial<Record<ActionId, string>>;
     disabledTools?: Partial<Record<Tool, boolean>>;
     /** 见 ToolbarProps.activeAction */
     activeAction?: ActionId | null;
@@ -560,7 +563,7 @@ export const GroupBar = forwardRef<
     onClose: () => void;
     style?: React.CSSProperties;
   }
->(function GroupBar({ group, tool, hidden, disabledActions, disabledTools, activeAction, redacting, hints, onTool, onAction, onClose, style }, ref) {
+>(function GroupBar({ group, tool, hidden, disabledActions, actionLabels, disabledTools, activeAction, redacting, hints, onTool, onAction, onClose, style }, ref) {
   const { t } = useTranslation();
   return (
     <div ref={ref} className="an-groupbar cn-glass" style={style} onPointerDown={(e) => e.stopPropagation()}>
@@ -570,7 +573,7 @@ export const GroupBar = forwardRef<
           const isTool = (TOOLS as string[]).includes(id);
           const busy = redacting && id === 'mosaic';
           const I = itemIcon(id);
-          const label = isTool ? t(`tools.${id}`) : t(`actions.${id}`);
+          const label = isTool ? t(`tools.${id}`) : (actionLabels?.[id as ActionId] ?? t(`actions.${id}`));
           const disabled = isTool ? disabledTools?.[id as Tool] : disabledActions?.[id as ActionId];
           return (
             <button

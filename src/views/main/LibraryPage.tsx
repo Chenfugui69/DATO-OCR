@@ -1,13 +1,14 @@
 // 截图库：每次截图都会存一份，按天分组浏览；双击用编辑器打开。
-// 顶上一行是筛选、搜索、新截图；页面标题就是日期，一张都没有时才写"截图库"三个字。
+// 顶栏可以切到多选，按日期和当前筛选结果批量处理已加载的截图。
 
-import { CloudUpload, Copy, Crop, Download, FolderOpen, Images, PenLine, Pin, ScanText, Star, Trash2 } from 'lucide-react';
-import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import './librarySelection.css';
+import { CloudUpload, Copy, Crop, Download, FolderOpen, Images, ListChecks, PenLine, Pin, ScanText, Star, Trash2 } from 'lucide-react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { dayLabel, formatBytes, formatDateTime } from '@/lib/format';
 import { capture, editor, library, upload } from '@/lib/ipc';
-import { accelLabel, assetUrl, modKey } from '@/lib/platform';
+import { accelLabel, assetUrl, isMac, modKey } from '@/lib/platform';
 import { useShots } from '@/lib/queries';
 import { useSettings } from '@/lib/settings';
 import type { Shot } from '@/lib/types';
@@ -15,10 +16,11 @@ import { Button, EmptyState, Spinner } from '@/ui/controls';
 import { ContextMenu, confirmDialog, notify, Tooltip } from '@/ui/overlays';
 import { pickOrder } from '@/views/clipboard-panel/pickOrder';
 import { useCardDrag, useKeyHeld, useMultiPick } from '@/views/clipboard-panel/cardGestures';
-import { ghostItem, PickBar, PickCheck, usePickKeys } from '@/views/clipboard-panel/PickBar';
+import { ghostItem, PickCheck } from '@/views/clipboard-panel/PickBar';
 
 import { PageSearch } from './PageSearch';
 import { BarTitle } from './PageTitle';
+import { extendSelection, shotShortcut } from './librarySelection';
 import { useHeadEdge, useTopOnChange } from './useHeadEdge';
 
 type Filter = 'all' | 'favorite' | 'longshot' | 'gif';
@@ -92,20 +94,37 @@ export function LibraryPage() {
     return () => window.clearTimeout(id);
   }, [intro, hasShots]);
 
-  // 多选（按住 Ctrl 点选 / 框选）、复制、拖出窗口粘贴，和剪贴板一样（见 cardGestures）
-  const { picked, toggle: togglePick, clear: clearPicks } = useMultiPick(bodyRef, true);
+  // 切换筛选时，旧结果会暂时留在屏幕上。不能把它们当作新筛选下的截图来删。
+  const [manualPick, setManualPick] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const deleteLock = useRef(false);
+  const ready = !deleting && !query.isPlaceholderData && keyword.trim() === debounced;
+  const { picked, setPicked, toggle, clear: clearPicks } = useMultiPick(bodyRef, ready);
   const ctrlHeld = useKeyHeld('Control');
-  const pickMode = ctrlHeld || picked.size > 0;
-  useEffect(() => clearPicks(), [filter, debounced, clearPicks]);
-  const pickRanks = useMemo(() => pickOrder(picked, shots), [picked, shots]);
-  const pickedInOrder = () => [...pickRanks.keys()];
+  const ids = useMemo(() => [...pickOrder(picked, shots).keys()], [picked, shots]);
+  const picking = manualPick || ids.length > 0;
+  const allLoaded = hasShots && ids.length === shots.length;
+  const exitPick = useCallback(() => {
+    clearPicks();
+    setSelected(null);
+    setManualPick(false);
+  }, [clearPicks]);
+  useEffect(() => exitPick(), [filter, keyword, exitPick]);
+  const selectAll = () => {
+    setManualPick(true);
+    setPicked(extendSelection(shots, ids));
+  };
+  const togglePick = (id: number, shift: boolean) => {
+    if (!ready) return;
+    setManualPick(true);
+    if (shift) setPicked(extendSelection(shots, ids, { from: picking ? ids.at(-1) ?? null : selected, to: id }));
+    else toggle(id);
+  };
   const copyPicked = () => {
-    const ids = pickedInOrder();
     if (ids.length) run(library.copyMany(ids).then(() => notify.success(t('clip.copiedMany', { count: ids.length }))));
   };
-  usePickKeys(picked.size, copyPicked, clearPicks);
   const { dragging, onPointerDown } = useCardDrag({
-    idsFor: (id) => (picked.has(id) ? pickedInOrder() : [id]),
+    idsFor: (id) => (picked.has(id) ? ids : [id]),
     itemsFor: (ids) =>
       ids
         .map((id) => shots.find((s) => s.id === id))
@@ -117,23 +136,65 @@ export function LibraryPage() {
   });
   const draggingIds = new Set(dragging ?? []);
 
-  const remove = async (shot: Shot) => {
-    if (await confirmDialog({ title: t('library.deleteTitle'), body: t('library.deleteBody'), confirmLabel: t('common.delete'), danger: true })) {
-      run(library.remove([shot.id]));
+  // 对话框、操作和反馈都用同一批 ID。确认中途即使新截图入库，也不会扩大删除范围。
+  const remove = async (single?: number) => {
+    const targets = single === undefined ? ids : [single];
+    if (deleteLock.current || !ready || !targets.length) return;
+    deleteLock.current = true;
+    try {
+      const count = targets.length;
+      const chosen = new Set(targets);
+      const favorites = shots.filter((s) => s.favorite && chosen.has(s.id)).length;
+      const confirmed = await confirmDialog({
+        title: count === 1 ? t('library.deleteTitle') : t('library.deleteManyTitle', { count }),
+        body: (favorites ? t('library.includingFavorites', { count: favorites }) + ' ' : '') + t('library.deleteBody'),
+        confirmLabel: t('common.delete'),
+        danger: true,
+      });
+      if (!confirmed) return;
+      setDeleting(true);
+      await library.remove(targets);
+      if (single === undefined) exitPick();
+      else setSelected((id) => (id !== null && chosen.has(id) ? null : id));
+      if (count > 1) notify.success(t('library.deletedMany'));
+    } catch (error) {
+      notify.error(error);
+    } finally {
+      deleteLock.current = false;
+      setDeleting(false);
     }
   };
 
+  useEffect(() => {
+    if (!ready || dragging) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || deleteLock.current || document.activeElement?.closest('input, textarea, select, [contenteditable]')) return;
+      const action = shotShortcut(e, isMac, picking, ids.length);
+      if (!action || document.querySelector('[role="dialog"], [role="menu"], [role="alertdialog"]')) return;
+      if (action === 'selectAll' && !hasShots) return;
+      if (action === 'copy' && window.getSelection()?.toString()) return;
+      e.preventDefault();
+      if (action === 'selectAll') selectAll();
+      if (action === 'copy') copyPicked();
+      if (action === 'cancel') exitPick();
+      if (action === 'delete') void remove();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
   // 卡片的回调都走这个不变的对象（里面转给每次渲染的最新版本），卡片才能 memo：
   // 鼠标移到一张 GIF 上、选中一张、按住 Ctrl 时，只有变了的那几张重新渲染，不是整页
-  const latest = useRef({ run, remove, setSelected, setPlaying, togglePick, onPointerDown });
-  latest.current = { run, remove, setSelected, setPlaying, togglePick, onPointerDown };
+  const latest = useRef({ run, remove, setSelected, setPlaying, togglePick, onPointerDown, copyPicked });
+  latest.current = { run, remove, setSelected, setPlaying, togglePick, onPointerDown, copyPicked };
   const actions = useMemo<ShotActions>(
     () => ({
       run: (p) => latest.current.run(p),
-      remove: (shot) => void latest.current.remove(shot),
+      remove: (id) => void latest.current.remove(id),
+      copyPicked: () => latest.current.copyPicked(),
       select: (id) => latest.current.setSelected(id),
       hover: (id, inside) => latest.current.setPlaying((p) => (inside ? id : p === id ? null : p)),
-      togglePick: (id) => latest.current.togglePick(id),
+      togglePick: (id, shift) => latest.current.togglePick(id, shift),
       pointerDown: (e, id) => latest.current.onPointerDown(e, id),
     }),
     [],
@@ -141,26 +202,54 @@ export function LibraryPage() {
 
   return (
     <section ref={pageRef} className="page page--under" aria-label={t('nav.library')}>
-      <div ref={barRef} className="lib-bar lib-bar--below edge-glass" data-tauri-drag-region>
-        {picked.size > 0 ? (
-          <PickBar count={picked.size} onCopy={copyPicked} onClear={clearPicks} />
+      <div ref={barRef} className="lib-bar lib-bar--below edge-glass library-tools" data-picking={picking} data-tauri-drag-region>
+        {picking ? (
+          <>
+            <span className="library-tools__count cn-numeric" role="status">{t('clip.pickedCount', { count: ids.length })}</span>
+            <Button
+              variant="ghost"
+              disabled={!ready || !hasShots}
+              onClick={() => {
+                if (!allLoaded) selectAll();
+                else {
+                  setManualPick(true);
+                  clearPicks();
+                }
+              }}
+            >
+              {allLoaded ? t('library.deselect') : query.hasNextPage ? t('library.selectLoaded') : t('library.selectAll')}
+            </Button>
+            <span className="page__spacer" data-tauri-drag-region />
+            <Button variant="ghost" icon={Copy} disabled={!ready || !ids.length} onClick={copyPicked}>
+              {t('library.copy')}
+            </Button>
+            <Button variant="danger" icon={Trash2} loading={deleting} disabled={!ready || !ids.length} onClick={() => void remove()}>
+              {t('common.delete')}
+            </Button>
+            <Button variant="ghost" disabled={deleting} onClick={exitPick}>{t('common.cancel')}</Button>
+          </>
         ) : (
-          <div className="chips">
-            {(['all', 'favorite', 'longshot', 'gif'] as Filter[]).map((f) => (
-              <button key={f} type="button" className="chip" data-active={filter === f} aria-pressed={filter === f} onClick={() => setFilter(f)}>
-                {t(`library.filter.${f}`)}
-              </button>
-            ))}
-          </div>
+          <>
+            <div className="chips">
+              {(['all', 'favorite', 'longshot', 'gif'] as Filter[]).map((f) => (
+                <button key={f} type="button" className="chip" data-active={filter === f} aria-pressed={filter === f} onClick={() => setFilter(f)}>
+                  {t(`library.filter.${f}`)}
+                </button>
+              ))}
+            </div>
+            <span className="page__spacer" data-tauri-drag-region />
+            <PageSearch value={keyword} onChange={setKeyword} placeholder={t('library.search')} />
+            <Button variant="ghost" icon={ListChecks} disabled={!hasShots || !ready} onClick={() => setManualPick(true)}>
+              {t('library.multiSelect')}
+            </Button>
+            <Button variant="primary" icon={Crop} onClick={() => run(capture.start('normal'))}>
+              {t('library.new')}
+            </Button>
+          </>
         )}
-        <span className="page__spacer" data-tauri-drag-region />
-        <PageSearch value={keyword} onChange={setKeyword} placeholder={t('library.search')} />
-        <Button variant="primary" icon={Crop} onClick={() => run(capture.start('normal'))}>
-          {t('library.new')}
-        </Button>
         <CurrentDay scroller={bodyRef} head={barRef} groups={groups} counts={counts} />
       </div>
-      <div ref={bodyRef} className="page__body page__body--pickable" data-intro={intro} onClick={() => setSelected(null)}>
+      <div ref={bodyRef} className="page__body page__body--pickable" data-intro={intro} aria-busy={deleting} onClick={() => setSelected(null)}>
         {query.isLoading ? (
           <div className="load-more">
             <Spinner size={20} />
@@ -191,10 +280,11 @@ export function LibraryPage() {
                     key={s.id}
                     shot={s}
                     index={i}
-                    selected={selected === s.id}
+                    selected={!picking && selected === s.id}
                     picked={picked.has(s.id)}
                     dragging={draggingIds.has(s.id)}
-                    pickMode={pickMode}
+                    picking={picking}
+                    showCheck={picking || (ctrlHeld && ready)}
                     playing={playing === s.id}
                     actions={actions}
                   />
@@ -275,11 +365,12 @@ function CurrentDay({
 /** 卡片回调（不变的一个对象，见 LibraryPage 里的 actions） */
 type ShotActions = {
   run: (p: Promise<unknown>) => void;
-  remove: (shot: Shot) => void;
+  remove: (single?: number) => void;
+  copyPicked: () => void;
   select: (id: number) => void;
   /** 鼠标进 / 出一张 GIF：进来就播它，出去时还是它就停 */
   hover: (id: number, inside: boolean) => void;
-  togglePick: (id: number) => void;
+  togglePick: (id: number, shift: boolean) => void;
   pointerDown: (e: React.PointerEvent<HTMLElement>, id: number) => void;
 };
 
@@ -289,7 +380,8 @@ const ShotCard = memo(function ShotCard({
   selected,
   picked,
   dragging,
-  pickMode,
+  picking,
+  showCheck,
   playing,
   actions,
 }: {
@@ -298,7 +390,8 @@ const ShotCard = memo(function ShotCard({
   selected: boolean;
   picked: boolean;
   dragging: boolean;
-  pickMode: boolean;
+  picking: boolean;
+  showCheck: boolean;
   /** 鼠标停在上面、正在播放的 GIF */
   playing: boolean;
   actions: ShotActions;
@@ -307,7 +400,9 @@ const ShotCard = memo(function ShotCard({
   // GIF 是动图：不能进编辑器、不能另存成图片；复制是按文件复制，贴图、识字用第一帧
   const menu = [
     ...(s.kind === 'gif' ? [] : [{ label: t('library.edit'), icon: PenLine, onSelect: () => actions.run(editor.openShot(s.id)) }]),
-    { label: t('library.copy'), icon: Copy, onSelect: () => actions.run(library.copy(s.id)) },
+    picked
+      ? { label: t('library.copySelected'), icon: Copy, onSelect: actions.copyPicked }
+      : { label: t('library.copy'), icon: Copy, onSelect: () => actions.run(library.copy(s.id)) },
     { label: t('library.pin'), icon: Pin, onSelect: () => actions.run(library.pin(s.id)) },
     { label: t('library.ocr'), icon: ScanText, onSelect: () => actions.run(library.ocr(s.id)) },
     { separator: true },
@@ -324,7 +419,7 @@ const ShotCard = memo(function ShotCard({
     { label: t('library.reveal'), icon: FolderOpen, onSelect: () => actions.run(library.reveal(s.id)) },
     { label: s.favorite ? t('library.unfavorite') : t('library.favorite'), icon: Star, onSelect: () => actions.run(library.setFavorite(s.id, !s.favorite)) },
     { separator: true },
-    { label: t('common.delete'), icon: Trash2, danger: true, onSelect: () => actions.remove(s) },
+    { label: picked ? t('library.deleteSelected') : t('common.delete'), icon: Trash2, danger: true, onSelect: () => actions.remove(picked ? undefined : s.id) },
   ];
 
   return (
@@ -338,15 +433,18 @@ const ShotCard = memo(function ShotCard({
         style={{ animationDelay: `${Math.min(index, 8) * 30}ms` }}
         onClick={(e) => {
           e.stopPropagation();
-          if (!modKey(e)) actions.select(s.id);
+          if (modKey(e)) return;
+          if (picking || e.shiftKey) {
+            if (e.detail < 2) actions.togglePick(s.id, e.shiftKey);
+          } else actions.select(s.id);
         }}
-        onDoubleClick={(e) => !modKey(e) && actions.run(s.kind === 'gif' ? library.reveal(s.id) : editor.openShot(s.id))}
+        onDoubleClick={(e) => !picking && !modKey(e) && !e.shiftKey && actions.run(s.kind === 'gif' ? library.reveal(s.id) : editor.openShot(s.id))}
         onPointerDown={(e) => actions.pointerDown(e, s.id)}
         onMouseEnter={s.kind === 'gif' ? () => actions.hover(s.id, true) : undefined}
         onMouseLeave={s.kind === 'gif' ? () => actions.hover(s.id, false) : undefined}
         title={`${formatDateTime(s.createdAt)} · ${s.width}×${s.height} · ${formatBytes(s.sizeBytes)}`}
       >
-        {pickMode && <PickCheck checked={picked} onToggle={() => actions.togglePick(s.id)} />}
+        {showCheck && <PickCheck checked={picked} onToggle={() => actions.togglePick(s.id, false)} />}
         <div className="shot__thumb">
           {/* GIF 平时是第一帧的缩略图，鼠标移上去才播（一页动图一起播太吵，也费电） */}
           <img src={assetUrl(playing ? s.filePath : (s.thumbPath ?? s.filePath))} alt="" loading="lazy" decoding="async" draggable={false} />

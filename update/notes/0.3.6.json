@@ -1,0 +1,52 @@
+{
+  "added": [
+    "图片编辑时，鼠标移到右上角的缩放比例即可点按加减号。点击「拼图」或按 B，从截图库再选最多 9 张静态图片，按点选顺序排版。按 Esc 可返回原图继续编辑。",
+    "截图库新增「多选」，可按住 Shift 连选、全选已加载的截图并批量删除。删除前会提示选中和已收藏的张数。",
+    "自动打码提供低、中、高三档，可以分别设置头像、昵称、会话列表摘要、聊天正文、网址和密钥等内容是否打码。",
+    "拼图完成后可以继续调整每张图的位置和间距，再复制或保存。",
+    "剪贴板用 Ctrl 或 Mac 上的 ⌘ 加数字键 1 至 9 多选，单按数字键仍可直接粘贴。只接收一张图片的应用可以改用逐张粘贴。"
+  ],
+  "improved": [
+    "软件图标默认改为「墨黑」。恢复了 0.3.5 的「原版」，白底可选蓝色点线的「纸白」或灰色点线的「浅灰」。原先的「明黄」「紫罗兰」会分别切换为「原版」「浅灰」。",
+    "滚动截图库时，顶栏下沿与缩略图之间的过渡更柔和。",
+    "Windows 安装版和开发版主程序统一为 DATO OCR.exe。升级时沿用原数据目录，并更新原安装目录对应的快捷方式和自启动路径。外部工具中手动配置的 chenocr.exe 路径需要改为 DATO OCR.exe。",
+    "Windows 窗口和任务栏图标保留底色和边框，优化了小尺寸下的点线间距。右下角的托盘图标只保留点线，并随系统深浅色变化。",
+    "微信复制的图片更容易显示预览，过长的随机文件名会简化显示，原文件名保持不变。",
+    "录屏默认画质调为 70，默认时长上限调为 60 分钟。",
+    "免费翻译失败时提供更具体的原因和重试提示。"
+  ],
+  "fixed": [
+    "修复截图后立即按 Ctrl+V 有时无法粘贴图片，以及划词翻译恢复旧内容时可能覆盖新截图的问题。",
+    "Windows 下，修复 UU 远程回传同一张截图后，切换窗口无法继续粘贴图片的问题，同时保留文件粘贴功能。",
+    "修复关闭聊天正文打码后，部分头像、昵称和会话摘要也无法识别的问题。",
+    "修复剪贴板多选粘贴顺序和勾选顺序不一致、添加分组弹窗被遮挡的问题。",
+    "修复截图工具条排序和半透明、磨砂玻璃样式未按设置生效的问题。",
+    "修复完全离线模式下部分功能仍会发起网络请求的问题。"
+  ],
+  "en": {
+    "added": [
+      "Hover over the zoom percentage in the image editor to zoom in or out. Choose Collage or press B to add up to nine still images from the library in selection order. Press Esc to return to your original edits.",
+      "Use Select in the screenshot library to select a range with Shift, select all loaded screenshots, or delete several at once. The confirmation shows how many are selected and how many are favorites.",
+      "Customize three automatic redaction levels. Choose whether to hide avatars, names, conversation previews, message text, URLs, keys and more.",
+      "Rearrange individual images and adjust spacing after creating a collage, before copying or saving it.",
+      "Select multiple clipboard cards with Ctrl or ⌘ on Mac plus 1–9. A number key alone still pastes directly. You can paste images one at a time in apps that accept only one image."
+    ],
+    "improved": [
+      "Ink is now the default app icon. The original 0.3.5 icon returns. For a white background, choose Paper for blue details or Light Gray for gray details. Sunflower and Violet switch to Original and Light Gray respectively.",
+      "The screenshot library header fades more gradually over thumbnails as you scroll.",
+      "The installed and development versions on Windows now run as DATO OCR.exe. The upgrade keeps the same data directory and updates shortcuts and startup paths for that installation. Change any references to chenocr.exe in third-party tools to DATO OCR.exe.",
+      "Window and taskbar icons on Windows keep their fill and border, with clearer spacing at small sizes. The system tray shows only the mark, adapted to light and dark themes.",
+      "More pictures copied from WeChat show previews. Long generated names are shortened on screen without renaming the original files.",
+      "Screen recording now defaults to quality 70 and a 60-minute time limit.",
+      "Free translation services show clearer error messages and retry guidance."
+    ],
+    "fixed": [
+      "Pasting immediately after a screenshot could fail, and a pending selection translation could restore older clipboard contents over the new screenshot.",
+      "On Windows, you can keep pasting a screenshot across windows when UU Remote sends it back as a file. You can still paste it as a file, too.",
+      "Turning off message redaction could prevent some avatars, names and conversation previews from being detected.",
+      "Clipboard items could paste out of selection order, and the new group dialog could be clipped.",
+      "The screenshot toolbar could ignore the saved tool order, transparency or frosted glass setting.",
+      "Some features could still make network requests in fully offline mode."
+    ]
+  }
+}

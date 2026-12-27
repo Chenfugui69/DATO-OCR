@@ -1,56 +1,63 @@
 {
-  "default": "blue",
+  "default": "black",
+  "displayOrder": ["black", "classic", "white", "gray", "blue", "orange", "pink", "wine"],
+  "dotOpacity": [0.38, 0.58, 0.78],
+  "smallDotOpacity": [0.56, 0.72, 0.88],
   "variants": [
     {
       "id": "blue",
-      "plate": ["#3C9BFF", "#0B5CFF", "#1238EE"],
-      "glow": { "color": "#38D6FF", "opacity": 0.7 },
-      "dots": ["#8FF3FF", "#35D0FF"],
-      "line": "#FFFFFF"
+      "plate": ["#0094F9", "#0089F5", "#007AF2", "#0A6DED", "#1A64EB"],
+      "vertical": true,
+      "mark": ["#E5F9FF", "#FFFFFF"],
+      "trayLight": ["#0081E3", "#1A5BD6"],
+      "trayDark": ["#52BCFF", "#8EBBFF"]
     },
     {
       "id": "black",
-      "plate": ["#1C1C1E", "#0A0A0B"],
-      "dots": ["#FFFFFF", "#FFFFFF"],
-      "line": "#FFFFFF",
-      "edge": { "color": "#FFFFFF", "opacity": 0.24 }
+      "plate": ["#363B47", "#1D2028", "#090A0E"],
+      "mark": ["#BFD8F2", "#FFFFFF"],
+      "trayLight": ["#515C70", "#0B0C11"],
+      "edge": { "color": "#FFFFFF", "opacity": 0.2 }
     },
     {
       "id": "white",
-      "plate": ["#FFFFFF", "#F4F4F5"],
-      "dots": ["#0B5CFF", "#0B5CFF"],
-      "line": "#111113",
-      "edge": { "color": "#000000", "opacity": 0.14 }
+      "plate": ["#FFFFFF", "#F8FAFE", "#DBE6F5"],
+      "mark": ["#48A9FA", "#1A6DE6"],
+      "trayLight": ["#288BDE", "#1766D3"],
+      "trayDark": ["#78C7FF", "#FFFFFF"],
+      "edge": { "color": "#132B4A", "opacity": 0.16 }
     },
     {
-      "id": "yellow",
-      "plate": ["#FFDB1F", "#FFCE00"],
-      "dots": ["#FF6F00", "#FF6F00"],
-      "line": "#16140C"
+      "id": "classic",
+      "plate": ["#2A2D36", "#0C0D10"],
+      "mark": ["#E9FF5A", "#2DF5B0"],
+      "trayLight": ["#506800", "#007452"]
     },
     {
       "id": "orange",
-      "plate": ["#FF7A1A", "#FF6A00"],
-      "dots": ["#FFDDB0", "#FFDDB0"],
-      "line": "#FFFFFF"
+      "plate": ["#F8842F", "#D94E0C", "#8E2409"],
+      "mark": ["#FFFF91", "#FFF2CB"],
+      "trayLight": ["#C25405", "#A73507"]
     },
     {
       "id": "pink",
-      "plate": ["#FF3B78", "#F7276A"],
-      "dots": ["#FFC4D8", "#FFC4D8"],
-      "line": "#FFFFFF"
+      "plate": ["#F4578B", "#C71C5B", "#820D3C"],
+      "mark": ["#FFDECE", "#FFF1FF"],
+      "trayLight": ["#D82B71", "#9F104E"]
     },
     {
-      "id": "purple",
-      "plate": ["#7648FF", "#6936F5"],
-      "dots": ["#D3C2FF", "#D3C2FF"],
-      "line": "#FFFFFF"
+      "id": "gray",
+      "plate": ["#FFFFFF", "#F4F5F7", "#DDE0E5"],
+      "mark": ["#858E9C", "#353C48"],
+      "trayLight": ["#747D88", "#363F4D"],
+      "trayDark": ["#BBC1CB", "#F6F7FA"],
+      "edge": { "color": "#2D3743", "opacity": 0.16 }
     },
     {
       "id": "wine",
-      "plate": ["#970F37", "#820A2D"],
-      "dots": ["#FF94A9", "#FF94A9"],
-      "line": "#FFFFFF"
+      "plate": ["#A12E52", "#70132F", "#370D20"],
+      "mark": ["#FFB59F", "#FFE7AC"],
+      "trayLight": ["#AD3554", "#64172C"]
     }
   ]
 }

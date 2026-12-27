@@ -6,7 +6,7 @@
 //!   代价是退出以后、在访达里看到的还是默认那款。菜单栏图标是单色的，不跟着换
 //! - Windows：窗口、任务栏、托盘，和指向本程序的快捷方式
 //!
-//! 完整图标由 `scripts/make-icons.mjs` 生成，Windows 任务栏透明图形见 `scripts/make-taskbar-icons.mjs`。
+//! 安装包图标由 `scripts/make-icons.mjs` 生成，Windows 窗口和托盘图标见 `scripts/make-taskbar-icons.mjs`。
 
 use tauri::{AppHandle, WebviewWindow};
 
@@ -15,7 +15,7 @@ use crate::state::state;
 use crate::{platform, tray};
 
 /// 安装包、exe 自己的图标是哪一款（和 variants.json 的 default 一致）
-pub(crate) const DEFAULT: &str = "blue";
+pub(crate) const DEFAULT: &str = "black";
 
 /// 设置里的值 → 要换成第几款；用安装包里那款就是 None
 fn pick(setting: &str) -> Option<usize> {
@@ -37,7 +37,7 @@ pub fn apply(app: &AppHandle) {
     tray::icon_changed(app);
 }
 
-/// Windows 默认款的任务栏图标也需要去掉底板。托盘图标创建时已经按系统主题选好了。
+/// Windows 默认款也要为任务栏设置专用图标。托盘图标创建时已经按系统主题选好了。
 pub fn start(app: &AppHandle) {
     if let Some(variant) = chosen(app) {
         platform::brand_icon::apply(app, Some(variant));
@@ -64,10 +64,14 @@ mod tests {
     fn unknown_and_default_use_the_bundled_icon() {
         assert_eq!(pick("default"), None);
         assert_eq!(pick(DEFAULT), None);
+        assert_eq!(pick("black"), None);
+        assert_eq!(pick("blue"), Some(0));
         assert_eq!(pick("没有这款"), None);
+        assert_eq!(pick("classic"), Some(3));
         assert_eq!(pick("pink"), Some(5));
+        assert_eq!(pick("gray"), Some(6));
         assert_eq!(pick("wine"), Some(7));
-        // 撤掉的款回到默认
+        // 没有迁移规则的旧款回到默认
         assert_eq!(pick("teal"), None);
     }
 
@@ -106,12 +110,14 @@ mod tests {
     }
 
     #[test]
-    fn taskbar_marks_are_transparent_at_each_native_size() {
+    fn window_has_a_plate_and_tray_has_clear_gaps_at_each_native_size() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("icons/taskbar");
-        let sizes = [16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128, 256];
+        let tray_sizes = [16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128, 256];
+        let window_sizes = [16, 20, 24, 28, 30, 32, 36, 40, 42, 48, 56, 64, 80, 96, 128, 256];
         for id in VARIANTS {
-            for theme in ["light", "dark"] {
-                let name = format!("{id}-{theme}.ico");
+            for kind in ["window", "light", "dark"] {
+                let sizes: &[u32] = if kind == "window" { &window_sizes } else { &tray_sizes };
+                let name = format!("{id}-{kind}.ico");
                 let ico = std::fs::read(dir.join(&name)).unwrap();
                 assert_eq!(&ico[..4], [0, 0, 1, 0], "{name}");
                 assert_eq!(usize::from(u16::from_le_bytes([ico[4], ico[5]])), sizes.len());
@@ -122,6 +128,16 @@ mod tests {
                     let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
                     let frame = image::load_from_memory(&ico[offset..offset + len]).unwrap().to_rgba8();
                     assert_eq!(frame.dimensions(), (side, side));
+                    if kind == "window" {
+                        // 圆角之外留空，三行之间和靠近外框的位置都有填充。
+                        assert_eq!(frame[(0, 0)][3], 0, "{name} {side}px");
+                        assert!((side / 8..7 * side / 8).all(|y| frame[(side / 2, y)][3] > 245), "{name} {side}px");
+                        if side >= 48 {
+                            let edge = frame[(side / 24 - 1, side / 2)];
+                            assert_ne!(edge, frame[(side / 8, side / 2)], "{name} {side}px");
+                        }
+                        continue;
+                    }
                     // 三行间的空白也应完全透明，不能只去掉圆角外的背景。
                     for y in [0, 3 * side / 8, 5 * side / 8, side - 1] {
                         assert!((0..side).all(|x| frame[(x, y)][3] < 16), "{name} {side}px y={y}");

@@ -15,7 +15,7 @@ use tauri::{AppHandle, Emitter};
 use crate::error::{AppError, AppResult};
 use crate::events;
 use crate::state::state;
-use crate::storage::{now_ms, ocr, screenshots};
+use crate::storage::{now_ms, ocr};
 
 /// ai = AI 对话历史（连同里面存下来的图）。它另有自己的保留天数（设置 → AI），定时清理里单独按那个删
 pub const TARGETS: &[&str] = &["clipboard", "screenshots", "ocr", "ai", "logs"];
@@ -126,27 +126,7 @@ fn clean_screenshots(app: &AppHandle, cutoff: i64) -> AppResult<usize> {
         "SELECT id FROM screenshots WHERE favorite = 0 AND note IS NULL AND created_at < ?1",
         cutoff,
     )?;
-    delete_screenshots(app, &ids)
-}
-
-/// 删截图库记录连同图片、缩略图
-fn delete_screenshots(app: &AppHandle, ids: &[i64]) -> AppResult<usize> {
-    if ids.is_empty() {
-        return Ok(0);
-    }
-    let st = state(app);
-    let files = st.db.with(|c| {
-        let mut files = Vec::new();
-        for id in ids {
-            files.extend(screenshots::delete(c, *id)?);
-        }
-        Ok(files)
-    })?;
-    for f in files {
-        let _ = std::fs::remove_file(st.paths.abs(&f));
-    }
-    let _ = app.emit(events::LIBRARY_CHANGED, ());
-    Ok(ids.len())
+    crate::library::delete(app, &ids)
 }
 
 fn clean_ocr(app: &AppHandle, cutoff: i64) -> AppResult<usize> {
@@ -390,7 +370,7 @@ fn enforce_cap(app: &AppHandle, max_total_gb: u32) -> AppResult<()> {
     if !clip.is_empty() {
         crate::clipboard::delete(app, &clip)?;
     }
-    delete_screenshots(app, &shots)?;
+    crate::library::delete(app, &shots)?;
     delete_ocr(app, &ocrs)?;
     let _ = state(app).db.with(|c| {
         c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;

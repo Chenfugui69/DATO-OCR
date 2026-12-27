@@ -1,0 +1,30 @@
+/* 多选取代日常工具，宽度不够时允许换行。useHeadEdge 会按实际高度为列表留空。 */
+.lib-bar.library-tools[data-picking='true'] {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.library-tools__count {
+  white-space: nowrap;
+  font: var(--cn-text-body);
+  font-weight: 600;
+}
+.lib-bar.library-tools .cn-btn--ghost {
+  margin-left: 0;
+  padding-inline: 10px;
+}
+.lib-bar.library-tools .lib-bar__search {
+  flex: 1000 1 140px;
+  max-width: 240px;
+}
+@media (max-width: 979px) {
+  .lib-bar.library-tools {
+    gap: 4px;
+  }
+  .lib-bar.library-tools .cn-btn {
+    margin-left: 0;
+    padding-inline: 8px;
+  }
+}
+.library-tools + .page__body[aria-busy='true'] .shot {
+  pointer-events: none;
+}

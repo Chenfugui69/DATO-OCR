@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "mainBinaryName": "DATO OCR",
+  "build": {
+    "runner": {
+      "cmd": "cargo",
+      "args": ["--config", "target.'cfg(windows)'.runner = ['node', '../scripts/windows-dev-runner.mjs']"]
+    }
+  }
+}

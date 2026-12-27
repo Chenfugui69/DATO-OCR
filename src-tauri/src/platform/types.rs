@@ -170,7 +170,7 @@ pub enum ClipboardPayload {
     },
     Image {
         image: RgbaImage,
-        /// 有透明通道的图额外写一份 PNG 格式
+        /// 预先编码的 PNG，Windows 普通截图也提供；其他图片可以只给原始像素。
         png: Option<Vec<u8>>,
         /// 截图时屏幕的缩放（2 倍屏 = 2），不知道就是 1。macOS 上写成图的分辨率，粘贴出去大小才对
         scale: f64,

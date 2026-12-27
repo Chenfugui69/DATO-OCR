@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{AppError, AppResult};
+use crate::image_store::ImageStore;
 use crate::platform::{ClipboardPayload, MonitorInfo};
 use crate::state::state;
 use crate::totp::guard::{confirm_send, has_secret};
@@ -30,12 +31,22 @@ pub struct EditorDoc {
     pub screenshot_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collage: Option<Collage>,
+    /// 仅从标注进入排版时保留上一份文档，以便取消。页面只需要知道原文档 id。
+    #[serde(rename = "previousId", skip_serializing_if = "Option::is_none", serialize_with = "previous_id")]
+    previous: Option<Box<EditorDoc>>,
+    /// 取消排版要复用旧 id，但进入排版前发出的慢请求不能再生效。
+    #[serde(skip)]
+    revision: u64,
     /// 截图点「完成」过来的拼图，在结束排版（以及可选的后续标注）后再按截图设置复制、保存、入库。
     #[serde(skip)]
     capture: Option<CollageSource>,
     /// 截图时屏幕的缩放，复制、保存时写进图里（不知道就是 1）
     #[serde(skip)]
     pub scale: f64,
+}
+
+fn previous_id<S: serde::Serializer>(doc: &Option<Box<EditorDoc>>, serializer: S) -> Result<S::Ok, S::Error> {
+    doc.as_ref().map(|d| &d.id).serialize(serializer)
 }
 
 #[derive(Clone, Debug)]
@@ -79,8 +90,12 @@ pub fn rescue(app: &AppHandle) {
 
 /// 图片入库晚于打开窗口时（长截图：先让用户看到图，再慢慢编码入库），补上库记录 id。
 pub fn attach_screenshot(doc_id: &str, screenshot_id: i64) {
-    if let Some(doc) = CURRENT.lock().as_mut().filter(|d| d.id == doc_id) {
-        doc.screenshot_id = Some(screenshot_id);
+    if let Some(doc) = CURRENT.lock().as_mut() {
+        if doc.id == doc_id {
+            doc.screenshot_id = Some(screenshot_id);
+        } else if let Some(prev) = doc.previous.as_mut().filter(|d| d.id == doc_id) {
+            prev.screenshot_id = Some(screenshot_id);
+        }
     }
 }
 
@@ -134,6 +149,8 @@ fn document(width: u32, height: u32, scale: f64, screenshot_id: Option<i64>) -> 
         screenshot_id,
         scale,
         collage: None,
+        previous: None,
+        revision: 0,
         capture: None,
     }
 }
@@ -163,6 +180,9 @@ fn show(
 
     let ui_app = app.clone();
     app.run_on_main_thread(move || {
+        if CURRENT.lock().as_ref().is_none_or(|d| d.id != doc.id) {
+            return;
+        }
         let window = match ui_app.get_webview_window(WINDOW) {
             Some(w) => w,
             None => match crate::webview_env::check(
@@ -213,6 +233,9 @@ pub enum EditorAction {
     Ocr,
     Translate,
     Ai,
+    /// 当前图片与所选图库原图一起进入排版。取消则回到尚未合并的标注文档。
+    Collage,
+    CancelCollage,
     /// 在同一个编辑窗口里把拼图作为标注的底图。
     Annotate,
     /// 传到图床，链接写进剪贴板
@@ -228,6 +251,89 @@ pub struct EditorFinish {
     pub annotation_at: Option<(i32, i32)>,
     #[serde(default)]
     pub placements: Option<Vec<collage::Placement>>,
+    #[serde(default)]
+    pub shot_ids: Vec<i64>,
+}
+
+enum Transition {
+    Arrange(Collage),
+    Merge(RgbaImage),
+    Cancel,
+}
+
+/// 解码、合成全部在锁外完成。最后一步才检查文档、登记新图并通知原窗口。
+/// 通知失败只撤回本次新图，旧文档及其标注底图始终可用。
+fn transition(
+    current: &mut Option<EditorDoc>,
+    images: &ImageStore,
+    source: &EditorDoc,
+    ids: &[i64],
+    change: Transition,
+    publish: impl FnOnce(&EditorDoc) -> AppResult<()>,
+) -> AppResult<()> {
+    let closed = || AppError::msg("图片已关闭");
+    let doc = current.as_ref()
+        .filter(|d| d.id == source.id && d.revision == source.revision)
+        .ok_or_else(closed)?;
+    let next = match change {
+        Transition::Arrange(parts) => {
+            if doc.collage.is_some() || doc.previous.is_some() {
+                return Err(closed());
+            }
+            // 长截图可能刚完成入库，拿锁后再排除一次当前图。
+            collage::check_ids(ids, doc.screenshot_id)?;
+            let (w, h) = parts.size()?;
+            let mut next = document(w, h, doc.scale, None);
+            for piece in &parts.pieces {
+                images.put(piece.image_id.clone(), piece.image.clone());
+            }
+            next.collage = Some(parts);
+            next.previous = Some(Box::new(doc.clone()));
+            next
+        }
+        Transition::Merge(image) => {
+            if doc.collage.is_none() {
+                return Err(closed());
+            }
+            let mut next = document(image.width(), image.height(), doc.scale, None);
+            next.capture = doc.capture.clone();
+            images.put(next.image_id.clone(), Arc::new(image));
+            next
+        }
+        Transition::Cancel => {
+            let mut next = doc.previous.as_deref().cloned().ok_or_else(closed)?;
+            if images.get(&next.image_id).is_none() {
+                return Err(AppError::msg("图片已释放"));
+            }
+            next.revision += 1;
+            next
+        }
+    };
+    let returning = doc.previous.as_ref().is_some_and(|prev| prev.id == next.id);
+    if let Err(err) = publish(&next) {
+        if !returning {
+            remove_images(images, &next);
+        }
+        return Err(err);
+    }
+    if next.previous.is_none() {
+        remove_images(images, doc);
+        if let Some(prev) = doc.previous.as_ref().filter(|_| !returning) {
+            remove_images(images, prev);
+        }
+    }
+    *current = Some(next);
+    Ok(())
+}
+
+fn remove_images(images: &ImageStore, doc: &EditorDoc) {
+    if let Some(parts) = &doc.collage {
+        for p in &parts.pieces {
+            images.remove(&p.image_id);
+        }
+    } else {
+        images.remove(&doc.image_id);
+    }
 }
 
 pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> AppResult<()> {
@@ -235,7 +341,19 @@ pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> A
         .filter(|d| d.id == meta.doc_id)
         .ok_or_else(|| AppError::msg("图片已关闭"))?;
     let st = state(app);
+    let switch = |change| {
+        transition(&mut CURRENT.lock(), &st.images, &doc, &meta.shot_ids, change, |next| {
+            app.emit_to(WINDOW, events::EDITOR_OPEN, next)?;
+            Ok(())
+        })
+    };
+    if meta.action == EditorAction::CancelCollage {
+        return switch(Transition::Cancel);
+    }
     let mut image = if let Some(parts) = &doc.collage {
+        if meta.action == EditorAction::Collage {
+            return Err(AppError::msg("图片已关闭"));
+        }
         let order = meta
             .placements
             .as_deref()
@@ -246,6 +364,13 @@ pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> A
             .images
             .get(&doc.image_id)
             .ok_or_else(|| AppError::msg("图片已释放"))?;
+        if meta.action == EditorAction::Collage {
+            let look = st.settings.read().capture.collage.clone();
+            let parts = Collage::from_editor(
+                &st.db, st.paths.root(), &doc, base, &meta, &annotation_png, look,
+            )?;
+            return switch(Transition::Arrange(parts));
+        }
         (*base).clone()
     };
     if let Some((x, y)) = meta.annotation_at.filter(|_| !annotation_png.is_empty()) {
@@ -276,27 +401,14 @@ pub fn finish(app: &AppHandle, meta: EditorFinish, annotation_png: Vec<u8>) -> A
     }
     let settings = capture::settings_for(&st.settings.read().capture, &image);
     match meta.action {
-        EditorAction::Annotate => {
-            let next = {
-                let mut current = CURRENT.lock();
-                let current = current
-                    .as_mut()
-                    .filter(|d| d.id == meta.doc_id && d.collage.is_some())
-                    .ok_or_else(|| AppError::msg("图片已关闭"))?;
-                current.collage = None;
-                (current.width, current.height) = image.dimensions();
-                st.images.put(current.image_id.clone(), Arc::new(image));
-                st.images.remove_prefix("editor-part-");
-                current.clone()
-            };
-            app.emit_to(WINDOW, events::EDITOR_OPEN, &next)?;
-        }
+        EditorAction::Collage | EditorAction::CancelCollage => return Err(AppError::msg("图片已关闭")),
+        EditorAction::Annotate => return switch(Transition::Merge(image)),
         EditorAction::Copy => {
             if image.height() > 8000 {
                 // 超大图很多程序粘贴不了，提示一下但照样复制
                 wm::toast(app, "info", "图片很长，部分程序可能无法粘贴，建议保存");
             }
-            let png = imaging::alpha_png(&image, doc.scale)?;
+            let png = imaging::clipboard_png(&image, doc.scale)?;
             platform::clipboard_write(&ClipboardPayload::Image {
                 image,
                 png,
@@ -362,5 +474,81 @@ pub fn close(app: &AppHandle) {
     }
     if let Some(w) = app.get_webview_window(WINDOW) {
         let _ = w.hide();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::PhysicalRect;
+
+    fn arrange() -> Transition {
+        let rects = [(PhysicalRect::new(0, 0, 1, 1), None), (PhysicalRect::new(1, 0, 1, 1), None)];
+        Transition::Arrange(Collage::prepare(&RgbaImage::new(2, 1), &rects, None, [0; 4], 0).unwrap())
+    }
+
+    #[test]
+    fn cancel_preserves_editor_and_late_work_cannot_replace_it() -> AppResult<()> {
+        let source = document(1, 1, 2.0, Some(55));
+        let mut current = Some(source.clone());
+        let images = ImageStore::default();
+        let original = Arc::new(RgbaImage::new(1, 1));
+        images.put(&source.image_id, original.clone());
+        transition(&mut current, &images, &source, &[7], arrange(), |next| {
+            let event = serde_json::to_value(next)?;
+            assert_ne!(next.id, source.id);
+            assert_eq!(event["previousId"], source.id);
+            assert!(!event.to_string().contains(&source.image_id));
+            assert!(next.screenshot_id.is_none());
+            Ok(())
+        })?;
+        let layout = current.clone().unwrap();
+        let cancel: EditorFinish = serde_json::from_value(serde_json::json!({
+            "docId": layout.id, "action": "cancelCollage", "annotationAt": null
+        }))?;
+        assert_eq!(cancel.action, EditorAction::CancelCollage);
+        transition(&mut current, &images, &layout, &[], Transition::Cancel, |_| Ok(()))?;
+        let restored = current.clone().unwrap();
+        assert_eq!(restored.id, source.id);
+        assert_eq!(restored.screenshot_id, source.screenshot_id);
+        assert!(Arc::ptr_eq(&images.get(&source.image_id).unwrap(), &original));
+        for part in &layout.collage.as_ref().unwrap().pieces {
+            assert!(images.get(&part.image_id).is_none());
+        }
+        for stale in [&source, &layout] {
+            assert!(transition(&mut current, &images, stale, &[7], arrange(), |_| panic!()).is_err());
+        }
+        transition(&mut current, &images, &restored, &[7], arrange(), |_| Ok(()))?;
+        let layout = current.clone().unwrap();
+        let merge = Transition::Merge(RgbaImage::new(2, 1));
+        transition(&mut current, &images, &layout, &[], merge, |_| Ok(()))?;
+        let merged = current.unwrap();
+        assert!(merged.previous.is_none() && merged.screenshot_id.is_none() && merged.capture.is_none());
+        assert_eq!(merged.scale, source.scale);
+        assert!(images.get(&source.image_id).is_none());
+        assert!(images.get(&merged.image_id).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_publish_and_late_library_attachment_leave_the_original_intact() {
+        let source = document(1, 1, 1.0, None);
+        let mut current = Some(source.clone());
+        let images = ImageStore::default();
+        images.put(&source.image_id, Arc::new(RgbaImage::new(1, 1)));
+        let mut staged = Vec::new();
+        let result = transition(&mut current, &images, &source, &[7], arrange(), |next| {
+            for piece in &next.collage.as_ref().unwrap().pieces {
+                assert!(images.get(&piece.image_id).is_some());
+                staged.push(piece.image_id.clone());
+            }
+            Err(AppError::msg("发送失败"))
+        });
+        assert!(result.is_err());
+        assert!(staged.iter().all(|id| images.get(id).is_none()));
+        current.as_mut().unwrap().screenshot_id = Some(7);
+        assert!(transition(&mut current, &images, &source, &[7], arrange(), |_| panic!()).is_err());
+        assert_eq!(current.unwrap().id, source.id);
+        assert!(images.get(&source.image_id).is_some());
     }
 }

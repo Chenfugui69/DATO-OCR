@@ -352,21 +352,18 @@ pub fn copy(app: &AppHandle, id: i64) -> AppResult<()> {
         html: None,
         rtf: None,
     };
-    clipboard::write_secret(app, &payload)?;
-    // 紧跟着写：中间隔着别的事，这期间用户复制的东西会被当成是我们写的，到时候给清掉
-    clear_later(app);
+    let sequence = clipboard::write_secret_tracked(app, &payload, None)?;
+    clear_later(app, sequence);
     mark_used(app, id);
     Ok(())
 }
 
 /// 过 [`CLEAR_AFTER`] 剪贴板里还是刚才写的那份就清空；这期间又复制了别的就不动
-fn clear_later(app: &AppHandle) {
-    let sequence = platform::clipboard_sequence();
+fn clear_later(app: &AppHandle, sequence: u32) {
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(CLEAR_AFTER);
-        if platform::clipboard_sequence() == sequence {
-            clipboard::clear_own(&app);
+        if platform::clipboard_sequence() == sequence && clipboard::clear_own(&app, sequence) {
             tracing::debug!("剪贴板里的验证码到时间了，清掉");
         }
     });

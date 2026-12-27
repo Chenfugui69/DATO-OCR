@@ -12,10 +12,11 @@ import { MARK_ROWS } from './BrandMark';
 
 export type IconVariant = Exclude<AppIconId, 'default'>;
 
-/** 有哪几款，顺序就是设置里显示的顺序 */
-export const ICON_VARIANTS = table.variants.map((v) => v.id as IconVariant);
+/** 设置里的显示与键盘导航顺序。variants 的顺序绑定了 Windows 快捷方式资源号。 */
+export const ICON_VARIANTS = table.displayOrder as IconVariant[];
 /** 安装包用的那款 */
 export const DEFAULT_ICON = table.default as IconVariant;
+const defaultLook = table.variants.find((v) => v.id === DEFAULT_ICON)!;
 
 /** 设置里存的值 → 实际是哪款 */
 export function iconVariant(id: AppIconId | undefined): IconVariant {
@@ -26,36 +27,34 @@ export function iconVariant(id: AppIconId | undefined): IconVariant {
 export function AppIcon({ size, variant }: { size: number; variant?: IconVariant }) {
   const settings = useSettings();
   const id = variant ?? iconVariant(settings?.appearance.appIcon);
-  const look = table.variants.find((v) => v.id === id) ?? table.variants[0]!;
+  const look = table.variants.find((v) => v.id === id) ?? defaultLook;
   // 一页里可能有好几个：渐变共用一个 id 的话，第一个被藏起来时别处的也跟着画不出来
   const uid = useId().replace(/:/g, '');
-  const [plate, glow, dot] = [`plate-${uid}`, `glow-${uid}`, `dot-${uid}`];
-  // 小了以后三行线会糊成一团，图形画大一点；黑、白两款的细边也画粗一点（都和 make-icons.mjs 里一样）
-  const small = size <= 32;
-  const scale = small ? 1.42 : 1.12;
-  const edge = small ? 36 : 12;
+  const plate = `plate-${uid}`;
+  const mark = `mark-${uid}`;
+  const edge = size <= 32 ? 36 : 12;
+  // 沿用 0.3.5 的留白，圆点和文字共享横向渐变。小图略微放大以保留点线间隙。
+  const small = size <= 32 && look.id !== 'classic';
+  const opacity = small || look.vertical ? table.smallDotOpacity : table.dotOpacity;
+  const stops = look.plate.map((color, i) => <stop key={i} offset={i / (look.plate.length - 1)} stopColor={color} />);
   return (
     <svg className="app-icon" width={size} height={size} viewBox="32 32 960 960" aria-hidden>
       <defs>
-        <linearGradient id={plate} x1="0.33" y1="0" x2="0.62" y2="1">
-          {look.plate.map((color, i) => (
-            <stop key={i} offset={i / (look.plate.length - 1)} stopColor={color} />
-          ))}
-        </linearGradient>
-        {look.glow && (
-          <radialGradient id={glow} gradientUnits="userSpaceOnUse" cx="300" cy="32" r="932">
-            <stop offset="0" stopColor={look.glow.color} stopOpacity={look.glow.opacity} />
-            <stop offset="1" stopColor={look.glow.color} stopOpacity="0" />
+        {look.vertical ? (
+          <linearGradient id={plate} x1="0" y1="0" x2="0" y2="1">
+            {stops}
+          </linearGradient>
+        ) : (
+          <radialGradient id={plate} cx="0.3" cy="0.15" r="1.1">
+            {stops}
           </radialGradient>
         )}
-        <linearGradient id={dot} gradientUnits="userSpaceOnUse" x1="0" y1="314" x2="0" y2="710">
-          <stop offset="0" stopColor={look.dots[0]} />
-          <stop offset="1" stopColor={look.dots[1]} />
+        <linearGradient id={mark} gradientUnits="userSpaceOnUse" x1="232" y1="0" x2="800" y2="0">
+          <stop offset="0" stopColor={look.mark[0]} />
+          <stop offset="1" stopColor={look.mark[1]} />
         </linearGradient>
       </defs>
-      {(look.glow ? [plate, glow] : [plate]).map((id) => (
-        <rect key={id} x="32" y="32" width="960" height="960" rx="216" fill={`url(#${id})`} />
-      ))}
+      <rect x="32" y="32" width="960" height="960" rx="216" fill={`url(#${plate})`} />
       {look.edge && (
         <rect
           x={32 + edge / 2}
@@ -69,13 +68,13 @@ export function AppIcon({ size, variant }: { size: number; variant?: IconVariant
           strokeWidth={edge}
         />
       )}
-      <g transform={`translate(512 512) scale(${scale}) translate(-516 -512)`}>
+      <g transform={small ? 'translate(512 512) scale(1.2) translate(-516 -512)' : undefined} fill={`url(#${mark})`}>
         {MARK_ROWS.map(([y, dots, end]) => (
           <g key={y}>
             {Array.from({ length: dots }, (_, i) => (
-              <circle key={i} cx={272 + i * 104} cy={y} r={38} fill={`url(#${dot})`} />
+              <circle key={i} cx={272 + i * 104} cy={y} r={38} opacity={opacity[i]} />
             ))}
-            <path d={`M ${272 + dots * 104} ${y} H ${end}`} stroke={look.line} strokeWidth={76} strokeLinecap="round" fill="none" />
+            <path d={`M ${272 + dots * 104} ${y} H ${end}`} stroke={`url(#${mark})`} strokeWidth={76} strokeLinecap="round" fill="none" />
           </g>
         ))}
       </g>

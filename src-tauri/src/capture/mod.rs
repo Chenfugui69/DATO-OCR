@@ -74,6 +74,7 @@ pub struct Session {
     pub monitors: Vec<MonitorShot>,
     pub windows: Vec<WindowInfo>,
     pub previous: Option<WindowHandle>,
+    previous_child: Option<WindowHandle>,
     pub source_app: Option<String>,
     pub cursor: Option<(i32, i32)>,
     pub started: Instant,
@@ -448,6 +449,7 @@ fn start(app: &AppHandle, intent: CaptureIntent, instant: bool, nested: bool) ->
     // 提示条、划词按钮平时能被抓屏看到（给远程控制的对面看），抓屏之前先排除
     wm::conceal_all_floating(app);
     let previous = platform::foreground_window();
+    let previous_child = previous.and_then(platform::focused_child);
     let cursor = platform::cursor_position();
     let settings = st.settings.read().capture.clone();
 
@@ -542,6 +544,7 @@ fn start(app: &AppHandle, intent: CaptureIntent, instant: bool, nested: bool) ->
         monitors,
         windows,
         previous,
+        previous_child,
         source_app,
         cursor,
         started,
@@ -980,29 +983,29 @@ pub fn end_session(app: &AppHandle, session_id: u64, restore_focus: bool) {
         record_changed(app);
     }
     st.images.remove_prefix(&format!("cap-{session_id}-"));
+    let previous = session.previous;
+    let previous_child = session.previous_child;
     // 录制中开的截图结束了：会话、遮罩都还给录制，录制的控制条回来
     if back {
         let ui_app = app.clone();
-        let previous = session.previous;
         let _ = app.run_on_main_thread(move || {
             let _ = ui_app.emit(events::CAPTURE_SESSION_END, ());
             crate::gif_record::resume_ui(&ui_app);
             if restore_focus {
                 if let Some(prev) = previous {
-                    let _ = platform::focus_window(prev);
+                    let _ = platform::restore_focus(prev, previous_child);
                 }
             }
         });
         return;
     }
     let ui_app = app.clone();
-    let previous = session.previous;
     let _ = app.run_on_main_thread(move || {
         overlay::hide_all(&ui_app);
         let _ = ui_app.emit(events::CAPTURE_SESSION_END, ());
         if restore_focus {
             if let Some(prev) = previous {
-                let _ = platform::focus_window(prev);
+                let _ = platform::restore_focus(prev, previous_child);
             }
         }
         restore_main(&ui_app, restore_focus);
@@ -1394,24 +1397,29 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
         }
         return Ok(());
     }
-    // 上传完是要回去粘贴链接的：和复制一样把焦点还给原来的窗口
-    let restore = matches!(
-        meta.action,
-        FinishAction::Copy | FinishAction::Save | FinishAction::Upload
-    );
-    end_session(app, session.id, restore);
-
     // 遮罩自动扫码时扫到过两步验证的二维码：选区框到它了没有（没扫完是 None）
     let frames = meta.frames.as_deref().filter(|f| f.len() > 1);
     let selections = frames.map_or_else(|| vec![meta.rect], |f| f.iter().map(|x| x.rect).collect());
     let shaped = meta.shape.is_some() || frames.is_some_and(|f| f.iter().any(|x| x.shape.is_some()));
     let known = session.secrets.known(meta.monitor_id, &selections);
     let image = Arc::new(image);
-    let app = app.clone();
-    std::thread::spawn(move || {
+    if meta.action == FinishAction::Copy {
+        // capture_finish 已在工作线程中。把剪贴板写好才收遮罩，否则马上按 Ctrl+V
+        // 会读到上一条内容。写入失败则把错误交回页面，保留原选区和标注供重试。
         let known = guard::recheck(&image, known, annotated || shaped);
-        if let Err(err) = perform(
-            &app,
+        let settings = settings_for(&st.settings.read().capture, &image);
+        let protected = copy_image(app, &image, monitor.scale_factor, &settings, known, Some(session.id))?;
+        finish_in_background(app, move |app| {
+            after_copy(app, &image, monitor.scale_factor, &settings, source_app, annotated, protected)
+        });
+        return Ok(());
+    }
+    let restore = matches!(meta.action, FinishAction::Save | FinishAction::Upload);
+    end_session(app, session.id, restore);
+    finish_in_background(app, move |app| {
+        let known = guard::recheck(&image, known, annotated || shaped);
+        perform(
+            app,
             meta.action,
             image,
             global,
@@ -1419,11 +1427,113 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
             source_app,
             annotated,
             known,
-        ) {
+        )
+    });
+    Ok(())
+}
+
+fn finish_in_background(
+    app: &AppHandle,
+    work: impl FnOnce(&AppHandle) -> AppResult<()> + Send + 'static,
+) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = work(&app) {
             tracing::error!("截图完成动作失败：{err}");
             wm::toast(&app, "error", err.to_string());
         }
     });
+}
+
+/// 先决定是否加「别记」标记，再写一次。不能先写普通图、扫完码再覆盖：
+/// 两次写之间用户可能已经复制了别的内容。
+fn publish_copy(
+    save: bool,
+    known: Option<bool>,
+    scan: impl FnOnce() -> bool,
+    write: impl FnOnce(bool) -> AppResult<()>,
+    ready: impl FnOnce(),
+) -> AppResult<bool> {
+    // 只复制时沿用原策略：未扫完的交由入库和历史各自检查。
+    let protected = known.unwrap_or_else(|| save && scan());
+    write(protected)?;
+    ready();
+    Ok(protected)
+}
+
+fn copy_image(
+    app: &AppHandle,
+    image: &RgbaImage,
+    scale: f64,
+    settings: &CaptureSettings,
+    known: Option<bool>,
+    session_id: Option<u64>,
+) -> AppResult<bool> {
+    publish_copy(
+        settings.finish_action == "copyAndSave",
+        known,
+        || guard::has_secret(image),
+        |protected| {
+            let payload = ClipboardPayload::Image {
+                image: image.clone(),
+                png: imaging::clipboard_png(image, scale)?,
+                scale,
+            };
+            // 扫码或 PNG 编码期间用户可以按 Esc 取消，不能让旧会话再覆盖剪贴板。
+            if let Some(id) = session_id {
+                if state(app).capture.current().is_none_or(|s| s.id != id) {
+                    return Err(AppError::msg("截图会话已结束"));
+                }
+            }
+            if protected {
+                crate::clipboard::write_secret(app, &payload)
+            } else {
+                platform::clipboard_write(&payload)
+            }
+        },
+        || {
+            if let Some(id) = session_id {
+                end_session(app, id, true);
+            }
+        },
+    )
+}
+
+/// 剪贴板已经可用，保存文件、写入截图库不必再让遮罩等着。
+fn after_copy(
+    app: &AppHandle,
+    image: &RgbaImage,
+    scale: f64,
+    settings: &CaptureSettings,
+    source_app: Option<String>,
+    annotated: bool,
+    protected: bool,
+) -> AppResult<()> {
+    let save = settings.finish_action == "copyAndSave";
+    if protected {
+        wm::toast(
+            app,
+            "success",
+            if save {
+                "已复制。图里有两步验证的二维码，没有自动存成文件"
+            } else {
+                "已复制。图里有两步验证的二维码，没有存进截图库和剪贴板历史"
+            },
+        );
+        return Ok(());
+    }
+    if save {
+        let path = auto_save_path(settings)?;
+        write_image_file(image, &path, settings, scale)?;
+        wm::toast(app, "success", "已复制并保存");
+    } else {
+        wm::toast(app, "success", "已复制到剪贴板");
+    }
+    if settings.save_to_library {
+        if let Err(err) = library::add(app, image, "normal", source_app, annotated, scale) {
+            tracing::warn!("写入截图库失败：{err}");
+        }
+    }
     Ok(())
 }
 
@@ -1442,7 +1552,7 @@ pub(crate) fn perform(
 ) -> AppResult<()> {
     let st = state(app);
     let settings = settings_for(&st.settings.read().capture, &image);
-    // 截图库写入（PNG 编码 + 缩略图）放在用户可感知的动作之后，别拖慢"复制"
+    // 识字、上传和贴图需要单独控制入库时机。
     let add_to_library = || -> Option<i64> {
         if !settings.save_to_library {
             return None;
@@ -1453,38 +1563,9 @@ pub(crate) fn perform(
     };
     match action {
         FinishAction::Copy => {
-            let payload = ClipboardPayload::Image {
-                image: (*image).clone(),
-                png: imaging::alpha_png(&image, scale)?,
-                scale,
-            };
-            let save = settings.finish_action == "copyAndSave";
-            if secret != Some(true) {
-                platform::clipboard_write(&payload)?;
-            }
-            // 只复制的不为它等：不知道就照常复制，入库的两处（截图库、剪贴板历史）自己会再查
-            if secret == Some(true) || (save && guard::must_know(&image, secret)) {
-                crate::clipboard::write_secret(app, &payload)?;
-                wm::toast(
-                    app,
-                    "success",
-                    if save {
-                        "已复制。图里有两步验证的二维码，没有自动存成文件"
-                    } else {
-                        "已复制。图里有两步验证的二维码，没有存进截图库和剪贴板历史"
-                    },
-                );
-                return Ok(());
-            }
-            drop(payload);
-            if save {
-                let path = auto_save_path(&settings)?;
-                write_image_file(&image, &path, &settings, scale)?;
-                wm::toast(app, "success", "已复制并保存");
-            } else {
-                wm::toast(app, "success", "已复制到剪贴板");
-            }
-            add_to_library();
+            // 瞬间截屏、单帧长截图和拼图编辑器没有待收起的截图遮罩。
+            let protected = copy_image(app, &image, scale, &settings, secret, None)?;
+            after_copy(app, &image, scale, &settings, source_app, annotated, protected)?;
         }
         FinishAction::Save => {
             // 截图库那份在旁边存：存之前要扫一遍有没有两步验证的二维码，别让「另存为」等它
@@ -1697,6 +1778,64 @@ pub fn write_image_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_releases_focus_only_when_the_clipboard_is_ready() {
+        let writes = std::cell::Cell::new(0);
+        let released = std::cell::Cell::new(false);
+        let result = publish_copy(
+            false,
+            None,
+            || panic!("只复制时不应阻塞等待扫码"),
+            |protected| {
+                assert!(!protected);
+                assert!(!released.get());
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+            || {
+                assert_eq!(writes.get(), 1);
+                released.set(true);
+            },
+        );
+        assert!(!result.unwrap());
+        assert!(released.get());
+    }
+
+    #[test]
+    fn failed_copy_keeps_the_selection_for_retry() {
+        let error = publish_copy(
+            true,
+            Some(false),
+            || panic!("无需再次扫描"),
+            |_| Err(AppError::msg("剪贴板被其他程序占用")),
+            || panic!("失败后不能收掉遮罩"),
+        );
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn protected_copy_is_never_published_as_a_normal_image() {
+        for (save, known) in [(false, Some(true)), (true, Some(true)), (true, None)] {
+            let writes = std::cell::RefCell::new(Vec::new());
+            let protected = publish_copy(
+                save,
+                known,
+                || {
+                    assert!(known.is_none());
+                    assert!(writes.borrow().is_empty());
+                    true
+                },
+                |secret| {
+                    writes.borrow_mut().push(secret);
+                    Ok(())
+                },
+                || assert_eq!(&*writes.borrow(), &[true]),
+            );
+            assert!(protected.unwrap());
+            assert_eq!(writes.into_inner(), [true]);
+        }
+    }
 
     /// 会话在测试里就用编号代替
     fn close_ids(outer: &mut Option<u64>, current: &mut Option<u64>, id: u64, rec: bool) -> Closed<u64> {

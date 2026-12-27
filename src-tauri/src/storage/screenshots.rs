@@ -1,5 +1,7 @@
 //! 截图库表。
 
+use std::collections::BTreeSet;
+
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, ToSql};
 use serde::{Deserialize, Serialize};
 
@@ -174,19 +176,51 @@ pub fn query(conn: &Connection, q: &ShotQuery) -> AppResult<ShotPage> {
     })
 }
 
-pub fn delete(conn: &Connection, id: i64) -> AppResult<Vec<String>> {
-    let row: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT file_path, thumb_path FROM screenshots WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    conn.execute("DELETE FROM screenshots WHERE id = ?1", [id])?;
-    fts_delete(conn, "screenshots_fts", id)?;
-    Ok(row
-        .map(|(f, t)| std::iter::once(f).chain(t).collect())
-        .unwrap_or_default())
+/// 同一事务里删记录和搜索索引，返回实际删除的张数和提交后可清理的相对路径。
+pub fn delete(conn: &mut Connection, ids: &[i64]) -> AppResult<(usize, Vec<String>)> {
+    if ids.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let tx = conn.transaction()?;
+    let mut removed = 0;
+    let mut files = BTreeSet::new();
+    {
+        // 每次只绑定一个参数，批量清理不受 SQLite 变量个数上限影响。
+        let mut stmt =
+            tx.prepare("DELETE FROM screenshots WHERE id = ?1 RETURNING file_path, thumb_path")?;
+        for &id in ids {
+            let row: Option<(String, Option<String>)> = stmt
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((file, thumb)) = row else { continue };
+            fts_delete(&tx, "screenshots_fts", id)?;
+            removed += 1;
+            files.insert(file);
+            files.extend(thumb);
+        }
+    }
+    // 只清理截图库自己的文件。旧记录的原图可能还被识字历史等引用，
+    // 需要等整个批次的行都删完再核对，每个库最多查一次。
+    files.retain(|file| {
+        file.starts_with("screenshots/")
+            && !file.contains(['\\', ':'])
+            && file.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    });
+    for list in [
+        referenced_files,
+        super::ocr::referenced_files,
+        super::clipboard::referenced_files,
+        super::ai::referenced_files,
+    ] {
+        if files.is_empty() {
+            break;
+        }
+        for path in list(&tx)? {
+            files.remove(&path);
+        }
+    }
+    tx.commit()?;
+    Ok((removed, files.into_iter().collect()))
 }
 
 pub fn set_favorite(conn: &Connection, id: i64, favorite: bool) -> AppResult<()> {
@@ -255,4 +289,92 @@ pub fn referenced_files(conn: &Connection) -> AppResult<Vec<String>> {
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Db;
+
+    fn shot(c: &Connection, file: &str, thumb: Option<&str>) -> AppResult<i64> {
+        insert(
+            c,
+            &NewShot {
+                file_path: file.into(),
+                thumb_path: thumb.map(String::from),
+                width: 32,
+                height: 24,
+                size_bytes: 50,
+                kind: "normal".into(),
+                source_app: Some("Example".into()),
+                has_annotations: false,
+            },
+        )
+    }
+
+    fn indexed(c: &Connection) -> AppResult<Vec<i64>> {
+        let mut stmt = c.prepare("SELECT rowid FROM screenshots_fts ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    #[test]
+    fn delete_only_selected_rows_and_unreferenced_files() -> AppResult<()> {
+        Db::open_in_memory()?.with(|c| {
+            let a = shot(c, "screenshots/a.png", Some("screenshots/shared.jpg"))?;
+            let b = shot(c, "screenshots/b.png", Some("screenshots/shared.jpg"))?;
+            let keep = shot(c, "screenshots/b.png", None)?;
+            assert_eq!(delete(c, &[])?, (0, vec![]));
+            assert_eq!(delete(c, &[999])?, (0, vec![]));
+            assert_eq!(indexed(c)?, [a, b, keep]);
+
+            let (count, files) = delete(c, &[b, a, b, 999])?;
+            assert_eq!(count, 2);
+            assert_eq!(files, ["screenshots/a.png", "screenshots/shared.jpg"]);
+            assert_eq!(query(c, &ShotQuery::default())?.total, 1);
+            assert_eq!(indexed(c)?, [keep]);
+            assert_eq!(delete(c, &[a, b])?, (0, vec![]));
+            assert_eq!(delete(c, &[keep])?.1, ["screenshots/b.png"]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn delete_preserves_shared_history_and_ignores_paths_outside_library() -> AppResult<()> {
+        Db::open_in_memory()?.with(|c| {
+            let id = shot(c, "screenshots/page.png", Some("screenshots/thumb.jpg"))?;
+            let bad = shot(c, "ocr/own.png", Some("screenshots/../ocr/other.png"))?;
+            c.execute(
+                "INSERT INTO ocr_records(screenshot_id, image_path, engine, raw_blocks, plain_text, created_at)
+                 VALUES (?1, 'screenshots/page.png', 'test', '[]', 'page', 0)",
+                [id],
+            )?;
+            c.execute(
+                "INSERT INTO clipboard_items(type, thumb_path, hash, created_at, last_used_at)
+                 VALUES ('image', 'screenshots/thumb.jpg', 'abc', 0, 0)",
+                [],
+            )?;
+            assert_eq!(delete(c, &[id, bad])?, (2, vec![]));
+            let linked: Option<i64> =
+                c.query_row("SELECT screenshot_id FROM ocr_records", [], |r| r.get(0))?;
+            assert_eq!(linked, None);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn delete_rolls_back_rows_and_search_index_on_failure() -> AppResult<()> {
+        Db::open_in_memory()?.with(|c| {
+            let a = shot(c, "screenshots/a.png", None)?;
+            let b = shot(c, "screenshots/b.png", None)?;
+            c.execute_batch(
+                "CREATE TEMP TRIGGER fail_second BEFORE DELETE ON screenshots
+                 WHEN OLD.file_path = 'screenshots/b.png' BEGIN SELECT RAISE(ABORT, 'stop'); END;",
+            )?;
+            assert!(delete(c, &[a, b]).is_err());
+            assert_eq!(query(c, &ShotQuery::default())?.total, 2);
+            assert_eq!(indexed(c)?, [a, b]);
+            Ok(())
+        })
+    }
 }

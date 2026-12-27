@@ -45,7 +45,7 @@ pub fn add_then_check(
     std::thread::spawn(move || {
         if crate::totp::guard::has_secret(&image) {
             crate::totp::guard::tell_kept_out(&app);
-            if let Err(err) = delete(&app, id) {
+            if let Err(err) = delete(&app, &[id]) {
                 tracing::error!(id, "带两步验证二维码的截图没删掉：{err}");
             }
         }
@@ -148,14 +148,22 @@ fn gif_first_frame(path: &Path) -> AppResult<RgbaImage> {
     Ok(canvas)
 }
 
-pub fn delete(app: &AppHandle, id: i64) -> AppResult<()> {
+/// 手动删除和后台清理都走这里。事务提交后才删文件，整个批次只通知一次。
+pub fn delete(app: &AppHandle, ids: &[i64]) -> AppResult<usize> {
     let st = state(app);
-    let files = st.db.with(|c| screenshots::delete(c, id))?;
-    for f in files {
-        let _ = std::fs::remove_file(st.paths.abs(&f));
+    let (removed, files) = st.db.with(|c| screenshots::delete(c, ids))?;
+    for file in files {
+        if let Err(err) = std::fs::remove_file(st.paths.abs(&file)) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                // 记录已经删掉。占用中的文件留给下次启动的孤儿清理。
+                tracing::warn!("清理截图文件失败：{err}");
+            }
+        }
     }
-    let _ = app.emit(events::LIBRARY_CHANGED, ());
-    Ok(())
+    if removed > 0 {
+        let _ = app.emit(events::LIBRARY_CHANGED, ());
+    }
+    Ok(removed)
 }
 
 pub fn load_image(app: &AppHandle, id: i64) -> AppResult<RgbaImage> {
