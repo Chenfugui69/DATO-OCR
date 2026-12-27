@@ -326,8 +326,11 @@ pub enum HookKey {
 pub enum FloatingKind {
     /// 截图遮罩：盖住整块屏幕，包括菜单栏和程序坞
     Overlay,
-    /// 面板、气泡、贴图、提示
+    /// 面板、气泡、贴图
     Panel,
+    /// 从别的浮层里弹出来的（右键菜单、预览、拖着的影子），和提示条：总在 `Panel` 上面。
+    /// macOS 上剪贴板面板要盖住程序坞时会往上提一档，和它同档的会被它压住
+    Popup,
 }
 
 /// 各功能的默认热键（global-hotkey 的写法）。每个平台一套，见 `platform::default_hotkeys`。

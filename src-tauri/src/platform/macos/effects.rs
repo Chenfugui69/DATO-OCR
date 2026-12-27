@@ -40,10 +40,13 @@ use crate::platform::{FloatingKind, PhysicalRect, WindowPlacement};
 /// 截图遮罩的窗口层级：盖住菜单栏（24）、程序坞（20）和别的应用的置顶窗口。
 /// 用屏保那一档（1000）；输入法候选窗在更高的层，标注打字时还能看到。
 pub const OVERLAY_LEVEL: isize = 1000;
-/// 普通浮层（面板、气泡、贴图、提示）：和系统的浮动面板同一档
+/// 普通浮层（面板、气泡、贴图）：和系统的浮动面板同一档
 const PANEL_LEVEL: isize = 3;
 /// 要盖住程序坞（20）的浮层：和菜单栏上的状态项同一档
 const ABOVE_DOCK_LEVEL: isize = 25;
+/// 从浮层里弹出来的菜单、预览，和提示条：和系统的弹出菜单同一档，盖住程序坞的面板也压不住它们
+const POPUP_LEVEL: isize = 101;
+const _: () = assert!(PANEL_LEVEL < ABOVE_DOCK_LEVEL && ABOVE_DOCK_LEVEL < POPUP_LEVEL && POPUP_LEVEL < OVERLAY_LEVEL);
 
 // ───────────────────────── 浮层 = 不激活应用的面板 ─────────────────────────
 //
@@ -221,6 +224,7 @@ pub fn build_floating(
                 ns.setLevel(OVERLAY_LEVEL);
             }
             FloatingKind::Panel => ns.setLevel(PANEL_LEVEL),
+            FloatingKind::Popup => ns.setLevel(POPUP_LEVEL),
         }
         ns.setCollectionBehavior(behavior);
     });

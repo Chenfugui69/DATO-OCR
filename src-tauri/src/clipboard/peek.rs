@@ -49,7 +49,7 @@ fn window(app: &AppHandle) -> AppResult<tauri::WebviewWindow> {
         .shadow(false)
         .focused(false)
         .inner_size(TEXT.0, TEXT.1);
-    let w = platform::build_floating(builder, FloatingKind::Panel)?;
+    let w = platform::build_floating(builder, FloatingKind::Popup)?;
     let _ = w.set_ignore_cursor_events(true);
     Ok(w)
 }

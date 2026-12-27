@@ -690,7 +690,7 @@ fn create_toast(app: &AppHandle) {
         .shadow(false)
         .focused(false)
         .inner_size(360.0, 220.0);
-    match platform::build_floating(toast, FloatingKind::Panel) {
+    match platform::build_floating(toast, FloatingKind::Popup) {
         Ok(window) => {
             let _ = window.set_ignore_cursor_events(true);
             platform::set_exclude_from_capture(&window, true);

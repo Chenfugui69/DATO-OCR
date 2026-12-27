@@ -33,7 +33,7 @@ pub fn open(app: &AppHandle, id: i64) -> AppResult<()> {
                 .resizable(false)
                 .shadow(true)
                 .inner_size(SIZE.0, SIZE.1);
-            platform::build_floating(builder, FloatingKind::Panel)?
+            platform::build_floating(builder, FloatingKind::Popup)?
         }
     };
     let monitor = wm::monitor_under_cursor().ok_or_else(|| AppError::msg("显示器不存在"))?;

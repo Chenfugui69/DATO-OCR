@@ -51,7 +51,7 @@ fn window(app: &AppHandle) -> AppResult<tauri::WebviewWindow> {
         .shadow(false)
         .focused(false)
         .inner_size(SIZE.0, SIZE.1);
-    let w = platform::build_floating(builder, FloatingKind::Panel)?;
+    let w = platform::build_floating(builder, FloatingKind::Popup)?;
     let _ = w.set_ignore_cursor_events(true);
     platform::set_exclude_from_capture(&w, true);
     Ok(w)

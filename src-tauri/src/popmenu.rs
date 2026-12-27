@@ -49,7 +49,7 @@ fn ensure(app: &AppHandle) -> Option<tauri::WebviewWindow> {
         .resizable(false)
         .shadow(false)
         .inner_size(260.0, 360.0);
-    match platform::build_floating(builder, FloatingKind::Panel) {
+    match platform::build_floating(builder, FloatingKind::Popup) {
         Ok(w) => Some(w),
         Err(err) => {
             tracing::warn!("创建菜单窗口失败：{err}");
