@@ -5,7 +5,7 @@
 //! 可能已经切走了（规格 05 §1.6）。
 
 mod uu;
-pub(crate) use uu::check_image_echo;
+pub(crate) use uu::check_remote_image;
 
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -419,7 +419,7 @@ fn read_snapshot(owner: Option<HWND>) -> AppResult<ClipboardSnapshot> {
         let ours = owner.is_some() && unsafe { GetClipboardOwner() }.ok() == owner;
         check_image_change(snap.sequence, ours);
         if ours && has(f.uu_origin) && has(f.png) && has(u32::from(CF_HDROP.0)) {
-            // 修复后的图片和原截图只记一次，不将临时文件再次入库。
+            // 补齐格式不算又复制了一次，不将兼容文件粘贴用的临时路径写进历史。
             return Ok(snap);
         }
         if has(f.own_secret) {

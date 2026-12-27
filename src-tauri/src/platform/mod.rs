@@ -949,9 +949,9 @@ pub(crate) struct LocalImage {
     pub hash: String,
 }
 
-pub(crate) fn check_image_echo(app: &AppHandle, image: LocalImage, sequence: u32) {
+pub(crate) fn check_remote_image(app: &AppHandle, image: Option<LocalImage>, sequence: u32) {
     #[cfg(windows)]
-    sys::clipboard::check_image_echo(app, image, sequence);
+    sys::clipboard::check_remote_image(app, image, sequence);
     #[cfg(not(windows))]
     let _ = (app, image, sequence);
 }

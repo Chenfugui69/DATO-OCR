@@ -34,7 +34,7 @@
   "fixed": [
     "截图后马上粘贴，有时贴不出来",
     "划词翻译有时会把刚截的图从剪贴板里顶掉",
-    "Windows 上用 UU 远程时，截图换个窗口就粘贴不了",
+    "使用 UU 远程时，在 Windows 上切换窗口后，或从 Mac 截图再切回 Windows 时，部分输入框无法粘贴图片",
     "Windows 上软件开久了，主窗口、识字窗口有时打不开",
     "录制框有时收不掉，按 Esc 也没反应",
     "变速导出的视频，开头会黑一下",
@@ -82,7 +82,7 @@
     "fixed": [
       "Pasting right after a screenshot sometimes didn't work",
       "The selection translator could replace a screenshot you had just copied",
-      "On Windows with UU Remote, a screenshot could not be pasted after switching windows",
+      "With UU Remote, some Windows apps could not paste screenshots after you switched windows or took a screenshot on a Mac and switched back to Windows",
       "On Windows, the main window and the text recognition window sometimes wouldn't open after the app had been running for a long time",
       "The recording frame sometimes wouldn't close or respond to Esc",
       "Videos exported at a different speed started with a brief black frame",

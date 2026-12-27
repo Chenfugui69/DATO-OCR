@@ -699,14 +699,31 @@ fn content_response(content: Option<Content>) -> Response {
         Some(Content::Text(text)) => {
             ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
         }
-        Some(Content::Image(bytes, ct)) => (
-            [
-                (header::CONTENT_TYPE, ct),
-                (header::CACHE_CONTROL, "private, max-age=86400"),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Some(Content::Image(bytes, ct)) => {
+            // Windows 可能一次把整张图交给系统发送，停掉服务后仍会继续传。
+            // 按需切片，给连接施加背压，保留原始长度，避免拷贝像素。
+            const CHUNK: usize = 64 * 1024;
+            let mut bytes = Bytes::from(bytes);
+            let len = bytes.len();
+            let body = if len <= CHUNK {
+                Body::from(bytes)
+            } else {
+                let chunks = std::iter::from_fn(move || {
+                    let n = bytes.len().min(CHUNK);
+                    (n > 0).then(|| Ok::<_, Infallible>(bytes.split_to(n)))
+                });
+                Body::from_stream(futures_util::stream::iter(chunks))
+            };
+            (
+                [
+                    (header::CONTENT_TYPE, ct),
+                    (header::CACHE_CONTROL, "private, max-age=86400"),
+                ],
+                [(header::CONTENT_LENGTH, len.to_string())],
+                body,
+            )
+                .into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -1000,5 +1017,30 @@ impl Drop for Server {
             });
         }
         tracing::info!("局域网同步服务已停止");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn complete_image_download_preserves_bytes_and_headers_across_chunk_boundaries() {
+        use futures_util::StreamExt;
+        for len in [0, 17, 65536, 65537, 3 * 65536 + 13] {
+            let original: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let response = content_response(Some(Content::Image(original.clone(), "image/png")));
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+            assert_eq!(response.headers()[header::CONTENT_LENGTH], len.to_string());
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "private, max-age=86400");
+            let mut stream = response.into_body().into_data_stream();
+            let mut received = Vec::new();
+            while let Some(part) = stream.next().await {
+                let bytes = part.unwrap();
+                assert!(bytes.len() <= 64 * 1024);
+                received.extend_from_slice(&bytes);
+            }
+            assert_eq!(received, original);
+        }
     }
 }

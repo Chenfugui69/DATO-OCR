@@ -527,8 +527,9 @@ fn ingest(
         return Ok(());
     }
     if snap.is_empty() {
-        if let Some(old) = previous.filter(|_| !snap.privacy_flagged && !blacklisted(&settings, &snap)) {
-            platform::check_image_echo(app, old, snap.sequence);
+        // Windows 的远程虚拟文件没有常规图片或路径。Mac 那边新截的图没有本机前一张。
+        if !snap.privacy_flagged && !blacklisted(&settings, &snap) {
+            platform::check_remote_image(app, previous, snap.sequence);
         }
         return Ok(());
     }
