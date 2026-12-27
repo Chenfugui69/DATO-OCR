@@ -149,6 +149,11 @@ impl Flow {
         self.error = Some(error);
     }
 
+    /// 查到一半不查了（打开了离线模式）：当没查过，下次该查还查
+    pub fn check_dropped(&mut self) {
+        self.checking = false;
+    }
+
     /// 该自动检查了没有
     pub fn check_due(&self, now: i64) -> bool {
         // 下次检查离现在超过六小时：系统时间往回调过，不能真的等到那时候
@@ -652,7 +657,13 @@ mod tests {
     #[test]
     fn check_errors_do_not_touch_the_download() {
         let mut f = ready("0.4.0");
-        f.check_begin();
+        // 查到一半打开了离线模式：不算没查成，关掉离线马上还能再查，也不留红字
+        let due = f.check_due(CHECK_EVERY);
+        assert!(due && f.check_begin());
+        f.check_dropped();
+        assert_eq!(f.check_due(CHECK_EVERY), due);
+        assert!(f.status("0.3.5".into(), &settings(true, false, "")).error.is_none());
+        assert!(f.check_begin());
         f.check_failed("连不上".into(), 1000);
         let s = f.status("0.3.5".into(), &settings(true, false, ""));
         assert_eq!(s.error.as_deref(), Some("连不上"));

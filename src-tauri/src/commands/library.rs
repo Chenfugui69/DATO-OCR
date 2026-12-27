@@ -124,19 +124,8 @@ pub async fn ocr_drop_paste(app: AppHandle, ids: Vec<i64>) -> AppResult<()> {
 #[tauri::command]
 pub async fn library_pin(app: AppHandle, id: i64) -> AppResult<()> {
     blocking(move || {
-        let image = library::load_image(&app, id)?;
-        let monitor = wm::monitor_under_cursor().ok_or_else(|| AppError::msg("没有显示器"))?;
-        let wa = monitor.work_area;
-        let x = wa.x + (wa.width as i32 - image.width() as i32).max(0) / 2;
-        let y = wa.y + (wa.height as i32 - image.height() as i32).max(0) / 2;
-        pin::create(
-            &app,
-            std::sync::Arc::new(image),
-            (x, y),
-            monitor.scale_factor,
-            None,
-        )?;
-        Ok(())
+        let (image, scale) = library::load_scaled(&app, id)?;
+        pin::create_centered(&app, std::sync::Arc::new(image), library::own_scale(scale)).map(drop)
     })
     .await
 }

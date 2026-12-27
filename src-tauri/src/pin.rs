@@ -26,6 +26,8 @@ pub const LABEL_PREFIX: &str = "pin-";
 pub struct PinEntry {
     pub image: Arc<RgbaImage>,
     pub scale: f64,
+    /// 图自己是按几倍截的，说不清是 None。`scale` 是贴上去时那块屏的，两块屏倍率不同时会不一样
+    own_scale: Option<f64>,
     /// 图里没有透明的地方（自由选区、拼图会有）
     opaque: bool,
     /// 最近一次告诉页面的样子
@@ -89,6 +91,7 @@ impl PinRegistry {
 struct ClosedPin {
     image: Arc<RgbaImage>,
     scale: f64,
+    own_scale: Option<f64>,
     start: Start,
 }
 
@@ -132,11 +135,14 @@ const ON_SCREEN: std::time::Duration = std::time::Duration::from_millis(40);
 /// 图层挂不上时窗口先藏着，等页面把图画出来（`ready`）才显示：先显示的话是一个空窗口，图过一会儿才冒出来。
 /// `on_ready` 在窗口显示之后调用 —— 从截图工具条点"贴图"时，遮罩就是等到这时才收的，冻结的画面直接换成贴图，
 /// 中间不闪。
+///
+/// `scale`：要贴的那块屏的缩放；`own_scale`：图自己是按几倍截的（说不清就是 None）。
 pub fn create(
     app: &AppHandle,
     image: Arc<RgbaImage>,
     at: (i32, i32),
     scale: f64,
+    own_scale: Option<f64>,
     on_ready: Option<OnReady>,
 ) -> AppResult<String> {
     let start = Start {
@@ -144,13 +150,27 @@ pub fn create(
         zoom: 1.0,
         opacity: 1.0,
     };
-    create_at(app, image, scale, start, on_ready)
+    create_at(app, image, scale, own_scale, start, on_ready)
+}
+
+/// 没有原来位置的图（截图库、编辑窗口里的）：贴在鼠标那块屏的正中
+pub fn create_centered(
+    app: &AppHandle,
+    image: Arc<RgbaImage>,
+    own_scale: Option<f64>,
+) -> AppResult<String> {
+    let monitor = wm::monitor_under_cursor().ok_or_else(|| AppError::msg("没有显示器"))?;
+    let wa = monitor.work_area;
+    let x = wa.x + (wa.width as i32 - image.width() as i32).max(0) / 2;
+    let y = wa.y + (wa.height as i32 - image.height() as i32).max(0) / 2;
+    create(app, image, (x, y), monitor.scale_factor, own_scale, None)
 }
 
 fn create_at(
     app: &AppHandle,
     image: Arc<RgbaImage>,
     scale: f64,
+    own_scale: Option<f64>,
     start: Start,
     on_ready: Option<OnReady>,
 ) -> AppResult<String> {
@@ -165,6 +185,7 @@ fn create_at(
         PinEntry {
             image: image.clone(),
             scale,
+            own_scale,
             opaque,
             state: PinState::default(),
         },
@@ -347,8 +368,8 @@ fn remember_closed(app: &AppHandle, label: &str, last: Option<Start>) {
         .pins
         .lock()
         .get(label)
-        .map(|p| (p.image.clone(), p.scale));
-    let (Some((image, scale)), Some(mut start)) = (entry, last) else {
+        .map(|p| (p.image.clone(), p.scale, p.own_scale));
+    let (Some((image, scale, own_scale)), Some(mut start)) = (entry, last) else {
         return;
     };
     // 穿透时调淡了：记的是穿透之前的，恢复出来也不穿透
@@ -359,6 +380,7 @@ fn remember_closed(app: &AppHandle, label: &str, last: Option<Start>) {
     closed.push(ClosedPin {
         image,
         scale,
+        own_scale,
         start,
     });
     let extra = closed.len().saturating_sub(CLOSED_KEEP);
@@ -371,7 +393,7 @@ pub fn restore_last(app: &AppHandle) -> AppResult<bool> {
         return Ok(false);
     };
     let start = pin_live::on_screen(&last.image, last.scale, last.start);
-    create_at(app, last.image, last.scale, start, None)?;
+    create_at(app, last.image, last.scale, last.own_scale, start, None)?;
     Ok(true)
 }
 
@@ -390,7 +412,7 @@ pub fn pin_clipboard(app: &AppHandle) -> AppResult<()> {
 
 /// 把剪贴板历史里的一张图贴到鼠标所在的位置。
 pub fn pin_clip_item(app: &AppHandle, id: i64) -> AppResult<()> {
-    let crate::platform::ClipboardPayload::Image { image, .. } =
+    let crate::platform::ClipboardPayload::Image { image, scale: own_scale, .. } =
         crate::clipboard::payload_of(app, id, false)?
     else {
         return Err(AppError::msg("剪贴板里没有图片"));
@@ -406,7 +428,8 @@ pub fn pin_clip_item(app: &AppHandle, id: i64) -> AppResult<()> {
         at.0 = at.0.min(b.x + b.width as i32 - w).max(b.x);
         at.1 = at.1.min(b.y + b.height as i32 - h).max(b.y);
     }
-    create(app, Arc::new(image), at, scale, None)?;
+    let own_scale = crate::library::own_scale(own_scale);
+    create(app, Arc::new(image), at, scale, own_scale, None)?;
     Ok(())
 }
 
@@ -448,12 +471,21 @@ pub fn transform(app: &AppHandle, label: &str, op: &str) -> AppResult<PinInfo> {
 
 /// 把贴图送进编辑器画标注（编辑完可以再贴、复制或保存）。
 pub fn edit(app: &AppHandle, label: &str) -> AppResult<()> {
-    let (image, scale) = state(app)
+    let (image, source) = state(app)
         .pins
-        .image_scaled(label)
+        .pins
+        .lock()
+        .get(label)
+        .map(|p| {
+            let source = crate::editor::Source {
+                own_scale: p.own_scale,
+                ..crate::editor::Source::shot(None, p.scale)
+            };
+            (p.image.clone(), source)
+        })
         .ok_or_else(|| AppError::NotFound("贴图".into()))?;
     // 贴图和编辑器都只读这张图，共用一份，不用整张复制
-    crate::editor::open_shared(app, image, None, scale)?;
+    crate::editor::open_shared(app, image, source)?;
     Ok(())
 }
 

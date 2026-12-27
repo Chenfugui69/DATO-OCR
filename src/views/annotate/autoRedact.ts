@@ -11,18 +11,21 @@ import { notify } from '@/ui/overlays';
 import type { Rect } from '@/views/capture/geometry';
 import type { MultiFrames } from '@/views/capture/multiFrames';
 
-import { chatLayout, chatMasks, coveredBy, type ChatLayout } from './chatRedact';
+import { chatLayoutSoon, chatMasks, coveredBy, type ChatLayout } from './chatRedact';
 import type { AnnotationEngine } from './engine';
 import { newId, type Annotation, type ToolOptions } from './model';
 import type { PixelSource } from './pixels';
 import { redactKindsOf, redactRegions } from './redact';
 import { CHAT_KINDS } from './redactProfiles';
 
-/** 在选区稳定后再提示；点得更快时立即算同一份结果。不保留上一个选区的像素或提示。 */
+/**
+ * 在选区稳定后再提示；点得更快时立即算同一份结果。不保留上一个选区的像素或提示。
+ * `scale` 是这张图自己的倍率（头像、行距多大按它算），不是窗口所在那块屏的；不知道就给 null
+ */
 export function useChatRedact(
   pixels: PixelSource | null,
   kinds: readonly string[] | undefined,
-  scale: number,
+  scale: number | null,
   session?: SessionInfo | null,
   selection?: Rect,
   multi?: MultiFrames | null,
@@ -31,14 +34,20 @@ export function useChatRedact(
   const scan = useMemo(() => {
     if (!pixels || !enabled) return null;
     const frames = multi?.frames.map((f) => f.rect) ?? [selection ?? { x: 0, y: 0, width: pixels.width, height: pixels.height }];
-    let result: ChatLayout | undefined;
-    return { key: Symbol(), read: () => (result ??= chatLayout(pixels, frames, scale, session ?? undefined)) };
+    let result: Promise<ChatLayout> | undefined;
+    const read = () => (result ??= chatLayoutSoon(pixels, frames, scale, session ?? undefined));
+    // 几万像素高的长图，要不要提示看前几段就够了，点了按钮再从头到尾找
+    const tall = frames.some((f) => f.height > f.width * 6);
+    return { key: Symbol(), read, peek: () => (tall ? chatLayoutSoon(pixels, frames, scale, session ?? undefined, true) : read()) };
   }, [pixels, enabled, scale, session, selection, multi]);
   const [hint, setHint] = useState<symbol | null>(null);
   useEffect(() => {
     if (!scan) return;
     const timer = window.setTimeout(() => {
-      if (scan.read().hint) setHint(scan.key);
+      // 算完时选区可能已经换了：记下的是哪一次的，对不上就不提示
+      void scan.peek().then((layout) => {
+        if (layout.hint) setHint(scan.key);
+      });
     }, 180);
     return () => window.clearTimeout(timer);
   }, [scan]);
@@ -49,11 +58,12 @@ export function useChatRedact(
 export function redactAnnotations(
   blocks: OcrTextBlock[],
   kinds: readonly string[] | null | undefined,
-  o: { clip: Rect | null; scale: number; mosaic: ToolOptions['mosaic']; chat?: ChatLayout; pixels?: PixelSource | null },
+  o: { clip: Rect | null; scale: number | null; mosaic: ToolOptions['mosaic']; chat?: ChatLayout; pixels?: PixelSource | null },
 ): Annotation[] {
   const enabled = redactKindsOf(kinds);
-  const patches = o.chat ? chatMasks(o.chat, blocks, o.scale, enabled) : [];
-  const regions = redactRegions(blocks, enabled, { clip: o.clip, minPad: 2 * o.scale, pixels: o.pixels });
+  const scale = o.scale ?? o.chat?.scale ?? 1;
+  const patches = o.chat ? chatMasks(o.chat, blocks, scale, enabled) : [];
+  const regions = redactRegions(blocks, enabled, { clip: o.clip, minPad: 2 * scale, pixels: o.pixels, bubbles: o.chat?.messages });
   const rects = [...patches, ...regions.map((r) => r.rect).filter((r) => !coveredBy(patches, r))];
   return rects.map((rect) => ({ kind: 'mosaicRect', id: newId(), rect, mode: o.mosaic.mode, color: o.mosaic.color }));
 }
@@ -99,10 +109,11 @@ export function cancelRedact(silent = false) {
 export async function runRedact(p: {
   engine: AnnotationEngine;
   fetch: (current: () => boolean) => Promise<OcrTextBlock[]>;
-  chat?: () => ChatLayout;
+  chat?: () => ChatLayout | Promise<ChatLayout>;
   kinds: readonly string[] | null | undefined;
   clip: Rect | null;
-  scale: number;
+  /** 图自己的倍率，不知道就给 null（见 useChatRedact） */
+  scale: number | null;
   /** 识完字再问：识字要一两秒，这中间可能换了样子 */
   mosaic: () => ToolOptions['mosaic'];
   stillValid: () => boolean;
@@ -122,16 +133,17 @@ export async function runRedact(p: {
   const mine = () => running === id;
   const current = () => mine() && p.stillValid();
   try {
-    const chat = p.chat?.();
+    const chat = await p.chat?.();
+    if (!current()) return null;
     // 只勾头像时无需等待识字引擎，也不受识字模型缺失或失败影响。
     const avatarOnly = enabled.length === 1 && enabled[0] === 'avatar';
     let blocks: OcrTextBlock[] = [];
-    let partial = false;
+    let partial = !!chat?.failed;
     try {
       if (!avatarOnly) blocks = await p.fetch(current);
     } catch (err) {
       // 识字引擎异常时仍可盖住已经找到的气泡，但不能暗示所有文字都盖好了。
-      if (!chat || !chatMasks(chat, [], p.scale, enabled).length) throw err;
+      if (!chat || !chatMasks(chat, [], p.scale ?? chat.scale, enabled).length) throw err;
       partial = true;
     }
     if (!current()) return null;

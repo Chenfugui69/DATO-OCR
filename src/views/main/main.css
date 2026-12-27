@@ -1587,7 +1587,8 @@ html[data-view='main'][data-glass='on'] body:has(> #root > .main-root) {
   margin-inline: auto;
   justify-content: center;
 }
-/* 窄窗口按组换行，避免把「完成」独自挤到第二行。 */
+/* 默认那二十来个按钮在 880 宽的窗口里也排成一行，和真工具条一样；自己又加了按钮、放不下时按组换行，
+   避免把「完成」独自挤到第二行。换行后分隔线落在行头，藏起来（留着位置，免得宽度一变又排回一行、来回跳） */
 .tb-order__cluster {
   display: flex;
   flex-wrap: wrap;
@@ -1596,10 +1597,13 @@ html[data-view='main'][data-glass='on'] body:has(> #root > .main-root) {
   gap: 1px;
 }
 .tb-order__cluster .tb-order__item:not(.an-btn--primary) {
-  width: clamp(28px, 4.15cqi, 34px);
+  width: clamp(23px, 4.1cqi, 34px);
 }
 .tb-order__cluster .an-sep {
-  margin-inline: 4px;
+  margin-inline: 3px;
+}
+.tb-order__bar[data-wrapped] .an-sep {
+  visibility: hidden;
 }
 .tb-order__item {
   position: relative;

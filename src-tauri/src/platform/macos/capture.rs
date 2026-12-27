@@ -7,6 +7,9 @@
 //!
 //! 抓回来的像素在显示器自己的色彩空间里，统一转成 sRGB 再交给上层（见 `util::rgba_from_cgimage`）。
 
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
 use image::RgbaImage;
 
 use super::geometry::{self, Screen};
@@ -46,10 +49,40 @@ pub fn capture_monitor(id: MonitorId) -> AppResult<RgbaImage> {
     capture_one(&screen)
 }
 
+/// 录制时隔多久看一次那块屏还在不在
+const PRESENCE_EVERY: Duration = Duration::from_millis(500);
+/// 不在了这么久才算拔掉了：改分辨率、刚睡醒时也会有一下子不在
+const GONE_AFTER: Duration = Duration::from_secs(2);
+
+/// 盯着录的那块屏在不在。不看抓没抓到：屏拔掉以后去抓原来那个位置，系统不保证会报错
+struct Presence {
+    checked: Instant,
+    /// 从什么时候起不在的
+    missing: Option<Instant>,
+}
+
+impl Presence {
+    fn new(now: Instant) -> Self {
+        Self { checked: now, missing: None }
+    }
+
+    /// 每一拍都问，到时间才真的去看一次（`connected`）。拔掉了返回 true
+    fn gone(&mut self, now: Instant, connected: impl FnOnce() -> bool) -> bool {
+        if now.saturating_duration_since(self.checked) >= PRESENCE_EVERY {
+            self.checked = now;
+            self.missing = if connected() { None } else { self.missing.or(Some(now)) };
+        }
+        self.missing.is_some_and(|since| now.saturating_duration_since(since) >= GONE_AFTER)
+    }
+}
+
 /// 连续录一块屏里的一个区域（GIF 用）。没有用 ScreenCaptureKit 的推流：GIF 一秒最多 30 帧，按拍子抓
 /// 一张就够，实现也简单得多。只抓要录的那一块 —— 正式版实测整屏（3420×2224）一帧 64ms，5K 屏上还要翻倍，
 /// 帧率就上不去了；1201×721 的选区一帧 21ms。画面没变化时照样返回一帧，要不要出帧由上层比较（编码时相同的帧不占体积）。
 pub struct ScreenRecorder {
+    /// 录的是哪块屏，还在不在
+    display: u32,
+    presence: RefCell<Presence>,
     /// 抓屏范围：全局点坐标，对齐到整点（把要录的区域包在里面）
     points: ffi::CGRect,
     /// 抓回来的图的像素尺寸
@@ -88,18 +121,29 @@ impl ScreenRecorder {
             region.width,
             region.height,
         );
-        Ok(Self { points, size, crop })
+        Ok(Self {
+            display: screen.id,
+            presence: RefCell::new(Presence::new(Instant::now())),
+            points,
+            size,
+            crop,
+        })
     }
 
-    /// 抓不下去了（Windows 上显示器拔掉、显卡设备丢了）。macOS 每拍单独抓一张，屏没了抓不到就是
-    /// 没有新帧，不另外报
+    /// 抓不下去了：那块屏拔掉了（Windows 上还有显卡设备丢了）。屏幕只是熄了不算
     pub fn lost(&self) -> bool {
-        false
+        self.presence
+            .borrow_mut()
+            .gone(Instant::now(), || geometry::is_connected(self.display))
     }
 
     /// 等 `timeout`（上层给的是离下一拍还有多久）再抓一帧（只有要录的那一块，不透明 RGBA）。
     pub fn next(&self, timeout: std::time::Duration) -> Option<RgbaImage> {
         std::thread::sleep(timeout);
+        // 那块屏不在了：这个位置抓到的是空的，别录进去
+        if self.presence.borrow().missing.is_some() {
+            return None;
+        }
         let image = capture_rect(self.points, self.size, None).ok()?;
         crate::imaging::crop_opaque(&image, self.crop).ok()
     }
@@ -230,7 +274,44 @@ fn capture_rect(
 
 #[cfg(test)]
 mod tests {
+    use super::{Duration, Instant, Presence};
     use crate::platform::PhysicalRect;
+
+    #[test]
+    fn only_an_unplugged_screen_ends_the_recording() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut p = Presence::new(start);
+        // 每一拍都问，半秒才真的看一次
+        let mut looked = 0;
+        for tick in 0..60 {
+            let gone = p.gone(at(tick * 33), || {
+                looked += 1;
+                true
+            });
+            assert!(!gone);
+        }
+        assert_eq!(looked, 3);
+        // 改分辨率、刚睡醒时不见了一下，又回来了：接着录
+        assert!(!p.gone(at(2500), || false));
+        assert!(p.missing.is_some());
+        assert!(!p.gone(at(4000), || true));
+        assert!(p.missing.is_none());
+        assert!(!p.gone(at(4600), || false));
+        assert!(!p.gone(at(6500), || false));
+        // 一直不在：满两秒才算拔掉
+        assert!(p.gone(at(6600), || false));
+    }
+
+    /// 正接着的屏都认得；没有的编号不算。只查列表，不抓屏
+    #[test]
+    fn connected_screens_are_known() {
+        use super::geometry;
+        for s in geometry::screens() {
+            assert!(geometry::is_connected(s.id));
+        }
+        assert!(!geometry::is_connected(0xDEAD_BEEF));
+    }
 
     /// 真机烟雾测试：需要屏幕录制权限，默认忽略。
     /// 把抓到的画面存成 PNG 人眼看：`CHENOCR_SMOKE_OUT=路径 cargo test -- --ignored smoke_save`

@@ -19,6 +19,9 @@ export const macZhCN: Overrides = {
     clickThroughHint: '鼠标会穿过这张贴图。要关掉，点菜单栏里变蓝的图标，选「关闭鼠标穿透」',
     throughBadge: '鼠标穿透中 · 点变蓝的图标关闭',
   },
+  clip: {
+    pasteFilesIndividuallyDesc: '多选后按回车，或从主窗口拖出去时，按勾选顺序逐个发送。适合只接收第一张图片的应用。从剪贴板面板拖出去是一次全部交给对方，不归这个开关管。',
+  },
   settings: {
     general: {
       closeToTray: '关闭窗口时留在菜单栏',
@@ -34,6 +37,7 @@ export const macZhCN: Overrides = {
     ocr: {
       system: '系统自带识字',
       rapidMissing: 'macOS 版默认用系统自带的识字引擎（Vision），也可以在下面下载 PaddleOCR。两个都在本机识别，内容不会上传。',
+      latexUnsupported: '要 Apple 芯片、macOS 14 或更高',
     },
     translate: {
       enterKey: '输入密钥（加密保存，主密钥放在钥匙串里）',
@@ -89,6 +93,9 @@ export const macEnUS: Overrides = {
     clickThroughHint: 'The mouse now goes straight through this pin. To turn it off, click the blue icon in the menu bar and choose “Turn Off Click-Through”.',
     throughBadge: 'Click-through on · click the blue icon to turn off',
   },
+  clip: {
+    pasteFilesIndividuallyDesc: 'When you press Return, or drag a selection out of the main window, send each item in selection order. Use this for apps that only take the first image. Dragging out of the clipboard panel always hands over everything at once.',
+  },
   settings: {
     general: {
       closeToTray: 'Keep running in the menu bar when closed',
@@ -104,6 +111,7 @@ export const macEnUS: Overrides = {
     ocr: {
       system: 'Built-in OCR',
       rapidMissing: 'The macOS version uses the built-in text recognition (Vision) by default. You can also download PaddleOCR below. Both run on this Mac and nothing is uploaded.',
+      latexUnsupported: 'Needs Apple silicon and macOS 14 or later',
     },
     translate: {
       enterKey: 'Enter API key (encrypted with a key kept in your Keychain)',
@@ -159,6 +167,9 @@ export const macZhTW: Overrides = {
     clickThroughHint: '滑鼠會穿過這張釘圖。要關掉，點選單列裡變藍的圖示，選「關閉滑鼠穿透」',
     throughBadge: '滑鼠穿透中 · 點變藍的圖示關閉',
   },
+  clip: {
+    pasteFilesIndividuallyDesc: '多選後按 Return，或從主視窗拖出去時，依勾選順序逐一傳送。適合只接收第一張圖片的應用程式。從剪貼簿面板拖出去是一次全部交給對方，不歸這個開關管。',
+  },
   settings: {
     general: {
       closeToTray: '關閉視窗時留在選單列',
@@ -174,6 +185,7 @@ export const macZhTW: Overrides = {
     ocr: {
       system: '系統內建辨識',
       rapidMissing: 'macOS 版預設用系統內建的辨識引擎（Vision），也可以在下面下載 PaddleOCR。兩個都在本機辨識，內容不會上傳。',
+      latexUnsupported: '需要 Apple 晶片、macOS 14 或以上',
     },
     translate: {
       enterKey: '輸入金鑰（加密儲存，主金鑰放在鑰匙圈裡）',
@@ -229,6 +241,9 @@ export const macJaJP: Overrides = {
     clickThroughHint: 'クリックがこの画像を通り抜けます。オフにするには、メニューバーの青いアイコンをクリックして「Turn Off Click-Through」を選んでください',
     throughBadge: 'クリック透過中 · 青いアイコンから解除',
   },
+  clip: {
+    pasteFilesIndividuallyDesc: '複数選択して return キーを押すか、メインウィンドウからドラッグすると、選択順に 1 つずつ貼り付けます。最初の画像しか受け取れないアプリに適しています。クリップボードパネルからのドラッグは、常にまとめて渡します。',
+  },
   settings: {
     general: {
       closeToTray: 'ウィンドウを閉じてもメニューバーに残す',
@@ -244,6 +259,7 @@ export const macJaJP: Overrides = {
     ocr: {
       system: 'システム標準の文字認識',
       rapidMissing: 'macOS 版は既定でシステム標準の文字認識（Vision）を使います。下で PaddleOCR をダウンロードすることもできます。どちらもこの Mac 上で認識し、内容はアップロードされません。',
+      latexUnsupported: 'Apple シリコンと macOS 14 以降が必要です',
     },
     translate: {
       enterKey: 'キーを入力（暗号化して保存、マスターキーはキーチェーンに保管）',
@@ -299,6 +315,9 @@ export const macKoKR: Overrides = {
     clickThroughHint: '마우스가 이 이미지를 통과합니다. 끄려면 메뉴 막대의 파란색 아이콘을 클릭하고 「Turn Off Click-Through」를 선택하세요',
     throughBadge: '마우스 통과 중 · 파란색 아이콘에서 해제',
   },
+  clip: {
+    pasteFilesIndividuallyDesc: '여러 항목을 선택하고 Return을 누르거나 기본 창에서 끌어다 놓으면 선택 순서대로 하나씩 붙여넣습니다. 첫 이미지만 받는 앱에 적합합니다. 클립보드 패널에서 끌면 항상 한꺼번에 전달합니다.',
+  },
   settings: {
     general: {
       closeToTray: '창을 닫아도 메뉴 막대에 유지',
@@ -314,6 +333,7 @@ export const macKoKR: Overrides = {
     ocr: {
       system: '시스템 기본 텍스트 인식',
       rapidMissing: 'macOS 버전은 기본으로 시스템 텍스트 인식(Vision)을 씁니다. 아래에서 PaddleOCR을 내려받을 수도 있습니다. 둘 다 이 Mac에서 인식하며 내용을 업로드하지 않습니다.',
+      latexUnsupported: 'Apple 실리콘과 macOS 14 이상이 필요합니다',
     },
     translate: {
       enterKey: '키 입력(암호화해 저장, 마스터 키는 키체인에 보관)',

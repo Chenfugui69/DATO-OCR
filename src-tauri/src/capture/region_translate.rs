@@ -1114,6 +1114,7 @@ mod tests {
             text: text.into(),
             quad: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
             score: 0.9,
+            words: Vec::new(),
         }
     }
 

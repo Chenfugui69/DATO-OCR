@@ -260,7 +260,7 @@ export default function AiView() {
       <div className="ai-win__main">
         <TitleBar
           leading={beside ? undefined : historyButton(false)}
-          title={title}
+          detail={title}
           extra={
             talking && (
               <Tooltip content={t('ai.newChat')} shortcut="Ctrl+N">

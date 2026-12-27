@@ -57,7 +57,7 @@ export function GeneralPage({ settings, set }: SettingsPageProps) {
       )}
 
       <Group id="network" title={t('settings.section.network')}>
-        <Row title={t('settings.general.offline')} desc={t('settings.page.offlineShort')}>
+        <Row title={t('settings.general.offline')} desc={t('settings.page.offlineShort')} hint={t('settings.page.offlineHint')}>
           <Switch checked={g.offlineMode} onChange={(v) => set((d) => void (d.general.offlineMode = v))} />
         </Row>
         <Row title={t('settings.network.proxy')} hint={t('settings.network.note')}>

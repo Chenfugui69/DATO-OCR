@@ -167,6 +167,7 @@ const enUS: Dict = {
     mosaicAutoBusy: 'Searching…',
     mosaicAutoHint: 'Apply the selected level. You can undo earlier redactions.',
     mosaicChatHint: 'Mosaic · Possible chat content. Choose “Auto redact” to cover it.',
+    markers: 'More annotations',
     maskFrost: 'Blur',
     maskFrostTip: 'Like looking through frosted glass. The text underneath is swapped for fake strokes',
     maskSoft: 'Soft',
@@ -254,6 +255,8 @@ const enUS: Dict = {
   actions: { upload: 'Upload and copy link', ocr: 'Recognize text', translate: 'Translate', qr: 'Scan QR / barcode', recognize: 'Recognize', group: 'Button group', table: 'Recognize table', formula: 'Recognize formula', ai: 'Ask AI', longshot: 'Scrolling capture', collage: 'Collage (several areas, one image)', record: 'Record (GIF / APNG / video)', pin: 'Pin', save: 'Save', cancel: 'Cancel', done: 'Done' },
   capture: {
     levelKeys: 'Scroll: outer / inner',
+    providerSwitched: '{{wanted}} failed, so {{used}} translated this one',
+    providerReplaced: 'The chosen provider failed, so {{used}} translated this one',
     codeBadge: 'QR code: hover to see the content',
     colorKeys: 'C copy · ⇧C fmt · P pin',
     structured: {
@@ -532,6 +535,8 @@ const enUS: Dict = {
   sync: {
     title: 'Sync',
     intro: 'Share the clipboard between your PCs, Macs and phone: copy on one, paste on another. Use the device code on the same network, and WebDAV when you are apart. Both can be on at once.',
+    offline: 'Offline mode is on',
+    offlineDesc: 'Sync is paused. Paired devices and your WebDAV account are kept',
     copy: 'Copy',
     copied: 'Copied',
     online: 'Online',
@@ -1118,8 +1123,9 @@ const enUS: Dict = {
   settings: {
     redact: {
       title: 'Auto Redact',
-      note: 'Each level is saved separately. Toolbar changes apply only to this image. Leave Messages off to keep ordinary text while hiding selected fields. Check before sharing.',
+      note: 'Check for anything missed before sharing',
       level: 'Redaction level',
+      levelHint: 'Each level is saved separately. Changing the level on the toolbar affects only the current image. Leave Messages off to keep ordinary text while still hiding the selected fields.',
       low: 'Low',
       medium: 'Medium',
       high: 'High',
@@ -1237,7 +1243,8 @@ const enUS: Dict = {
       listComma: ', ',
       basic: 'Basics',
       // General
-      offlineShort: 'Pauses online translation, AI, sync, email, uploads, downloads and updates. Local OCR still works.',
+      offlineShort: 'Pauses everything online. Local OCR still works',
+      offlineHint: 'Translation, AI, sync, email codes, uploads, engine downloads and update checks all stop, including models and services on this computer. Your accounts, keys and paired devices are kept, and everything resumes when you turn this off.',
       screenShort: 'For screenshots and text recognition',
       accessibilityShort: 'For selection translate and auto-paste',
       permissionRestart: 'Restart DATO OCR after turning a switch on',
@@ -1562,6 +1569,7 @@ const enUS: Dict = {
       paddleDownloading: 'Downloading {{percent}}%',
       paddleExtracting: 'Unpacking…',
       paddleFailed: 'Download failed: {{error}}',
+      downloadOffline: 'Can’t download in offline mode',
       latex: 'Local formula recognition',
       latexDesc: 'About {{size}} MB download. Once installed, formula recognition runs offline without AI and usually reads printed formulas in under a second; for handwriting or very long formulas, use AI re-recognition',
       latexInstalled: 'Installed. Formula recognition will use it first',
@@ -1589,9 +1597,9 @@ const enUS: Dict = {
       moveUp: 'Move up',
       moveDown: 'Move down',
       bing: 'Bing Translator',
-      bingDesc: 'Free web translation. A 403 response means Bing refused the request. Try another provider.',
+      bingDesc: 'Free, also works in mainland China',
       transmart: 'Tencent TranSmart',
-      transmartDesc: 'TranSmart may be unavailable. Open Tencent Translate manually if needed. Your text stays out of the URL.',
+      transmartDesc: 'Discontinued. It will most likely fail to connect',
       youdao: 'Youdao Translate',
       youdaoDesc: 'Free web translation for Chinese, Japanese, Korean, English and other languages.',
       google: 'Google Translate',
@@ -1755,6 +1763,8 @@ const enUS: Dict = {
       state: {
         off: 'Off',
         agyChecking: 'Checking…',
+        agyOffline: 'Offline, not checked',
+        agyFailed: 'Check failed',
         agyMissing: 'Not installed',
         agySignedOut: 'Not signed in',
         agyReady: 'Local · Ready',
@@ -1771,6 +1781,7 @@ const enUS: Dict = {
       kindOpenai: 'OpenAI compatible',
       agy: {
         checking: 'Checking…',
+        offline: 'Not checked in offline mode. Turn it off and try again',
         missing: 'agy was not found. Run the official install command below in a terminal, then run agy login, and click Check again',
         signedOut: 'Installed but not signed in. Run the command below in a terminal, then click Check again',
         ready: 'Ready ({{version}}). Questions use the quota of your own Antigravity account',

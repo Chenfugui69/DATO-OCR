@@ -78,6 +78,8 @@ export interface ServiceRowProps {
   text?: string;
   /** 右边写现在的状态；`todo` 是还差一步没配好，用主色 */
   state?: ReactNode;
+  /** 鼠标停在这一行上时的提示：出错的原因长，右边那句放不下会被截断 */
+  tip?: string;
   todo?: boolean;
   enabled?: boolean;
   onToggle?: (v: boolean) => void;
@@ -89,7 +91,7 @@ export interface ServiceRowProps {
   search?: string;
 }
 
-export function ServiceRow({ id, name, logo, grip, badge, text, state, todo, enabled = true, onToggle, onOpen, onRemove, menu, search }: ServiceRowProps) {
+export function ServiceRow({ id, name, logo, grip, badge, text, state, tip, todo, enabled = true, onToggle, onOpen, onRemove, menu, search }: ServiceRowProps) {
   const stop = useContext(StopContext);
   const tabIndex = stop === null || stop === id ? 0 : -1;
   const main = useRef<HTMLButtonElement>(null);
@@ -114,6 +116,7 @@ export function ServiceRow({ id, name, logo, grip, badge, text, state, todo, ena
           ref={main}
           type="button"
           className="svc__main"
+          title={tip}
           tabIndex={tabIndex}
           onClick={onOpen}
           onKeyDown={(e) => {

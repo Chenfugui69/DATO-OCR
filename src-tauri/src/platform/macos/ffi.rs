@@ -116,6 +116,11 @@ extern "C" {
         displays: *mut CGDirectDisplayID,
         count: *mut u32,
     ) -> i32;
+    pub fn CGGetOnlineDisplayList(
+        max: u32,
+        displays: *mut CGDirectDisplayID,
+        count: *mut u32,
+    ) -> i32;
     pub fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     pub fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
     pub fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
@@ -246,6 +251,31 @@ extern "C" {
     pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     pub fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source: bool) -> i32;
+}
+
+pub type CGImageSourceRef = *mut c_void;
+
+#[link(name = "ImageIO", kind = "framework")]
+extern "C" {
+    pub static kCGImagePropertyPixelWidth: CFStringRef;
+    pub static kCGImagePropertyPixelHeight: CFStringRef;
+    pub static kCGImagePropertyOrientation: CFStringRef;
+    pub static kCGImageSourceCreateThumbnailFromImageAlways: CFStringRef;
+    pub static kCGImageSourceCreateThumbnailWithTransform: CFStringRef;
+    pub static kCGImageSourceThumbnailMaxPixelSize: CFStringRef;
+
+    pub fn CGImageSourceCreateWithData(data: CFDataRef, options: CFDictionaryRef) -> CGImageSourceRef;
+    pub fn CGImageSourceGetPrimaryImageIndex(source: CGImageSourceRef) -> usize;
+    pub fn CGImageSourceCopyPropertiesAtIndex(
+        source: CGImageSourceRef,
+        index: usize,
+        options: CFDictionaryRef,
+    ) -> CFDictionaryRef;
+    pub fn CGImageSourceCreateThumbnailAtIndex(
+        source: CGImageSourceRef,
+        index: usize,
+        options: CFDictionaryRef,
+    ) -> CGImageRef;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]

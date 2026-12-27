@@ -16,6 +16,7 @@ import { FolderPlus, RotateCcw } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { useElementSize } from '@/lib/hooks';
 import { DEFAULT_GROUPS, DEFAULT_TOOLS, MID_ACTIONS, TAIL_ACTIONS, TOOL_ORDER, type CaptureSettings } from '@/lib/types';
 import { Button } from '@/ui/controls';
 import { popupMenu } from '@/ui/nativeMenu';
@@ -167,6 +168,7 @@ export function ToolbarOrder({ value, onChange }: { value: Order & Pick<CaptureS
   const [expanded, setExpanded] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<HTMLDivElement>(null);
+  const barSize = useElementSize(barRef, { width: 600, height: 44 });
   const groupBoxRef = useRef<HTMLDivElement>(null);
   const groupRowRef = useRef<HTMLDivElement>(null);
   const newZoneRef = useRef<HTMLDivElement>(null);
@@ -184,12 +186,12 @@ export function ToolbarOrder({ value, onChange }: { value: Order & Pick<CaptureS
   const groupOf = (entry: string) => groups.find((g) => GROUP_PREFIX + g.id === entry);
   const labelOf = (id: string) => {
     const g = groupOf(id);
-    if (g) return groupLabel(g, t);
+    if (g) return groupLabel(g, t, hidden);
     return (TOOL_ORDER as string[]).includes(id) || id === 'undo' ? t(`tools.${id}`) : t(`actions.${id}`);
   };
   const iconOf = (id: string) => {
     const g = groupOf(id);
-    return g ? groupIcon(g) : itemIcon(id);
+    return g ? groupIcon(g, hidden) : itemIcon(id);
   };
 
   // 页面在拖动途中被关掉：别把浮着的图标留在那儿
@@ -359,7 +361,7 @@ export function ToolbarOrder({ value, onChange }: { value: Order & Pick<CaptureS
   const rename = async (groupId: string) => {
     const g = order.toolbarGroups.find((x) => x.id === groupId);
     if (!g) return;
-    const name = await promptDialog({ title: t('settings.toolbarGroups.renameTitle'), initial: groupLabel(g, t), placeholder: t('settings.toolbarGroups.namePlaceholder') });
+    const name = await promptDialog({ title: t('settings.toolbarGroups.renameTitle'), initial: groupLabel(g, t, hidden), placeholder: t('settings.toolbarGroups.namePlaceholder') });
     if (name === null) return;
     emit({ ...order, toolbarGroups: order.toolbarGroups.map((x) => (x.id === groupId ? { ...x, name: name.trim() } : x)) });
   };
@@ -381,7 +383,7 @@ export function ToolbarOrder({ value, onChange }: { value: Order & Pick<CaptureS
     const candidates = groups.filter((g) => canJoin(order, id, g.id));
     void popupMenu([
       ...(candidates.length
-        ? [{ label: t('settings.toolbarGroups.putInto'), submenu: candidates.map((g) => ({ label: groupLabel(g, t), onSelect: () => putIntoGroup(id, g.id) })) }]
+        ? [{ label: t('settings.toolbarGroups.putInto'), submenu: candidates.map((g) => ({ label: groupLabel(g, t, hidden), onSelect: () => putIntoGroup(id, g.id) })) }]
         : []),
       { label: t('settings.toolbarGroups.newGroup'), onSelect: () => void newGroup(id) },
     ]);
@@ -424,7 +426,7 @@ export function ToolbarOrder({ value, onChange }: { value: Order & Pick<CaptureS
   return (
     <div ref={rootRef} className="tb-order" data-toolbar-style={value.toolbarStyle ?? 'flat'}>
       <div className="tb-order__preview">
-        <div ref={barRef} className="an-toolbar cn-glass tb-order__bar">
+        <div ref={barRef} className="an-toolbar cn-glass tb-order__bar" data-wrapped={barSize.height > 60 || undefined}>
           {LISTS.map((list, gi) => (
             <div className="tb-order__cluster" key={list}>
               {gi > 0 && <span className="an-sep" />}
@@ -454,7 +456,7 @@ export function ToolbarOrder({ value, onChange }: { value: Order & Pick<CaptureS
             data-over={drop?.over === 'group' || undefined}
           >
             <button type="button" className="tb-order__group-name" title={t('settings.toolbarGroups.rename')} onClick={() => void rename(open.id)}>
-              {groupLabel(open, t)}
+              {groupLabel(open, t, hidden)}
             </button>
             <div ref={groupRowRef} className="an-toolbar cn-glass tb-order__bar tb-order__bar--group">
               {open.items.map((id) => button(id, { group: open.id }))}

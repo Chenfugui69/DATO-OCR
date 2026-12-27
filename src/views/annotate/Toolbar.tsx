@@ -9,6 +9,7 @@ import {
   Circle,
   CloudUpload,
   Download,
+  DraftingCompass,
   Eraser,
   Focus,
   Grid2x2,
@@ -344,13 +345,17 @@ export interface ToolbarGroup {
 export const GROUP_PREFIX = 'group:';
 
 /** 内置组的图标（用户新建的组用组里第一个按钮的图标） */
-const GROUP_ICONS: Record<string, ActionIcon> = { recognize: ScanSearch };
+const GROUP_ICONS: Record<string, ActionIcon> = { recognize: ScanSearch, markers: DraftingCompass };
 
-/** 组的名字：用户起的；没起就用内置的叫法（识别），再不然用组里第一个按钮的名字 */
-export function groupLabel(g: ToolbarGroup, t: (k: string) => string): string {
+/** 用户自己建的组拿哪个按钮当代表：第一个没藏起来的。藏了的还当代表，看着就像隐藏没生效 */
+const standIn = (g: ToolbarGroup, hidden?: string[]) => g.items.find((id) => !hidden?.includes(id)) ?? g.items[0] ?? '';
+
+/** 组的名字：用户起的；没起就用内置的叫法（识别、更多标注），再不然用组里第一个按钮的名字 */
+export function groupLabel(g: ToolbarGroup, t: (k: string) => string, hidden?: string[]): string {
   if (g.name.trim()) return g.name.trim();
   if (g.id === 'recognize') return t('actions.recognize');
-  const first = g.items[0] ?? '';
+  if (g.id === 'markers') return t('tools.markers');
+  const first = standIn(g, hidden);
   return (TOOLS as string[]).includes(first) ? t(`tools.${first}`) : t(`actions.${first}`);
 }
 
@@ -359,8 +364,8 @@ export function itemIcon(id: string): ActionIcon {
   return (TOOLS as string[]).includes(id) ? TOOL_ICONS[id as Tool] : (ACTION_ICONS[id as ActionId] ?? Square);
 }
 
-export function groupIcon(g: ToolbarGroup): ActionIcon {
-  return GROUP_ICONS[g.id] ?? itemIcon(g.items[0] ?? '');
+export function groupIcon(g: ToolbarGroup, hidden?: string[]): ActionIcon {
+  return GROUP_ICONS[g.id] ?? itemIcon(standIn(g, hidden));
 }
 
 export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar(
@@ -425,8 +430,8 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
     return (
       <ToolButton
         key={entry}
-        icon={current ? itemIcon(current) : (groupIcons?.[g.id] ?? groupIcon(g))}
-        label={direct ? direct.label : groupLabel(g, t)}
+        icon={current ? itemIcon(current) : (groupIcons?.[g.id] ?? groupIcon(g, hidden))}
+        label={direct ? direct.label : groupLabel(g, t, hidden)}
         active={openGroup === g.id || !!current}
         groupId={g.id}
         members={g.items}

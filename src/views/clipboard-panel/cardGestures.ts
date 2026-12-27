@@ -267,7 +267,7 @@ export function useCardDrag(opts: {
         setDragging(ids);
         // 影子跟着鼠标走（拖出窗口也看得见）；拖好几张时先把它们收拢到手上这张
         if (ids.length > 1) restore = gather(ids, el);
-        // 手上那张画在最上面（粘贴的顺序还是列表里的顺序）
+        // 手上那张画在最上面（粘贴的顺序还是勾选的顺序）
         const shown = [id, ...ids.filter((x) => x !== id)];
         // 拖好几张时影子是一小摞、摆在鼠标右下方（和 macOS 系统拖拽的样子一样）：告诉影子窗口
         // "按住的点"在卡片左上角外面一点，鼠标就落在那一摞的左上方
@@ -415,15 +415,19 @@ export function useCardDrag(opts: {
   return { dragging, onPointerDown };
 }
 
-/** 按住某个修饰键（Shift、Ctrl）的状态；窗口失焦时当松开 */
-export function useKeyHeld(key: 'Shift' | 'Control', active = true): boolean {
+/**
+ * 按住某个修饰键的状态；窗口失焦时当松开。
+ * Pick 是按住了就能点选的键：Windows 的 Ctrl、macOS 的 ⌘。macOS 上 Control + 单击是系统右键，按住 Control 时不能冒出
+ * 勾选框，照着点只会弹菜单。Control 两个都算（面板里 Control + 数字也能勾）
+ */
+export function useKeyHeld(key: 'Shift' | 'Control' | 'Pick', active = true): boolean {
   const [held, setHeld] = useState(false);
   useEffect(() => {
     if (!active) {
       setHeld(false);
       return;
     }
-    const sync = (e: KeyboardEvent) => setHeld(key === 'Shift' ? e.shiftKey : e.ctrlKey || e.metaKey);
+    const sync = (e: KeyboardEvent) => setHeld(key === 'Shift' ? e.shiftKey : key === 'Pick' && isMac ? e.metaKey : e.ctrlKey || e.metaKey);
     const reset = () => setHeld(false);
     window.addEventListener('keydown', sync);
     window.addEventListener('keyup', sync);

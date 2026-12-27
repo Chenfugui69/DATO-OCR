@@ -47,8 +47,8 @@ export function OcrHistoryPage() {
 
   // 多选（按住 Ctrl 点选 / 框选）、复制、拖出窗口粘贴，和剪贴板一样（见 cardGestures）
   const { picked, toggle: togglePick, clear: clearPicks } = useMultiPick(bodyRef, true);
-  const ctrlHeld = useKeyHeld('Control');
-  const pickMode = ctrlHeld || picked.size > 0;
+  const pickHeld = useKeyHeld('Pick');
+  const pickMode = pickHeld || picked.size > 0;
   useEffect(() => clearPicks(), [debounced, clearPicks]);
   const pickRanks = useMemo(() => pickOrder(picked, items), [picked, items]);
   const pickedInOrder = () => [...pickRanks.keys()];
@@ -145,7 +145,7 @@ export function OcrHistoryPage() {
                   onClick={(e) => !modKey(e) && void ocr.openRecord(r.id).catch(notify.error)}
                   onPointerDown={(e) => onPointerDown(e, r.id)}
                 >
-                  {pickMode && <PickCheck checked={picked.has(r.id)} onToggle={() => togglePick(r.id)} />}
+                  {pickMode && <PickCheck checked={picked.has(r.id)} index={pickRanks.get(r.id)} onToggle={() => togglePick(r.id)} />}
                   <div className="ocr-item__thumb">{r.imagePath && <img src={assetUrl(r.imagePath)} alt="" loading="lazy" decoding="async" />}</div>
                   <div className="ocr-item__main">
                     <div className="ocr-item__text">{r.preview || t('ocr.nothing')}</div>

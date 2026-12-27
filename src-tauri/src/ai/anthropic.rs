@@ -126,7 +126,7 @@ pub async fn stream(
     let url = format!("{}/v1/messages", root(base));
     let bodies = bodies(params, messages);
     let (mut resp, used) =
-        send_first_ok(&bodies, |body| headers(client.post(&url), key).json(body)).await?;
+        send_first_ok(&bodies, || headers(client.post(&url), key)).await?;
     if used > 0 && params.effort.is_some() {
         on_piece(Piece::Notice(NOTICE_NO_THINKING));
     }

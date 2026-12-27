@@ -2,7 +2,7 @@
 //! 用户掐头去尾、选倍速后再保存。
 //!
 //! - 视频：取一段、变速（声音保持音调），按设置里的画质 / 编码器重新编码；两条音轨顺带混成一条
-//!   （设置里开了"独立音轨"就各自保留）
+//!   （设置里开了"独立音轨"就各自保留）。没剪、只是混音的，macOS 上画面原样拷，不重新编码
 //! - GIF：解码、只留那一段、按倍速改帧间隔，重新编码
 //!
 //! 剪辑窗口直接关掉 = 按原样保存（录好的东西不会因为手滑丢掉）；要扔掉得点"不要了"。
@@ -18,6 +18,7 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use crate::error::{AppError, AppResult};
 use crate::gif_record::{self, RecordFormat, Stats};
 use crate::platform::{self, VideoEdit};
+use crate::settings::RecordSettings;
 use crate::state::state;
 use crate::{events, wm};
 
@@ -213,8 +214,26 @@ fn close_window(app: &AppHandle) {
     });
 }
 
+/// 照这些设置录，录完要不要再导出一份（见 `finalize`）：录的时候就得给那一份留出地方
+pub fn exports_after(rec: &RecordSettings, format: RecordFormat) -> bool {
+    rec.edit_before_save
+        || match format {
+            RecordFormat::Mp4 => {
+                rec.system_audio && rec.microphone && !rec.separate_audio_tracks
+            }
+            _ => crate::record_fx::Decor::from_settings(rec).is_some(),
+        }
+}
+
+/// 导出的那份至少多大：编码和原片一样，大小按留下的那段长短算。宁可往小了估，估大了会把存得下的也拦住；
+/// 真不够的话导出时自己会报
+fn export_size(source: u64, edit: &VideoEdit, duration_ms: u64) -> u64 {
+    let kept = edit.end_ms.min(duration_ms).saturating_sub(edit.start_ms);
+    (source as f64 * kept as f64 / duration_ms.max(1) as f64 / edit.speed.max(1.0)) as u64
+}
+
 /// 收尾：要剪辑的先剪，视频有两条音轨的混成一条（开了"独立音轨"就不混），动图要画进度条 / 播放时间的
-/// 重新编码一遍，然后保存。出错就提示，原文件尽量照样保存。存下来了返回 true
+/// 重新编码一遍，然后保存。出错、盘上放不下就提示，原文件尽量照样保存。存下来了返回 true
 pub fn finalize(
     app: &AppHandle,
     tmp: &Path,
@@ -224,6 +243,8 @@ pub fn finalize(
 ) -> bool {
     // 导出、保存要一会儿：这期间别被自动重启打断（见 `webview_env`）
     let _work = crate::webview_env::working(crate::webview_env::Work::Encode);
+    // 也别让电脑自己休眠；屏幕熄不熄随它
+    let _awake = platform::keep_awake(false);
     // 剪辑范围是整段、1 倍速：当成没剪
     let edit = edit.filter(|e| {
         e.start_ms > 0 || e.end_ms < stats.duration_ms || (e.speed - 1.0).abs() > 0.001
@@ -240,6 +261,8 @@ pub fn finalize(
     if !needs_export {
         return report(app, gif_record::save(app, tmp, stats, format), format);
     }
+    // 用户没剪也没要进度条，只是把两种声音合成一条
+    let only_mix = edit.is_none() && decor.is_none();
     let edit = edit.unwrap_or(VideoEdit {
         start_ms: 0,
         end_ms: stats.duration_ms.max(1),
@@ -252,15 +275,25 @@ pub fn finalize(
             .unwrap_or_default(),
         format.ext()
     ));
-    if edit.start_ms > 0
-        || (edit.speed - 1.0).abs() > 0.001
-        || edit.end_ms < stats.duration_ms
-        || format == RecordFormat::Mp4
+    // 放不下就别动手：不然忙活半天，把盘写满了才失败，这期间别的程序也写不了东西
+    let source = std::fs::metadata(tmp).map_or(0, |m| m.len());
+    let need = export_size(source, &edit, stats.duration_ms);
+    let free = tmp.parent().and_then(platform::free_space);
+    let fits = free.is_none_or(|free| free >= need);
+    if fits
+        && (edit.start_ms > 0
+            || (edit.speed - 1.0).abs() > 0.001
+            || edit.end_ms < stats.duration_ms
+            || format == RecordFormat::Mp4)
     {
         wm::toast(app, "info", "正在导出…");
     }
     let started = std::time::Instant::now();
     let result = match format {
+        _ if !fits => {
+            tracing::warn!(?free, need, "盘上放不下导出的那一份");
+            Err(AppError::no_space())
+        }
         RecordFormat::Mp4 => {
             platform::export_video(tmp, &out, edit, gif_record::video_encoding(&rec), mix).map(
                 |()| Stats {
@@ -299,7 +332,12 @@ pub fn finalize(
         Err(err) => {
             let _ = std::fs::remove_file(&out);
             tracing::error!("导出剪辑失败：{err}");
-            wm::toast(app, "error", format!("剪辑失败，按原样保存：{err}"));
+            let what = if only_mix {
+                format!("两种声音没有合成一条，按原样保存：{err}")
+            } else {
+                format!("剪辑失败，按原样保存：{err}")
+            };
+            wm::toast(app, "error", what);
             report(app, gif_record::save(app, tmp, stats, format), format)
         }
     }
@@ -329,5 +367,43 @@ mod tests {
         assert!(!valid(300, 100, 1.0, 500));
         assert!(!valid(200, u64::MAX, 1.0, 500));
         assert!(!valid(0, 500, f64::NAN, 500));
+    }
+
+    /// 导出要多大地方：只混音的和原片一样大；剪短、加速的跟着变小，一小时里剪十秒不能因为盘不够原片大就不让剪；
+    /// 放慢的不往大了算
+    #[test]
+    fn an_export_needs_as_much_room_as_what_is_kept() {
+        const HOUR: u64 = 3_600_000;
+        let size = |start_ms, end_ms, speed| export_size(3600, &VideoEdit { start_ms, end_ms, speed }, HOUR);
+        assert_eq!(size(0, HOUR, 1.0), 3600);
+        assert_eq!(size(60_000, 70_000, 1.0), 10);
+        assert_eq!(size(0, HOUR, 4.0), 900);
+        assert_eq!(size(0, HOUR, 0.25), 3600);
+        assert_eq!(export_size(3600, &VideoEdit { start_ms: 0, end_ms: 1, speed: 1.0 }, 0), 0);
+    }
+
+    /// 录的时候就知道录完要不要再导出一份：先剪辑的、两种声音要合成一条的、动图要画进度条的
+    #[test]
+    fn recordings_that_get_exported_are_known_up_front() {
+        let plain = RecordSettings {
+            edit_before_save: false,
+            system_audio: true,
+            microphone: true,
+            separate_audio_tracks: false,
+            progress: "off".into(),
+            ..RecordSettings::default()
+        };
+        let after = |change: fn(&mut RecordSettings), format| {
+            let mut rec = plain.clone();
+            change(&mut rec);
+            exports_after(&rec, format)
+        };
+        use RecordFormat::{Gif, Mp4};
+        assert!(after(|_| {}, Mp4) && !after(|_| {}, Gif));
+        assert!(!after(|r| r.separate_audio_tracks = true, Mp4));
+        assert!(!after(|r| r.microphone = false, Mp4) && !after(|r| r.system_audio = false, Mp4));
+        assert!(after(|r| r.progress = "bar".into(), Gif));
+        assert!(after(|r| (r.edit_before_save, r.microphone) = (true, false), Mp4));
+        assert!(after(|r| r.edit_before_save = true, Gif));
     }
 }

@@ -195,7 +195,7 @@ mod tests {
     use super::*;
 
     fn line(text: &str, x: f64, y: f64, width: f64) -> SysOcrLine {
-        SysOcrLine { text: text.into(), x, y, width, height: 28.0, confidence: 1.0 }
+        SysOcrLine { text: text.into(), x, y, width, height: 28.0, confidence: 1.0, words: Vec::new() }
     }
 
     #[test]

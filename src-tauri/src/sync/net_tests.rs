@@ -19,6 +19,7 @@ use crate::error::AppResult;
 use crate::storage::sync::Peer;
 
 const CODE: &str = "48312290";
+const BIG_IMAGE: usize = 40 << 20;
 const LOOPBACK: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
 #[derive(Default)]
@@ -75,7 +76,11 @@ impl Backend for MockHost {
         }]
     }
     fn content(&self, id: i64, _: bool) -> Option<Content> {
-        (id == 7).then(|| Content::Text("最近一条".into()))
+        match id {
+            7 => Some(Content::Text("最近一条".into())),
+            8 => Some(Content::Image(vec![0; BIG_IMAGE], "image/png")),
+            _ => None,
+        }
     }
     fn latest(&self) -> Option<Content> {
         self.content(7, false)
@@ -419,6 +424,46 @@ async fn web_pairing_items_and_push() {
     assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// 手机正慢慢下一张大图时停掉服务（切到离线、关掉局域网同步）：一秒内断开，剩下的不再发
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_host_cuts_a_big_image_in_the_middle() {
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let backend = Arc::new(MockHost::default());
+    let phone = Peer {
+        device_id: "phone".into(),
+        name: "iPhone".into(),
+        platform: "ios".into(),
+        kind: "web".into(),
+        role: "member".into(),
+        secret: Sha256::digest(b"tok").to_vec(),
+        address: None,
+        code: None,
+        last_seen: None,
+        created_at: 0,
+    };
+    backend.members.lock().insert("phone".into(), (phone, None));
+    let server = Server::start(backend, LOOPBACK, 0).unwrap();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(64 * 1024).unwrap();
+    let mut conn = socket.connect(SocketAddr::new(LOOPBACK, server.port)).await.unwrap();
+    conn.write_all(b"GET /api/items/8/image HTTP/1.1\r\nhost: pc\r\nauthorization: Bearer tok\r\n\r\n").await.unwrap();
+    let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = got.clone();
+    let download = tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n @ 1..) = conn.read(&mut buf).await {
+            count.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(got.load(std::sync::atomic::Ordering::SeqCst) > 1000 && !download.is_finished(), "还没下到一半");
+    drop(server);
+    tokio::time::timeout(Duration::from_secs(1), download).await.expect("一秒了还没断开").unwrap();
+    assert!(got.load(std::sync::atomic::Ordering::SeqCst) < BIG_IMAGE / 2);
+}
+
 // ───────────── 内存里的 WebDAV 服务（够测试用的最小子集） ─────────────
 
 #[derive(Default)]
@@ -559,6 +604,7 @@ async fn webdav_group_and_sync_between_two_devices() {
             },
             Arc::new(move |r, live| {
                 let _ = tx.send((r, live));
+                true
             }),
             Arc::new(move |next: Option<&HashSet<String>>| match next {
                 Some(s) => {
@@ -607,4 +653,88 @@ async fn webdav_group_and_sync_between_two_devices() {
     assert_eq!(devices.len(), 2);
     drop(a);
     drop(b);
+}
+
+/// 切到离线时没收下的，联网后还能收到；收下的当场就记账，中途停掉再来不会又收一遍；
+/// 新设备只收最近几条，下一轮也不会把更早的倒进来
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webdav_records_are_settled_one_by_one() {
+    use super::crypto;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (url, fs) = start_mem_dav().await;
+    let account = Account { url, user: "me".into(), password: "app-pass".into(), folder: "D".into() };
+    let client = member::http_client();
+    let key = Dav::new(client.clone(), &account).unwrap().open_group("sync-pass", FAST).await.unwrap();
+    // 另一台设备发上来的一条，发出时间在多少分钟以前
+    let put = |id: &str, minutes: i64| {
+        let mut record = text_record(id, "cccccccccccccccc", id);
+        record.sent_at = crate::storage::now_ms() - minutes * 60_000;
+        let name = webdav::item_name(&record, "cccccccccccccccc");
+        fs.files.lock().insert(format!("/dav/D/items/{name}"), crypto::seal(&key, &record.encode(), b"dato-cor/webdav/record"));
+    };
+    for i in 0..13 {
+        put(&format!("day{i:02}"), 600 - i * 10);
+    }
+    for i in 0..3 {
+        put(&format!("week{i}"), 3 * 24 * 60 + i);
+    }
+    let seen: Arc<Mutex<Option<HashSet<String>>>> = Arc::default();
+    let online = Arc::new(AtomicBool::new(true));
+    let start = |tx: std::sync::mpsc::Sender<String>, pause: Duration| {
+        let (seen, online) = (seen.clone(), online.clone());
+        Runner::start(
+            client.clone(),
+            webdav::Config {
+                account: account.clone(),
+                key,
+                my_id: "bbbbbbbbbbbbbbbb".into(),
+                my_name: "B".into(),
+                platform: "macos".into(),
+                interval: Duration::from_millis(50),
+            },
+            Arc::new(move |r, _| {
+                if !online.load(SeqCst) {
+                    return false;
+                }
+                let _ = tx.send(r.id);
+                std::thread::sleep(pause);
+                true
+            }),
+            Arc::new(move |next: Option<&HashSet<String>>| match next {
+                Some(s) => {
+                    *seen.lock() = Some(s.clone());
+                    None
+                }
+                None => seen.lock().clone(),
+            }),
+        )
+        .unwrap()
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let got = |ms: u64| -> Vec<String> {
+        std::thread::sleep(Duration::from_millis(ms));
+        rx.try_iter().collect()
+    };
+    let runner = start(tx.clone(), Duration::ZERO);
+    let first: Vec<String> = (3..13).map(|i| format!("day{i:02}")).collect();
+    assert_eq!(tokio::task::block_in_place(|| got(900)), first);
+
+    // 离线：下了一条但没收，也不接着下后面的
+    online.store(false, SeqCst);
+    put("late1", 2);
+    put("late2", 1);
+    assert!(tokio::task::block_in_place(|| got(300)).is_empty());
+    online.store(true, SeqCst);
+    assert_eq!(tokio::task::block_in_place(|| got(500)), ["late1", "late2"]);
+    drop(runner);
+
+    // 正在收第一条时被停掉：这一条收完就记上，重新连上只收剩下的
+    put("cut1", 0);
+    put("cut2", 0);
+    let runner = start(tx.clone(), Duration::from_millis(400));
+    assert_eq!(tokio::task::block_in_place(|| got(250)), ["cut1"]);
+    drop(runner);
+    assert!(tokio::task::block_in_place(|| got(400)).is_empty());
+    let _runner = start(tx.clone(), Duration::ZERO);
+    assert_eq!(tokio::task::block_in_place(|| got(500)), ["cut2"]);
 }

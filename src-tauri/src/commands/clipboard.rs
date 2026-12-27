@@ -49,6 +49,13 @@ pub async fn clipboard_gif_preview(app: AppHandle, id: i64) -> AppResult<Option<
         .map_err(|e| crate::error::AppError::msg(e.to_string()))?
 }
 
+/// 图片文件看大图用的一份（JPEG / PNG 的字节）。空的 = 没有更清楚的，接着用卡片上那张。只收历史 ID，不接受路径
+#[tauri::command]
+pub async fn clipboard_large_preview(app: AppHandle, id: i64) -> AppResult<tauri::ipc::Response> {
+    let bytes = blocking(move || clipboard::large_preview(&app, id)).await?;
+    Ok(tauri::ipc::Response::new(bytes.unwrap_or_default()))
+}
+
 /// 来源应用图标的主色：{图标路径: "#rrggbb"}。
 #[tauri::command]
 pub async fn clipboard_icon_colors(

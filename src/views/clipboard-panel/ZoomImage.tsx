@@ -40,8 +40,11 @@ const MAX_FRAME = 0.3;
 /** 从"适应窗口"上滚开要攒到的幅度，刚好比 zoomAt 里吸附的 3% 多一点 */
 const LEAVE_FIT = 0.031;
 
-/** size：图片的原始像素尺寸，知道的话传进来（不用等图片加载完才知道怎么摆）；加载完以图片自己报的为准 */
-export function ZoomImage({ src, size, keys = false }: { src: string | undefined; size?: Size; keys?: boolean }) {
+/**
+ * size：图片的原始像素尺寸，知道的话传进来（不用等图片加载完才知道怎么摆）；加载完以图片自己报的为准。
+ * standIn：src 是缩小过的一份，按 size 摆，不看图片自己报的；换成更清楚的一份时缩放、位置都不动
+ */
+export function ZoomImage({ src, size, standIn = false, keys = false }: { src: string | undefined; size?: Size; standIn?: boolean; keys?: boolean }) {
   const { t } = useTranslation();
   const box = useRef<HTMLDivElement>(null);
   const [nat, setNat] = useState<Size | null>(size ?? null);
@@ -54,8 +57,10 @@ export function ZoomImage({ src, size, keys = false }: { src: string | undefined
   const [shown, setShown] = useState(src);
   if (shown !== src) {
     setShown(src);
-    setNat(size ?? null);
-    setViewState({ scale: null, x: 0, y: 0 });
+    if (!standIn || !size || size.w !== nat?.w || size.h !== nat.h) {
+      setNat(size ?? null);
+      setViewState({ scale: null, x: 0, y: 0 });
+    }
   }
 
   useLayoutEffect(() => {
@@ -266,6 +271,7 @@ export function ZoomImage({ src, size, keys = false }: { src: string | undefined
         draggable={false}
         className={animate ? 'zoom-image__img--animate' : undefined}
         onLoad={(e) => {
+          if (standIn && size) return;
           const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
           if (w && h && (w !== nat?.w || h !== nat?.h)) setNat({ w, h });
         }}

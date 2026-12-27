@@ -224,6 +224,19 @@ fn effective_sync(s: &crate::settings::Settings) -> crate::settings::SyncSetting
     cfg
 }
 
+/// 切到离线：各条路马上断开。只丢连接，不碰设置、配对和账号，之后的 `reconfigure` 再按设置收拾。
+///
+/// 不能只靠 `reconfigure`：它要排在上一次后面，上一次可能正停在钥匙串弹框上等人点，这期间网盘还在传
+pub fn pause(app: &AppHandle) {
+    let st = state(app);
+    let svc = &st.sync;
+    cancel_join(app);
+    stop_server(app);
+    *svc.member.lock() = None;
+    *svc.webdav.lock() = None;
+    changed(app);
+}
+
 /// 按设置把各条路开起来 / 关掉。设置、配对关系变了都调一次，没变的部分不动。
 pub fn reconfigure(app: &AppHandle) {
     let st = state(app);
@@ -268,7 +281,10 @@ pub fn reconfigure(app: &AppHandle) {
                 device_name(app)
             );
             let mut slot = svc.webdav.lock();
-            if slot.as_ref().map(|(f, _)| f) != Some(&fingerprint) {
+            // 取密码可能停在钥匙串弹框上，这期间也许已经切到离线了（见 `pause`）。拿着锁看，两边总有一边关得掉它
+            if net::require_online(app).is_err() {
+                *slot = None;
+            } else if slot.as_ref().map(|(f, _)| f) != Some(&fingerprint) {
                 *slot = None;
                 match start_webdav(app, account, key, settings.webdav_interval) {
                     Ok(runner) => *slot = Some((fingerprint, runner)),
@@ -298,6 +314,10 @@ fn ensure_server(app: &AppHandle, port: u16) {
     }
     lan.advertiser = None;
     lan.server = None;
+    // 同网盘那处：`reconfigure` 读完设置之后可能又切到离线了
+    if net::require_online(app).is_err() {
+        return;
+    }
     let backend: Arc<dyn Backend> = Arc::new(AppBackend { app: app.clone() });
     let bind = if test_loopback() {
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
@@ -353,7 +373,9 @@ fn ensure_member(app: &AppHandle, peer: Peer) {
     };
     let on_record = {
         let app = app.clone();
-        Arc::new(move |record: SyncRecord| receive(&app, record, Via::Host, true))
+        Arc::new(move |record: SyncRecord| {
+            receive(&app, record, Via::Host, true);
+        })
     };
     let on_address = {
         let app = app.clone();
@@ -364,8 +386,12 @@ fn ensure_member(app: &AppHandle, peer: Peer) {
                 .with(|c| peers::seen(c, &host_id, Some(&addr.to_string())));
         })
     };
-    let member = Member::start(creds, on_record, on_address);
-    *st.sync.member.lock() = Some((peer.device_id, member));
+    let mut slot = st.sync.member.lock();
+    // 同上面网盘那处：解密的时候可能已经切到离线了
+    if net::require_online(app).is_err() {
+        return;
+    }
+    *slot = Some((peer.device_id, Member::start(creds, on_record, on_address)));
 }
 
 // ───────────────────────── 发出 / 收到 ─────────────────────────
@@ -535,8 +561,17 @@ fn dispatch(app: &AppHandle, record: &SyncRecord, via: &Via) {
 }
 
 /// 收到其他设备的一条记录。`live` = 刚复制的，可以直接放进本机剪贴板。
-pub fn receive(app: &AppHandle, record: SyncRecord, via: Via, live: bool) {
-    if net::require_online(app).is_err() || record.origin == device_id(app) || !mark_seen(app, &record) {
+/// 返回 false = 正好切到离线了，没收：网盘那边不能记成处理过，联网以后还要再取
+pub fn receive(app: &AppHandle, record: SyncRecord, via: Via, live: bool) -> bool {
+    if net::require_online(app).is_err() {
+        return false;
+    }
+    take(app, record, via, live);
+    true
+}
+
+fn take(app: &AppHandle, record: SyncRecord, via: Via, live: bool) {
+    if record.origin == device_id(app) || !mark_seen(app, &record) {
         return;
     }
     let st = state(app);

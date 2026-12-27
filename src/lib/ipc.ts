@@ -219,16 +219,29 @@ export const popmenu = {
   close: (seq: number) => call<void>('popmenu_close', { seq }),
 };
 
+/** 拼图里一块摆在哪（原图像素）。数组从底到顶 */
+type Placement = { index: number; x: number; y: number };
+
+/** 答后端第几次问。`annotationAt`：标注层左上角，没画是 null；`failed`：交不出来，正在自动打码还是导出失败 */
+export type HandOver = { ask: number; annotationAt: [number, number] | null; failed: 'redacting' | 'broken' | null };
+
 export const editor = {
   current: () => call<EditorDoc | null>('editor_current'),
   finish: (meta: {
     docId: string;
     action: EditorAction;
     annotationAt: [number, number] | null;
-    placements?: { index: number; x: number; y: number }[];
+    placements?: Placement[];
   }, png: Uint8Array) =>
     callRaw<void>('editor_finish', meta, png),
-  close: () => call<void>('editor_close'),
+  /** 点了「完成」、已经复制好：关窗，焦点还给截图前的程序。平常关窗用窗口自己的 close() */
+  done: (docId: string) => call<void>('editor_done', { docId }),
+  /** 拼图换了摆法。没输出就关窗时后端照它存进截图库 */
+  arranged: (docId: string, placements: Placement[]) => call<void>('editor_arranged', { docId, placements }),
+  /** 图上画了第一笔，或者撤销、删到一笔不剩 */
+  drawn: (docId: string, drawn: boolean) => call<void>('editor_drawn', { docId, drawn }),
+  /** 后端来要合并以后画的标注（`editor-hand-over`），答给它 */
+  handOver: (meta: HandOver, png: Uint8Array) => callRaw<void>('editor_hand_over', meta, png),
   openShot: (id: number) => call<void>('editor_open_shot', { id }),
 };
 
@@ -239,6 +252,11 @@ export const clipboard = {
   pinImage: (id: number) => call<void>('clipboard_pin_image', { id }),
   /** 单张图片文件的预览，返回数据目录相对路径。沿用旧版 GIF 的命令。 */
   filePreview: (id: number) => call<string | null>('clipboard_gif_preview', { id }),
+  /** 图片文件看大图用的一份；没有比卡片上那张更清楚的是 null */
+  largePreview: async (id: number) => {
+    const bytes = new Uint8Array(await call<ArrayBuffer>('clipboard_large_preview', { id }));
+    return bytes.length ? new Blob([bytes], { type: bytes[0] === 0x89 ? 'image/png' : 'image/jpeg' }) : null;
+  },
   /** 来源应用图标的主色：{图标路径: '#rrggbb'}，算不出的没有 */
   iconColors: (icons: string[]) => call<Record<string, string>>('clipboard_icon_colors', { icons }),
   /** 文件卡片的大图标（系统给这个文件的图标），取不到是 null */

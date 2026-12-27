@@ -12,15 +12,15 @@ import { useTranslation } from 'react-i18next';
 
 import { useEvent } from '@/lib/events';
 import { useElementSize } from '@/lib/hooks';
-import { editor, redact as redactIpc } from '@/lib/ipc';
+import { editor, redact as redactIpc, reportError } from '@/lib/ipc';
 import { isMac, shotUrl } from '@/lib/platform';
 import { useSettings } from '@/lib/settings';
-import { attachZoom, createStepper, createZoomGate, scrollPx, wheelPx } from '@/lib/wheel';
+import { attachZoom, createStepper, createZoomGate, scrollPx, wheelPx, wheelTicks } from '@/lib/wheel';
 import { DEFAULT_GROUPS, MID_ACTIONS, TAIL_ACTIONS, type EditorAction, type EditorDoc } from '@/lib/types';
 import { Spinner } from '@/ui/controls';
 import { notify, Tooltip } from '@/ui/overlays';
 import { TitleBar } from '@/ui/TitleBar';
-import { blockDuringRedact, cancelRedact, runRedact, useChatRedact, useRedactBusy } from '@/views/annotate/autoRedact';
+import { blockDuringRedact, cancelRedact, redactBusy, runRedact, useChatRedact, useRedactBusy } from '@/views/annotate/autoRedact';
 import { useRedactProfile } from '@/views/annotate/redactProfiles';
 import { AnnotationEngine, toolOf } from '@/views/annotate/engine';
 import { BRUSH_RANGE, defaultToolOptions, PEN_RANGE, watermarkOf, type Tool, type ToolOptions } from '@/views/annotate/model';
@@ -32,13 +32,17 @@ import { GroupBar, SubToolbar, TOOL_KEYS, Toolbar, useGroupAnchor, useToolAnchor
 
 import { clampZoom, fitZoom, nextTarget, PAD, snapZoom, stepZoom, wholeZoom, zoomLimits, zoomOf, type Room, type Zoom } from './zoom';
 import { CollageEditor } from './CollageEditor';
+import { handOver, reportDrawn } from './handOver';
+import { historyKey, isHeld, tooLongToPaste } from './keys';
+import { releaseOnClose } from './release';
 
 const engine = new AnnotationEngine();
+/** 引擎里的标注画在哪份图上。换图时引擎晚一步才清空，不能只看页面拿到了哪份 */
+let drawnOn: string | null = null;
 /** 图下面留的空：工具条离底 14、二级菜单在它上面 8（高 40），再留 12。按两条都在算，不跟着二级菜单开关变 ——
  *  变的话一点工具图就跳一下，滚动条忽有忽无还会让图重新缩放。工具条换成两行时跟着它的高度走 */
 const bottomRoom = (barHeight: number) => 14 + barHeight + 8 + 40 + 12;
 const NO_IMAGE = { width: 1, height: 1 };
-const TOO_LONG_TO_PASTE = 8000;
 /** 滚轮调粗细：一格一档 */
 const wheelStep = createStepper();
 
@@ -56,6 +60,9 @@ export default function EditorView() {
     setSource(d);
   }, []);
   useEvent('editor-open', adopt);
+  useEvent('editor-hand-over', ({ ask, docId }) => {
+    handOver(ask, drawnOn === docId ? engine : null, redactBusy()).catch((err: unknown) => reportError('editor-hand-over', err));
+  });
   useEffect(() => {
     const seq = sequence.current;
     editor.current().then((d) => {
@@ -63,21 +70,7 @@ export default function EditorView() {
     }).catch(notify.error);
   }, [adopt]);
 
-  // 关闭只是隐藏窗口。只在真正关掉时放掉全部图片，不能把最小化或被别的窗口挡住算作关闭。
-  useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState !== 'hidden') return;
-      const seq = sequence.current;
-      const win = getCurrentWindow();
-      void Promise.all([win.isVisible(), win.isMinimized()])
-        .then(([visible, minimized]) => {
-          if (!visible && !minimized && seq === sequence.current && document.visibilityState === 'hidden') adopt(null);
-        })
-        .catch(() => undefined);
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [adopt]);
+  useEffect(() => releaseOnClose(document, editor.current, () => sequence.current, () => adopt(null)), [adopt]);
 
   // 同一个窗口切换模式。排版时不挂载标注引擎，回车、撤销和拖动都只由当前模式处理。
   if (source?.collage) return <CollageEditor key={source.id} docId={source.id} collage={source.collage} />;
@@ -111,7 +104,10 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
   useEffect(() => engine.expectFrost(frost), [frost]);
   const [ready, setReady] = useState(false);
   const profile = useRedactProfile(cfg, doc?.id);
-  const chat = useChatRedact(ready ? engine.backdrop.pixels : null, profile.kinds, engine.scale);
+  // 头像多大、昵称在哪按图自己的倍率算。engine.scale 是窗口所在那块屏的，只管笔画粗细：
+  // 外接一倍屏上打开两倍屏截的图，拿它去找就全找不到
+  const ownScale = doc?.scale ?? null;
+  const chat = useChatRedact(ready ? engine.backdrop.pixels : null, profile.kinds, ownScale);
   const [shown, setShown] = useState(false);
   const [busy, setBusy] = useState(false);
   const exporting = useRef(false);
@@ -147,6 +143,7 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
   useLayoutEffect(() => {
     const gen = ++generation.current;
     engine.reset();
+    drawnOn = doc?.id ?? null;
     setReady(false);
     setShown(false);
     setTool(null);
@@ -154,8 +151,10 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
     wheelZoom.current = null;
     anchor.current = null;
     scroller.current?.scrollTo(0, 0);
+    let stopReport: (() => void) | undefined;
     if (doc) {
       engine.setClip({ x: 0, y: 0, width: doc.width, height: doc.height });
+      stopReport = reportDrawn(engine, (drawn) => void editor.drawn(doc.id, drawn).catch((err: unknown) => reportError('editor-drawn', err)));
       fetch(shotUrl(doc.imageId))
         .then((r) => r.blob())
         .then((b) => createImageBitmap(b, { colorSpaceConversion: 'none' }))
@@ -175,6 +174,8 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
     const canvases = [committed.current, drafting.current];
     return () => {
       generation.current = gen + 1;
+      drawnOn = null;
+      stopReport?.();
       cancelRedact(true);
       engine.attach(null, null);
       dropBitmap();
@@ -395,11 +396,12 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
 
   /** ✓ / Enter：复制后关窗。超过 8000px 的长图很多程序粘贴不了，改为保存（规格 03 §7）。 */
   const done = useCallback(async () => {
-    if (doc && doc.height > TOO_LONG_TO_PASTE) {
+    if (!doc) return;
+    if (tooLongToPaste(doc.height)) {
       notify.info(t('editor.tooLongSave'));
       void finish('save');
     } else if (await finish('copy')) {
-      void getCurrentWindow().close();
+      await editor.done(doc.id).catch(notify.error);
     }
   }, [doc, finish, t]);
 
@@ -413,7 +415,7 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
       chat: chat.read,
       kinds: profile.kinds,
       clip: { x: 0, y: 0, width: doc.width, height: doc.height },
-      scale: engine.scale,
+      scale: ownScale,
       mosaic: () => optionsRef.current.mosaic,
       stillValid: () => gen === generation.current,
     });
@@ -465,8 +467,9 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
       }
       const px = scrollPx(e).y;
       if (!overDock || !px) return;
-      // 一整格的鼠标滚轮（Windows）要自己补上平滑，连着拨从上一格要去的地方接着加；macOS 的在 Rust 里已经拆成小步了
-      if (isMac || Math.abs(px) < 60 || document.documentElement.dataset.reducedMotion === 'true') {
+      // 一整格的鼠标滚轮（Windows）要自己补上平滑，连着拨从上一格要去的地方接着加；macOS 的在 Rust 里已经拆成小步了。
+      // 是不是一整格看拨了几格，不看多少像素：显示缩放 175% 时一格只有 57 像素
+      if (isMac || wheelTicks(e) === 0 || document.documentElement.dataset.reducedMotion === 'true') {
         el.scrollTop += px;
         return;
       }
@@ -513,6 +516,7 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
       if (engine.text) return;
       // 水印文字之类的输入框里打字：不当快捷键
       if ((e.target as Element | null)?.closest?.('input, textarea')) return;
+      if (isHeld(e)) return void e.preventDefault();
       if (e.key === 'Escape' && engine.waitingSecondClick) return void (e.preventDefault(), engine.cancelDraft());
       const ctrl = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
@@ -526,7 +530,8 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
         const g = geo.current;
         return zoomTo(stepZoom(g.z, k === '=' || k === '+' ? 1 : -1, zoomLimits(g.img, g.room)));
       }
-      if (ctrl && k === 'z') return void (e.preventDefault(), engine.undo());
+      const history = historyKey(e);
+      if (history) return void (e.preventDefault(), history === 'undo' ? engine.undo() : engine.redo());
       // 选中的标注调图层：⌘] 上移、⌘[ 下移，加 Shift 直接到最上 / 最下
       if (ctrl && engine.selected && (e.code === 'BracketRight' || e.code === 'BracketLeft')) {
         e.preventDefault();
@@ -557,7 +562,8 @@ function ImageEditor({ doc }: { doc: EditorDoc | null }) {
   return (
     <div className="ed-root">
       <TitleBar
-        title={doc ? `${t('editor.title')}  ·  ${doc.width} × ${doc.height}` : t('editor.title')}
+        title={t('editor.title')}
+        detail={doc && `${doc.width} × ${doc.height}`}
         extra={
           doc && (
             <Tooltip content={target ? `${t(`editor.zoom_${target}`)} · ${zoomTip}` : zoomTip} shortcut={target ? 'Ctrl+0' : undefined}>

@@ -94,8 +94,8 @@ export function LibraryPage() {
 
   // 多选（按住 Ctrl 点选 / 框选）、复制、拖出窗口粘贴，和剪贴板一样（见 cardGestures）
   const { picked, toggle: togglePick, clear: clearPicks } = useMultiPick(bodyRef, true);
-  const ctrlHeld = useKeyHeld('Control');
-  const pickMode = ctrlHeld || picked.size > 0;
+  const pickHeld = useKeyHeld('Pick');
+  const pickMode = pickHeld || picked.size > 0;
   useEffect(() => clearPicks(), [filter, debounced, clearPicks]);
   const pickRanks = useMemo(() => pickOrder(picked, shots), [picked, shots]);
   const pickedInOrder = () => [...pickRanks.keys()];
@@ -193,6 +193,7 @@ export function LibraryPage() {
                     index={i}
                     selected={selected === s.id}
                     picked={picked.has(s.id)}
+                    pickIndex={pickRanks.get(s.id)}
                     dragging={draggingIds.has(s.id)}
                     pickMode={pickMode}
                     playing={playing === s.id}
@@ -288,6 +289,7 @@ const ShotCard = memo(function ShotCard({
   index,
   selected,
   picked,
+  pickIndex,
   dragging,
   pickMode,
   playing,
@@ -297,6 +299,8 @@ const ShotCard = memo(function ShotCard({
   index: number;
   selected: boolean;
   picked: boolean;
+  /** 第几个勾的，没勾是 undefined */
+  pickIndex?: number;
   dragging: boolean;
   pickMode: boolean;
   /** 鼠标停在上面、正在播放的 GIF */
@@ -346,7 +350,7 @@ const ShotCard = memo(function ShotCard({
         onMouseLeave={s.kind === 'gif' ? () => actions.hover(s.id, false) : undefined}
         title={`${formatDateTime(s.createdAt)} · ${s.width}×${s.height} · ${formatBytes(s.sizeBytes)}`}
       >
-        {pickMode && <PickCheck checked={picked} onToggle={() => actions.togglePick(s.id)} />}
+        {pickMode && <PickCheck checked={picked} index={pickIndex} onToggle={() => actions.togglePick(s.id)} />}
         <div className="shot__thumb">
           {/* GIF 平时是第一帧的缩略图，鼠标移上去才播（一页动图一起播太吵，也费电） */}
           <img src={assetUrl(playing ? s.filePath : (s.thumbPath ?? s.filePath))} alt="" loading="lazy" decoding="async" draggable={false} />

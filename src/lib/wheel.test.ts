@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { NOTCH, createStepper, isPinchWheel, speedInDelta, wheelPx, zoomFactor } from './wheel';
+import { NOTCH, createStepper, isPinchWheel, speedInDelta, wheelPx, wheelTicks, zoomFactor } from './wheel';
 
 describe('createStepper', () => {
   it('一格正好一档，拨得再快也不跳档', () => {
@@ -82,6 +82,12 @@ describe('wheelPx', () => {
 describe('Windows 上的一格', () => {
   const notch = (dir: 1 | -1, scale: number, ctrlKey = false) => ({ deltaX: 0, deltaY: (-dir * 100) / scale, deltaMode: 0, ctrlKey, wheelDeltaY: dir * 120 });
   const pinch = (deltaY: number) => ({ deltaX: 0, deltaY, deltaMode: 0, ctrlKey: true, wheelDeltaY: deltaY > 0 ? -120 : 120 });
+
+  // 编辑窗口的工具条、主窗口顶栏上滚：一整格才补平滑。看像素的话 175% 时一格 57 像素，会被当成触控板，一跳一跳
+  it('是不是一整格看旧字段，跟显示缩放没关系；触控板的一大步不算', () => {
+    for (const scale of [1, 1.5, 1.75, 2.5]) expect(wheelTicks(notch(-1, scale))).toBe(-1);
+    expect(wheelTicks({ deltaX: 0, deltaY: 90, deltaMode: 0, wheelDeltaY: -270 })).toBe(0);
+  });
 
   it('显示缩放 100% 到 300%，按不按 Ctrl，拨一格都是一整格，不会当成捏合', () => {
     for (const scale of [1, 1.25, 1.5, 1.75, 2, 3]) {

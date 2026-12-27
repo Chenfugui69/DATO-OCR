@@ -864,20 +864,22 @@ html[data-view='capture']:has([data-low]) .cn-toaster {
   background: rgba(255, 255, 255, 0.2);
 }
 
-/* 上下都放不下时工具条进到选区里面：加一层更不透明的底，免得和截图内容糊在一起 */
-.cap-root[data-toolbar-style='glass'] .cap-toolbar--inside.cn-glass {
-  background-color: var(--cn-glass-bg-thick);
+/* 上下都放不下时工具条进到选区里面，底下的画面没有压暗：半透明的再厚一档，免得和截图里的字糊在一起。
+   磨砂的已经模糊了，不用 */
+.cap-root[data-toolbar-style='glass'] .cap-toolbar--inside {
+  --an-bar-bg: var(--cn-glass-bg-chrome);
 }
 
 /* 磨砂玻璃工具条：底图是冻结画面缩小模糊后的图（glassOf），整屏大小铺开、按工具条自己的位置
    （--gx / --gy，和它的 translate 一样）往回挪，露出来的正好是它底下那块画面。纯页面画的，拖动时每一帧都在。
    录制的工具条、录制栏、移动把手也一样：录制时露出来的是真实桌面、底图是开始截图时的画面，
    工具条大多在选区外面，那里一般不怎么变，模糊之后看不出差别。
-   由上下略有差异的染色保持对比度。冻结画面已经模糊，不能再叠一层实色。 */
+   底图上罩的那层颜色和设置预览、编辑窗口的磨砂一样浓（annotate.css 的 --an-bar-bg）。别往下变淡：
+   浅色主题截深色的编辑器、深色主题截白底网页时，图标和底会糊成一片 */
 .cap-root[data-toolbar-style='frosted'][data-glass-ready] :is(.an-toolbar, .an-subtoolbar, .an-groupbar, .rec-move) {
   background-color: transparent;
   background-image:
-    linear-gradient(var(--cn-glass-bg), var(--cn-glass-bg-thin)),
+    linear-gradient(var(--an-bar-bg), var(--an-bar-bg)),
     var(--cap-glass);
   background-size:
     auto,
@@ -887,17 +889,6 @@ html[data-view='capture']:has([data-low]) .cn-toaster {
     calc(var(--gx, 0px) * -1) calc(var(--gy, 0px) * -1);
   background-repeat: no-repeat;
   backdrop-filter: none;
-}
-
-/* 半透明、磨砂的条底下什么颜色都可能有：灰字改成接近正文的深浅，深色主题里选中的按钮改成蓝底白字，
-   不然压在反色的画面上对比度不到 4.5。只改条上的这几样，录制栏的弹层是实底的，照常 */
-.cap-root:not(.an-flat) :is(.rec-time:not(.is-warn), .rec-swatches__icon, .an-range__value, .an-hint) {
-  color: color-mix(in srgb, var(--cn-label) 92%, transparent);
-}
-[data-theme='dark'] .cap-root:not(.an-flat) :is(.an-btn--active, .an-size--active, .an-choice--active, .an-groupbar__item--active, .an-groupbar__item--hint:not([data-tool='mosaic']), .rec-format--on) {
-  --cn-accent-subtle: color-mix(in srgb, var(--cn-accent-solid) 55%, transparent);
-  --cn-accent-on-subtle: #fff;
-  --cn-accent: #fff;
 }
 
 .cap-intent {
@@ -1800,22 +1791,22 @@ html[data-view='capture']:has([data-low]) .cn-toaster {
     0 0 0 1px var(--cn-edge),
     var(--cn-shadow-thumb);
 }
-.an-flat .rec-move.cn-glass {
+[data-toolbar-style='flat'] .rec-move.cn-glass {
   background: var(--cn-bg-elevated);
   backdrop-filter: none;
   box-shadow:
     inset 0 0 0 1px var(--cn-edge),
     var(--cn-shadow-thumb);
 }
-.an-flat .rec-move::before {
+[data-toolbar-style='flat'] .rec-move::before {
   display: none;
 }
 .rec-move:hover {
-  color: var(--cn-accent);
+  color: var(--an-accent, var(--cn-accent));
 }
 .rec-move--dragging {
   cursor: grabbing;
-  color: var(--cn-accent);
+  color: var(--an-accent, var(--cn-accent));
 }
 /* 准备时选区底部正中的提示：格式、麦克风、声音 */
 .rec-hints {

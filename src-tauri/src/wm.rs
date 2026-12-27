@@ -489,6 +489,7 @@ pub fn retitle(app: &AppHandle) {
         (crate::ai::WINDOW, "AI 对话 - DATO OCR"),
         (crate::editor::WINDOW, "编辑图片 - DATO OCR"),
         (crate::ocr::WINDOW, "文字识别 - DATO OCR"),
+        (crate::record_edit::WINDOW, "剪辑录制 - DATO OCR"),
     ] {
         if let Some(window) = app.get_webview_window(label) {
             let _ = window.set_title(&crate::i18n::localize(title));

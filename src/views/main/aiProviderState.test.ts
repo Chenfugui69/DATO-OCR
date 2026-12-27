@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { AppError } from '@/lib/ipc';
 import type { AiProvider, Settings } from '@/lib/types';
 
 import { brandOf } from './aiPresets';
@@ -42,6 +43,9 @@ describe('一行右边写什么', () => {
   it('Antigravity 看装没装、登没登录', () => {
     const agy = service('a', { kind: 'antigravity', baseUrl: '', models: ['default'] });
     expect(aiState(agy, false).key).toBe('agyChecking');
+    // 没查成就别再写「正在检查」：离线模式下根本不会去查
+    expect(aiState(agy, false, undefined, new AppError('offline', '已开启完全离线模式'))).toEqual({ key: 'agyOffline', todo: false });
+    expect(aiState(agy, false, undefined, new Error('x')).key).toBe('agyFailed');
     expect(aiState(agy, false, { installed: false, version: null, loggedIn: false })).toEqual({ key: 'agyMissing', todo: true });
     expect(aiState(agy, false, { installed: true, version: '1', loggedIn: false })).toEqual({ key: 'agySignedOut', todo: true });
     const ready = { installed: true, version: '1', loggedIn: true };

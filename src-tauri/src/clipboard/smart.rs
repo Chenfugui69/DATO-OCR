@@ -239,7 +239,7 @@ pub async fn suggest(app: AppHandle, ai: bool) -> AppResult<Suggestion> {
     }
     if ai {
         if state(&app).settings.read().general.offline_mode {
-            return Err(AppError::msg("已开启离线模式，AI 对话不可用"));
+            return Err(AppError::Offline(crate::ai::OFFLINE));
         }
         let (ids, reason) = ask_model(&app, &ctx, &items).await?;
         return Ok(Suggestion {

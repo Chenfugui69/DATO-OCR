@@ -1307,11 +1307,6 @@ html[data-view='ai'] body {
   min-width: 0;
   min-height: 0;
 }
-/* 标题是这段对话的名字，不是窗口的名字：小一号、灰的，不抢下面的字 */
-.ai-win .cn-titlebar__title {
-  font: 500 13px/18px var(--cn-font-sans);
-  color: var(--cn-label-secondary);
-}
 /* 侧栏开着：红黄绿灯在侧栏上，对话这边的标题不用再让位 */
 .ai-win.has-hist .cn-titlebar {
   padding-left: 20px;

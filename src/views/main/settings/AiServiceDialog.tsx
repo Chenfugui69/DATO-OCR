@@ -16,7 +16,7 @@ import { notify } from '@/ui/overlays';
 import { AiLogo } from '@/views/translate/ProviderLogo';
 
 import { brandOf } from '../aiPresets';
-import { clearGoneModels, isStockName, isUntouched, nameFromUrl, uniqueName } from '../aiProviderState';
+import { clearGoneModels, isOffline, isStockName, isUntouched, nameFromUrl, uniqueName } from '../aiProviderState';
 import { isLocalAiUrl, normalizeAiBaseUrl } from '../aiUrl';
 import { Field } from '../serviceParts';
 import { SettingsDialog, type SetSettings } from '../settingsParts';
@@ -398,7 +398,8 @@ export const useAntigravityStatus = (enabled: boolean) => useQuery({ queryKey: [
 function AntigravityStatusRows() {
   const { t } = useTranslation();
   const status = useAntigravityStatus(true);
-  const s = status.data;
+  // 没查成时不拿上一次的结果说事
+  const s = status.error ? undefined : status.data;
   const command = !s ? null : !s.installed ? AGY_INSTALL : s.loggedIn ? null : 'agy login';
   const link = (href: string, label: string) => (
     <a
@@ -415,7 +416,12 @@ function AntigravityStatusRows() {
   return (
     <div className="svc-agy">
       <div className="svc-agy__head">
-        {s?.installed && s.loggedIn ? (
+        {status.error ? (
+          // 没查成就说没查成：离线时点「重新检查」也还是查不了，一直写着「正在检查」会让人干等
+          <span className={isOffline(status.error) ? undefined : 'set-row__error'}>
+            {isOffline(status.error) ? t('settings.ai.agy.offline') : messageOf(status.error)}
+          </span>
+        ) : s?.installed && s.loggedIn ? (
           <span className="set-row__ok">{t('settings.ai.agy.ready', { version: s.version ?? '' })}</span>
         ) : (
           <span>{!s ? t('settings.ai.agy.checking') : s.installed ? t('settings.ai.agy.signedOut') : t('settings.ai.agy.missing')}</span>

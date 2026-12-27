@@ -1,21 +1,25 @@
 // 设置里 AI 服务列表的规则：一行写什么状态、哪个是默认、删掉之后要跟着清什么。不碰界面，单独写了测试。
 
+import { AppError } from '@/lib/ipc';
 import type { AiProvider, AiSettings, AntigravityStatus, Settings } from '@/lib/types';
 
 import { aiHost, isLocalAiUrl } from './aiUrl';
 
 /** 一行右边那句话（文案在 settings.ai.state.*）。`todo`：还差一步没配好，用主色提醒去处理 */
 export interface AiState {
-  key: 'off' | 'agyChecking' | 'agyMissing' | 'agySignedOut' | 'agyReady' | 'noUrl' | 'noKey' | 'noModel' | 'ready' | 'unknown';
+  key: 'off' | 'agyChecking' | 'agyOffline' | 'agyFailed' | 'agyMissing' | 'agySignedOut' | 'agyReady' | 'noUrl' | 'noKey' | 'noModel' | 'ready' | 'unknown';
   todo: boolean;
 }
 
-/** `hasKey` 还没查回来时是 undefined：先不下结论，免得一打开闪一下「还没填密钥」 */
-export function aiState(p: AiProvider, hasKey: boolean | undefined, agy?: AntigravityStatus | null): AiState {
+/**
+ * `hasKey` 还没查回来时是 undefined：先不下结论，免得一打开闪一下「还没填密钥」。
+ * `agyError`：Antigravity 的状态没查成。离线模式下就查不了，不能一直写着「正在检查」
+ */
+export function aiState(p: AiProvider, hasKey: boolean | undefined, agy?: AntigravityStatus | null, agyError?: unknown): AiState {
   const is = (key: AiState['key'], todo = false): AiState => ({ key, todo });
   if (!p.enabled) return is('off');
   if (p.kind === 'antigravity') {
-    if (!agy) return is('agyChecking');
+    if (!agy) return is(isOffline(agyError) ? 'agyOffline' : agyError ? 'agyFailed' : 'agyChecking');
     if (!agy.installed) return is('agyMissing', true);
     if (!agy.loggedIn) return is('agySignedOut', true);
     return p.models.length ? is('agyReady') : is('noModel', true);
@@ -24,6 +28,8 @@ export function aiState(p: AiProvider, hasKey: boolean | undefined, agy?: Antigr
   if (!hasKey && !isLocalAiUrl(p.baseUrl)) return hasKey === undefined ? is('unknown') : is('noKey', true);
   return p.models.length ? is('ready') : is('noModel', true);
 }
+
+export const isOffline = (err: unknown) => err instanceof AppError && err.code === 'offline';
 
 /** 没有单独指定模型时用的是哪个。和后端 ai::resolve 同一条规则：默认模型还在就是它，不然是第一个开着、有模型的 */
 export function defaultTarget(ai: Pick<AiSettings, 'providers' | 'defaultModel'>): { provider: AiProvider; model: string } | null {

@@ -90,6 +90,13 @@ impl Session {
     fn restores_focus(&self) -> bool {
         !self.focus_moved.load(Ordering::SeqCst)
     }
+
+    /// 截图前的前台窗口，留给编辑窗口：在那里点「完成」以后还回去（见 `editor::done`）。
+    /// 中途用户自己打开了别的窗口就不还
+    pub fn focus_back(&self) -> Option<WindowHandle> {
+        self.previous.filter(|_| self.restores_focus())
+    }
+
     pub fn monitor(&self, id: MonitorId) -> Option<&MonitorShot> {
         self.monitors.iter().find(|m| m.info.id == id)
     }
@@ -511,12 +518,13 @@ fn start(app: &AppHandle, intent: CaptureIntent, instant: bool, nested: bool) ->
             app,
             action,
             Arc::new(image),
-            info.bounds,
             info.scale_factor,
             source_app,
             false,
             None,
-        );
+            None,
+        )
+        .map(drop);
     }
     let capture_ms = started.elapsed().as_millis() as u64;
     if capture_ms > 100 * shots.len() as u64 {
@@ -1334,14 +1342,15 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
         let pad = (f64::from(look.padding) * monitor.scale_factor).round() as u32;
         if meta.action == FinishAction::Arrange {
             let parts = crate::editor::Collage::prepare(&shot.image, &pieces, layer, look.rgba(), pad)?;
-            end_session(app, session.id, false);
-            return crate::editor::open_collage(
-                app,
-                parts,
-                monitor,
-                session.source_app.clone(),
+            let selections: Vec<_> = frames.iter().map(|f| f.rect).collect();
+            let captured = crate::editor::Captured {
+                app: session.source_app.clone(),
                 annotated,
-            );
+                previous: session.focus_back(),
+                secret: session.secrets.known(meta.monitor_id, &selections) == Some(true),
+            };
+            end_session(app, session.id, false);
+            return crate::editor::open_collage(app, parts, monitor, captured);
         }
         let (image, at) = imaging::collage(&shot.image, &pieces, layer, look.rgba(), pad)?;
         let global = PhysicalRect::new(
@@ -1382,11 +1391,12 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
             image.clone(),
             (global.x, global.y),
             monitor.scale_factor,
+            Some(monitor.scale_factor),
             Some(Box::new(move || end_session(&end_app, session_id, false))),
         )?;
         if st.settings.read().capture.save_to_library {
             let (app, scale) = (app.clone(), monitor.scale_factor);
-            std::thread::spawn(move || {
+            library::later(move || {
                 if let Err(err) = library::add(&app, &image, "normal", source_app, annotated, scale) {
                     tracing::warn!("写入截图库失败：{err}");
                 }
@@ -1414,11 +1424,11 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
             &app,
             meta.action,
             image,
-            global,
             monitor.scale_factor,
             source_app,
             annotated,
             known,
+            None,
         ) {
             tracing::error!("截图完成动作失败：{err}");
             wm::toast(&app, "error", err.to_string());
@@ -1428,28 +1438,42 @@ pub fn finish(app: &AppHandle, meta: FinishMeta, annotation_png: Vec<u8>) -> App
 }
 
 /// `secret`：图里有没有两步验证的二维码，还不知道是 None。有的话走另一条路：能复制、能另存，
-/// 但不进截图库和历史，识字前先抹掉，发出去之前先问（见 totp/guard.rs）
+/// 但不进截图库和历史，识字前先抹掉，发出去之前先问（见 totp/guard.rs）。
+/// `shelf`：还会接着改的图（拼图窗口里的）在截图库里是哪一条；截完直接输出的是 None，每次存一条。
+/// 返回图真的给出去了没有：保存框里点了取消、问过之后不发了，是 false
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn perform(
     app: &AppHandle,
     action: FinishAction,
     image: Arc<RgbaImage>,
-    at: PhysicalRect,
     scale: f64,
     source_app: Option<String>,
     annotated: bool,
     secret: Option<bool>,
-) -> AppResult<()> {
+    shelf: Option<Arc<library::Shelf>>,
+) -> AppResult<bool> {
     let st = state(app);
     let settings = settings_for(&st.settings.read().capture, &image);
-    // 截图库写入（PNG 编码 + 缩略图）放在用户可感知的动作之后，别拖慢"复制"
-    let add_to_library = || -> Option<i64> {
+    // 截图库写入（扫二维码 + PNG 编码 + 缩略图）放在用户可感知的动作之后，在旁边做，别拖慢"复制"：
+    // 一张 5K 的图要一秒多，拼图窗口等它的话按钮一直转圈
+    let add_to_library = || {
         if !settings.save_to_library {
-            return None;
+            return;
         }
-        library::add(app, &image, "normal", source_app.clone(), annotated, scale)
-            .map_err(|err| tracing::warn!("写入截图库失败：{err}"))
-            .ok()
+        let (app, image, source_app) = (app.clone(), image.clone(), source_app.clone());
+        let add = move |shelf: Option<&library::Shelf>| {
+            let stored = match shelf {
+                Some(shelf) => shelf.put(&app, &image, source_app, annotated, scale),
+                None => library::add(&app, &image, "normal", source_app, annotated, scale),
+            };
+            if let Err(err) = stored {
+                tracing::warn!("写入截图库失败：{err}");
+            }
+        };
+        match shelf.clone() {
+            Some(shelf) => shelf.give_later(move |shelf| add(Some(shelf))),
+            None => library::later(move || add(None)),
+        }
     };
     match action {
         FinishAction::Copy => {
@@ -1474,12 +1498,19 @@ pub(crate) fn perform(
                         "已复制。图里有两步验证的二维码，没有存进截图库和剪贴板历史"
                     },
                 );
-                return Ok(());
+                return Ok(true);
             }
             drop(payload);
             if save {
-                let path = auto_save_path(&settings)?;
-                write_image_file(&image, &path, &settings, scale)?;
+                let write = || {
+                    let path = auto_save_path(&settings)?;
+                    write_image_file(&image, &path, &settings, scale)?;
+                    Ok(path)
+                };
+                match &shelf {
+                    Some(shelf) => shelf.save_once(&image, write)?,
+                    None => write().map(drop)?,
+                }
                 wm::toast(app, "success", "已复制并保存");
             } else {
                 wm::toast(app, "success", "已复制到剪贴板");
@@ -1487,22 +1518,24 @@ pub(crate) fn perform(
             add_to_library();
         }
         FinishAction::Save => {
-            // 截图库那份在旁边存：存之前要扫一遍有没有两步验证的二维码，别让「另存为」等它
-            if settings.save_to_library {
-                let (app, image, source_app) = (app.clone(), image.clone(), source_app.clone());
-                std::thread::spawn(move || {
-                    if let Err(err) = library::add(&app, &image, "normal", source_app, annotated, scale) {
-                        tracing::warn!("写入截图库失败：{err}");
-                    }
-                });
+            // 截完就走的图，点了取消也在截图库里留一份；拼图窗口里的还开着，取消了回去接着排，
+            // 这时存的是没调好的稿子
+            let staying = shelf.is_some();
+            if !staying {
+                add_to_library();
             }
-            if let Some(path) = ask_save_path(app, &settings)? {
-                write_image_file(&image, &path, &settings, scale)?;
-                wm::toast(app, "success", "已保存");
+            let Some(path) = ask_save_path(app, &settings)? else {
+                return Ok(false);
+            };
+            write_image_file(&image, &path, &settings, scale)?;
+            wm::toast(app, "success", "已保存");
+            if staying {
+                add_to_library();
             }
         }
+        // 截图界面里点「贴图」贴在选区原地，不走这里（见 `finish`）；从拼图窗口贴的没有原来的位置
         FinishAction::Pin => {
-            pin::create(app, image.clone(), (at.x, at.y), scale, None)?;
+            pin::create_centered(app, image.clone(), Some(scale))?;
             add_to_library();
         }
         FinishAction::Ocr | FinishAction::Translate => {
@@ -1513,10 +1546,14 @@ pub(crate) fn perform(
                 guard::tell_kept_out(app);
                 None
             } else if settings.save_to_library {
-                // 遮罩扫整屏时没看到就先存（识字要用它的编号），旁边再仔细看一眼：整屏里很小的码会漏
-                library::add_then_check(app, &image, source_app, annotated, scale)
-                    .map_err(|err| tracing::warn!("写入截图库失败：{err}"))
-                    .ok()
+                match &shelf {
+                    // 拼图窗口打开时已经仔细看过了，这里再看一眼很快
+                    Some(shelf) => shelf.put(app, &image, source_app, annotated, scale),
+                    // 遮罩扫整屏时没看到就先存（识字要用它的编号），旁边再仔细看一眼：整屏里很小的码会漏
+                    None => library::add_then_check(app, &image, source_app, annotated, scale),
+                }
+                .map_err(|err| tracing::warn!("写入截图库失败：{err}"))
+                .ok()
             } else {
                 None
             };
@@ -1524,7 +1561,10 @@ pub(crate) fn perform(
         }
         // 图里有两步验证的二维码，问过用户、不发了。要发出去的一律仔细看一眼，不只听遮罩扫整屏的结果
         FinishAction::Ai | FinishAction::Upload
-            if (secret == Some(true) || guard::has_secret(&image)) && !guard::confirm_send(app) => {}
+            if (secret == Some(true) || guard::has_secret(&image)) && !guard::confirm_send(app) =>
+        {
+            return Ok(false);
+        }
         FinishAction::Ai => {
             let attached = ai::store_image(app, image.clone());
             ai::open_window(
@@ -1538,7 +1578,7 @@ pub(crate) fn perform(
             add_to_library();
         }
         FinishAction::Upload => {
-            // 先进截图库：上传失败了图还在，可以去截图库里再传
+            // 上传失败了图也在截图库里，可以去那里再传
             add_to_library();
             // 这里是 `finish` 自己开的线程（不在异步运行时上），可以就地等上传完
             crate::upload::upload_image_blocking(app, &image)?;
@@ -1549,7 +1589,7 @@ pub(crate) fn perform(
         | FinishAction::Video
         | FinishAction::Record => {}
     }
-    Ok(())
+    Ok(true)
 }
 
 pub fn save_directory(settings: &CaptureSettings) -> std::path::PathBuf {

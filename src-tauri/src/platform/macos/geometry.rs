@@ -118,6 +118,18 @@ pub fn screens() -> Vec<Screen> {
         .collect()
 }
 
+/// 这块屏还接在电脑上没有。熄了屏、镜像了别的屏都算接着（[`screens`] 里可能没有它），拔掉、合上盖子才不算。
+/// 问不出来的也算接着
+pub fn is_connected(id: u32) -> bool {
+    let mut ids = [0u32; 32];
+    let mut count = 0u32;
+    // SAFETY: 缓冲区长度如实传入。
+    let err = unsafe {
+        ffi::CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count)
+    };
+    err != 0 || ids[..count as usize].contains(&id) || screens().iter().any(|s| s.id == id)
+}
+
 fn contains(r: &CGRect, p: CGPoint) -> bool {
     p.x >= r.origin.x
         && p.x < r.origin.x + r.size.width

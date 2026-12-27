@@ -47,6 +47,8 @@ const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 /// 一张长图切开后可能有二三十兆，只按张数算会占太多内存
 const IMAGE_CACHE: usize = 6;
 const IMAGE_CACHE_BYTES: usize = 64 << 20;
+/// 离线模式不看地址，本机跑的模型也一起停。不说清楚的话，用 Ollama 的人会以为是它坏了
+pub(crate) const OFFLINE: &str = "已开启离线模式，AI 已停用（本机的模型也一样）";
 
 fn secret_key(provider_id: &str) -> String {
     format!("ai_key:{provider_id}")
@@ -218,7 +220,7 @@ impl ChatEvent {
                     Some(text.clone()),
                 ),
             },
-            AppError::Setup(_) => (err.code(), crate::i18n::text(err), None),
+            AppError::Setup(_) | AppError::Offline(_) => (err.code(), crate::i18n::text(err), None),
             _ => ("other", crate::i18n::text(err), None),
         };
         Self::Error {
@@ -298,14 +300,15 @@ pub(crate) fn legacy_claude(model: &str) -> bool {
 }
 
 /// 依次试几份请求体：服务不认某个参数（400 / 422）就退到下一份，越往后越保守。
-/// 返回成功的响应和用上的是第几份。
+/// 返回成功的响应和用上的是第几份。请求体里常常带着整张截图，所以走 `net::send`：点了停止、切到离线要能马上断开
 pub(crate) async fn send_first_ok(
     bodies: &[serde_json::Value],
-    send: impl Fn(&serde_json::Value) -> reqwest::RequestBuilder,
+    request: impl Fn() -> reqwest::RequestBuilder,
 ) -> AppResult<(reqwest::Response, usize)> {
     let mut i = 0;
     loop {
-        let resp = send(&bodies[i]).send().await?;
+        let request = request().header(reqwest::header::CONTENT_TYPE, "application/json");
+        let resp = net::send(request, serde_json::to_vec(&bodies[i])?).await?;
         if resp.status().is_success() {
             return Ok((resp, i));
         }
@@ -450,6 +453,9 @@ fn provider(app: &AppHandle, id: &str) -> AppResult<AiProvider> {
 
 /// 向服务商要模型列表（"检测模型"按钮）。
 pub async fn list_models(app: &AppHandle, provider_id: &str) -> AppResult<Vec<String>> {
+    if state(app).settings.read().general.offline_mode {
+        return Err(AppError::Offline(OFFLINE));
+    }
     net::while_online(app, list_models_online(app, provider_id)).await
 }
 
@@ -713,11 +719,7 @@ async fn ready(app: &AppHandle, req: &ChatRequest) -> AppResult<Ready> {
 /// 还没开始就失败的（没有模型、读不到密钥、图没了）也走事件，不让命令报错：前端要靠 code 决定下面给什么按钮
 pub async fn chat(app: AppHandle, req: ChatRequest, channel: Channel<ChatEvent>) -> AppResult<()> {
     if state(&app).settings.read().general.offline_mode {
-        let _ = channel.send(ChatEvent::Error {
-            code: "offline",
-            message: crate::i18n::text("已开启离线模式，AI 对话不可用"),
-            detail: None,
-        });
+        let _ = channel.send(ChatEvent::failed(&AppError::Offline(OFFLINE)));
         return Ok(());
     }
     let Ready {
@@ -897,7 +899,7 @@ async fn complete_inner(
     max_tokens: u32,
 ) -> AppResult<String> {
     if state(app).settings.read().general.offline_mode {
-        return Err(AppError::msg("已开启离线模式，AI 对话不可用"));
+        return Err(AppError::Offline(OFFLINE));
     }
     let (provider, model) = resolve(app, model)?;
     let key = request_key(app, &provider.id)?;
@@ -1098,6 +1100,32 @@ mod tests {
         assert_eq!(db.with(|c| with_stored_key(c, ids)).unwrap(), ["a"]);
     }
 
+    /// 带着大图的请求体切成片发出去，服务器收到的还是完整的 JSON；参数被拒时照样换下一份再试
+    #[tokio::test]
+    async fn big_bodies_arrive_whole_and_still_fall_back() {
+        use axum::http::{HeaderMap, StatusCode};
+        async fn reply(headers: HeaderMap, body: axum::body::Bytes) -> (StatusCode, String) {
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(headers["content-type"], "application/json");
+            assert_eq!(headers["authorization"], "Bearer k");
+            if body.get("effort").is_some() {
+                return (StatusCode::BAD_REQUEST, "unknown parameter".into());
+            }
+            (StatusCode::OK, body["image"].as_str().unwrap().len().to_string())
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/v1", axum::routing::post(reply))
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let image = "A".repeat(3 << 20);
+        let bodies = [serde_json::json!({ "image": image, "effort": "high" }), serde_json::json!({ "image": image })];
+        let (resp, used) = send_first_ok(&bodies, || client.post(&url).bearer_auth("k")).await.unwrap();
+        assert_eq!((used, resp.text().await.unwrap()), (1, image.len().to_string()));
+    }
+
     /// 对话失败的事件：人话和服务给的原文分开给，前端按 code 挑按钮
     #[test]
     fn chat_errors_split_the_plain_words_from_the_detail() {
@@ -1113,6 +1141,11 @@ mod tests {
         // 不是标准状态码、回的也不是 JSON（网关的错误页）、什么都没回：都能显示
         assert_eq!(failed(&error_from(529, "overloaded"))["detail"], "529: overloaded");
         assert_eq!(failed(&error_from(500, ""))["detail"], "500 Internal Server Error");
+
+        // 答到一半切到离线，和一开始就离线一样，下面给「打开设置」
+        let offline = failed(&AppError::Offline("已开启完全离线模式，请先在通用设置中关闭后再试"));
+        assert_eq!(offline["code"], "offline");
+        assert!(offline.get("detail").is_none());
 
         let net = failed(&AppError::Network("无法连接服务器".into()));
         assert_eq!(net["code"], "network");

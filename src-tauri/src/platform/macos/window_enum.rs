@@ -208,6 +208,11 @@ pub fn own_app_active() -> bool {
     NSRunningApplication::currentApplication().isActive()
 }
 
+/// DATO OCR 整个被藏起来了（⌘H、别的程序里按 ⌥⌘H「隐藏其他」）
+pub fn own_app_hidden() -> bool {
+    NSRunningApplication::currentApplication().isHidden()
+}
+
 /// 把这个窗口所属的应用激活，就算系统说它已经在最前面也再激活一次：我们的面板刚收起时，
 /// "最前面的应用"已经报成了它，键盘却可能还在我们手上
 pub fn activate_app(window: WindowHandle) -> bool {

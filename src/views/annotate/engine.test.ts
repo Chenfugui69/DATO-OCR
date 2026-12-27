@@ -1,9 +1,63 @@
 import { describe, expect, it } from 'vitest';
 
 import { AnnotationEngine } from './engine';
-import type { Annotation } from './model';
+import { defaultToolOptions, type Annotation } from './model';
 
 const rect = (id: string): Annotation => ({ kind: 'rect', id, rect: { x: 0, y: 0, width: 10, height: 10 }, color: '#FF3B30', lineWidth: 2, filled: false });
+
+describe('AnnotationEngine 重做', () => {
+  const kinds = (e: AnnotationEngine) => e.annotations.map((a) => a.id);
+
+  it('撤销几步就能重做几步，画过的样子原样回来', () => {
+    const e = new AnnotationEngine();
+    e.addAll([rect('a')]);
+    e.addAll([rect('b')]);
+    e.select('a');
+    e.deleteSelected();
+    expect(kinds(e)).toEqual(['b']);
+    e.undo();
+    e.undo();
+    expect(kinds(e)).toEqual(['a']);
+    e.redo();
+    expect(kinds(e)).toEqual(['a', 'b']);
+    e.redo();
+    expect(kinds(e)).toEqual(['b']);
+    expect(e.canRedo).toBe(false);
+    e.redo();
+    expect(kinds(e)).toEqual(['b']);
+    // 重做过的还能再撤销
+    e.undo();
+    expect(kinds(e)).toEqual(['a', 'b']);
+    expect(e.depth).toBe(2);
+  });
+
+  it('撤销之后又画了新的，就没有可重做的', () => {
+    const e = new AnnotationEngine();
+    e.addAll([rect('a')]);
+    e.undo();
+    expect(e.canRedo).toBe(true);
+    e.addAll([rect('b')]);
+    expect(e.canRedo).toBe(false);
+    e.redo();
+    expect(kinds(e)).toEqual(['b']);
+    e.reset();
+    expect(e.canRedo).toBe(false);
+  });
+
+  it('撤销之后马上又改样式：另算一步，重做不会把它盖掉', () => {
+    const e = new AnnotationEngine();
+    const color = (c: string) => ({ ...defaultToolOptions(), rect: { ...defaultToolOptions().rect, color: c } });
+    e.addAll([rect('a')]);
+    e.select('a');
+    e.applyOptions(color('#111111'));
+    e.undo();
+    e.select('a');
+    e.applyOptions(color('#222222'));
+    expect(e.canRedo).toBe(false);
+    e.undo();
+    expect(e.annotations[0]).toEqual(rect('a'));
+  });
+});
 
 /** 拼图的撤销靠它和框的记录比先后（capture/multiFrames.ts 的 undoesFrames） */
 describe('AnnotationEngine.depth', () => {

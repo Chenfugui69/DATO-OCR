@@ -60,7 +60,8 @@ function useTranslate(text: string, from: string, to: string, provider: string, 
     const id = ++seq.current;
     setState((s) => ({ ...s, loading: true, error: null, quiet: justFailed(provider), turn: id }));
     try {
-      const result = await translate.text({ text, from, to, provider, parallel, fresh: manual });
+      // 重试不用 fresh：那样后端不把它算在这张卡片上，接着改了原文，旧的那次断不掉（失败的本来就没有缓存可读）
+      const result = await translate.text({ text, from, to, provider, parallel, retry: manual });
       if (id !== seq.current) return;
       markWorked(provider);
       setState((s) => ({ ...s, loading: false, result, error: null, source: text, quiet: false, before: s.result?.text ?? null }));

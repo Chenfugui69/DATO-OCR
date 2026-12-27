@@ -16,9 +16,10 @@ export interface PixelSource {
   samplePatches(rects: readonly Rect[], n: number): Uint8ClampedArray;
   /**
    * 一整块像素（不能超出图），一个像素一个 32 位数：0xffBBGGRR。透明的地方按白底算。打码的「模糊」认版面用。
-   * `step`：横竖各隔几个取一个（缩得很小看长图时用），宽高是除下来往上凑整
+   * `step`：横竖各隔几个取一个（缩得很小看长图时用），宽高是除下来往上凑整。`stepY`：竖着隔得不一样时另给，
+   * 一次取稀稀的几十行——WebKit 上从位图读一次要半毫秒，一行行读太慢
    */
-  pixels(rect: Rect, step?: number): Uint32Array;
+  pixels(rect: Rect, step?: number, stepY?: number): Uint32Array;
 }
 
 /** 解析我们自己编码的 24bpp 自下而上 BMP（`imaging::encode_bmp24`）。 */
@@ -42,9 +43,9 @@ export function bmpSource(buffer: ArrayBuffer): PixelSource | null {
     return [data[o + 2] ?? 0, data[o + 1] ?? 0, data[o] ?? 0];
   });
   // 一次几十万个像素，一个个调上面的 read 太慢
-  source.pixels = (r, step = 1) => {
-    const out = new Uint32Array(Math.ceil(r.width / step) * Math.ceil(r.height / step));
-    for (let y = 0, i = 0; y < r.height; y += step) {
+  source.pixels = (r, step = 1, stepY = step) => {
+    const out = new Uint32Array(Math.ceil(r.width / step) * Math.ceil(r.height / stepY));
+    for (let y = 0, i = 0; y < r.height; y += stepY) {
       for (let x = 0, o = offsetOf(r.x, r.y + y); x < r.width; x += step, i += 1, o += bytes * step) out[i] = data[o + 2]! | (data[o + 1]! << 8) | (data[o]! << 16) | (255 << 24);
     }
     return out;
@@ -109,16 +110,16 @@ export function bitmapSource(bitmap: ImageBitmap): PixelSource {
     rects.forEach((r, i) => c.drawImage(bitmap, r.x, r.y, r.width, r.height, 0, i * n, n, n));
     return c.getImageData(0, 0, n, rows).data;
   };
-  source.pixels = (r, step = 1) => {
+  source.pixels = (r, step = 1, stepY = step) => {
     const w = Math.ceil(r.width / step);
-    const h = Math.ceil(r.height / step);
+    const h = Math.ceil(r.height / stepY);
     // 用完就扔：反复用一块大的，几兆一直占着
     const c = context2d(createCanvas(w, h), { willReadFrequently: readBack });
     if (!c) return new Uint32Array(w * h).fill(0xffffffff);
     c.fillStyle = '#fff';
     c.fillRect(0, 0, w, h);
     c.imageSmoothingEnabled = false;
-    c.drawImage(bitmap, r.x, r.y, r.width, r.height, 0, 0, r.width / step, r.height / step);
+    c.drawImage(bitmap, r.x, r.y, r.width, r.height, 0, 0, r.width / step, r.height / stepY);
     return new Uint32Array(c.getImageData(0, 0, w, h).data.buffer);
   };
   return source;
@@ -132,9 +133,9 @@ function makeSource(width: number, height: number, read: (x: number, y: number) 
       if (x < 0 || y < 0 || x >= width || y >= height) return null;
       return read(Math.floor(x), Math.floor(y));
     },
-    pixels(r, step = 1) {
-      const out = new Uint32Array(Math.ceil(r.width / step) * Math.ceil(r.height / step));
-      for (let y = 0, i = 0; y < r.height; y += step) {
+    pixels(r, step = 1, stepY = step) {
+      const out = new Uint32Array(Math.ceil(r.width / step) * Math.ceil(r.height / stepY));
+      for (let y = 0, i = 0; y < r.height; y += stepY) {
         for (let x = 0; x < r.width; x += step, i += 1) {
           const p = read(r.x + x, r.y + y);
           out[i] = p[0] | (p[1] << 8) | (p[2] << 16) | (255 << 24);

@@ -947,10 +947,32 @@ pub async fn editor_finish(app: AppHandle, request: Request<'_>) -> AppResult<()
     blocking(move || editor::finish(&app, meta, body)).await
 }
 
+/// 点了「完成」、图已经复制好：关窗，焦点还给截图前的程序。平常关窗（红灯、⌘W）走窗口自己的关闭
 #[tauri::command]
-pub async fn editor_close(app: AppHandle) -> AppResult<()> {
+pub async fn editor_done(app: AppHandle, doc_id: String) -> AppResult<()> {
     let ui = app.clone();
-    app.run_on_main_thread(move || editor::close(&ui))?;
+    app.run_on_main_thread(move || editor::done(&ui, &doc_id))?;
+    Ok(())
+}
+
+/// 拼图窗口里换了摆法：没输出就关窗时照它存。不写成 async：异步命令是并发跑的，
+/// 连着挪几下时先后会颠倒，记下的就不是最后的样子。这里只记一下，不占主线程
+#[tauri::command]
+pub fn editor_arranged(doc_id: String, placements: Vec<editor::Placement>) {
+    editor::arranged(&doc_id, placements);
+}
+
+/// 图上画了第一笔，或者撤销到一笔不剩。和 `editor_arranged` 一样不写成 async：先后不能颠倒
+#[tauri::command]
+pub fn editor_drawn(doc_id: String, drawn: bool) {
+    editor::drawn(&doc_id, drawn);
+}
+
+/// 后端要替用户存没输出过的拼图，来问合并以后画的标注（`EDITOR_HAND_OVER`），页面答在这里
+#[tauri::command]
+pub async fn editor_hand_over(request: Request<'_>) -> AppResult<()> {
+    let (meta, png): (editor::Handed, Vec<u8>) = raw_request(&request)?;
+    editor::handed_over(meta, png);
     Ok(())
 }
 
@@ -958,7 +980,11 @@ pub async fn editor_close(app: AppHandle) -> AppResult<()> {
 pub async fn editor_open_shot(app: AppHandle, id: i64) -> AppResult<()> {
     blocking(move || {
         let (image, scale) = library::load_scaled(&app, id)?;
-        editor::open(&app, image, Some(id), scale).map(drop)
+        let source = editor::Source {
+            own_scale: library::own_scale(scale),
+            ..editor::Source::shot(Some(id), scale)
+        };
+        editor::open(&app, image, source).map(drop)
     })
     .await
 }
@@ -1060,7 +1086,7 @@ pub async fn popmenu_close(app: AppHandle, seq: u64) -> AppResult<()> {
 // ───────────────────────── 自动打码 ─────────────────────────
 
 /// 识字出来的一块字和它的外接框（自动打码在前端按这些找手机号、邮箱……再算要盖的位置）。
-/// 识字引擎只给整行的框，没有逐字框：前端按字宽比例估
+/// 引擎只给整行的框时没有 `chars`，前端按字宽比例估
 #[derive(serde::Serialize)]
 pub struct TextBlock {
     pub text: String,
@@ -1068,6 +1094,32 @@ pub struct TextBlock {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// 和 `text` 的 UTF-16 码元一一对应：字母、数字给所在那一段的框，别的字是空
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chars: Option<Vec<Option<CharBox>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct CharBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// 一段段的框摊到每个字上。越界的（引擎数错了）不要
+fn char_boxes(text: &str, words: &[crate::platform::WordBox], dx: f64, dy: f64) -> Option<Vec<Option<CharBox>>> {
+    if words.is_empty() {
+        return None;
+    }
+    let mut out = vec![None; text.encode_utf16().count()];
+    for w in words {
+        let cell = CharBox { x: w.x + dx, y: w.y + dy, width: w.width, height: w.height };
+        if let Some(part) = out.get_mut(w.start..w.start + w.len) {
+            part.fill(Some(cell));
+        }
+    }
+    Some(out)
 }
 
 /// 识一张图，框挪到 (dx, dy) 起的坐标里
@@ -1085,6 +1137,7 @@ fn text_blocks(app: &AppHandle, image: &image::RgbaImage, dx: f64, dy: f64) -> A
             let (x0, x1) = xs.fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
             let (y0, y1) = ys.fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
             TextBlock {
+                chars: char_boxes(&b.text, &b.words, dx, dy),
                 text: b.text,
                 x: x0 + dx,
                 y: y0 + dy,
@@ -1145,4 +1198,23 @@ pub async fn upload_token_set(app: AppHandle, value: Option<String>) -> AppResul
 pub async fn upload_test(app: AppHandle) -> AppResult<String> {
     let png = crate::upload::test_png()?;
     crate::upload::upload_and_copy(&app, png, "dato-ocr-test.png", "image/png").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::char_boxes;
+    use crate::platform::WordBox;
+
+    #[test]
+    fn word_boxes_line_up_with_the_text_in_the_page() {
+        let word = |start, len, x| WordBox { start, len, x, y: 4.0, width: 30.0, height: 12.0 };
+        // 前端按 UTF-16 下标取：表情占两格，「码」后面才是号码
+        let chars = char_boxes("🍊码138", &[word(3, 3, 50.0)], 100.0, 200.0).unwrap();
+        assert_eq!(chars.len(), 6);
+        assert!(chars[..3].iter().all(Option::is_none));
+        assert!(chars[3..].iter().all(|c| c.is_some_and(|c| c.x == 150.0 && c.y == 204.0)));
+        // 引擎没给就整个不传，前端按字宽估；越界的不要，不能崩
+        assert!(char_boxes("138", &[], 0.0, 0.0).is_none());
+        assert!(char_boxes("138", &[word(2, 5, 0.0)], 0.0, 0.0).unwrap().iter().all(Option::is_none));
+    }
 }

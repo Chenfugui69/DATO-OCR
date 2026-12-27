@@ -188,6 +188,15 @@ fn refused(name: &str, code: impl std::fmt::Display, message: &str) -> AppError 
     }
 }
 
+/// 报错里的错误码写成字：直接打印 JSON 的话，字符串会带着一对英文引号
+fn code_text(code: &Value) -> String {
+    match code {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
 // ───────────────────────── 百度翻译 ─────────────────────────
 
 fn baidu_lang(code: &str) -> &str {
@@ -353,7 +362,7 @@ pub async fn azure(ctx: &Ctx<'_>, key: &str, region: &str) -> AppResult<Output> 
     if let Some(err) = resp.get("error") {
         return Err(refused(
             "Azure 翻译",
-            &err["code"],
+            code_text(&err["code"]),
             err["message"].as_str().unwrap_or_default(),
         ));
     }
@@ -444,7 +453,7 @@ pub async fn tencent_cloud(
     if let Some(err) = body.get("Error") {
         return Err(refused(
             "腾讯云翻译",
-            &err["Code"],
+            code_text(&err["Code"]),
             err["Message"].as_str().unwrap_or_default(),
         ));
     }
@@ -515,7 +524,7 @@ pub async fn volcengine(ctx: &Ctx<'_>, access_key: &str, secret_key: &str) -> Ap
     if let Some(err) = resp["ResponseMetadata"].get("Error") {
         return Err(refused(
             "火山翻译",
-            &err["Code"],
+            code_text(&err["Code"]),
             err["Message"].as_str().unwrap_or_default(),
         ));
     }
@@ -708,6 +717,14 @@ mod tests {
             from: None,
             to: "zh",
         }
+    }
+
+    #[test]
+    fn error_codes_are_shown_without_quotes() {
+        let say = |code: Value| refused("腾讯云翻译", code_text(&code), "").to_string();
+        assert_eq!(say(json!("AuthFailure.SecretIdNotFound")), "腾讯云翻译返回错误 AuthFailure.SecretIdNotFound");
+        assert_eq!(say(json!(401001)), "腾讯云翻译返回错误 401001");
+        assert_eq!(say(Value::Null), "腾讯云翻译返回错误");
     }
 
     /// 腾讯云文档里的签名算法：密钥派生和最终签名的格式（64 位十六进制，改一个字就变）。

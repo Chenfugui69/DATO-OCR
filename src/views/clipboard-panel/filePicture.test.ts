@@ -30,6 +30,15 @@ describe('剪贴板图片文件预览', () => {
     }
   });
 
+  it('访达里文件名带斜杠的，路径里存成冒号，照样是本机的图', () => {
+    for (const path of ['/Users/x/Pictures/2026:12:10 活动.png', '/tmp/a:b:c:d.JPG']) {
+      expect(needsFilePicture({ ...file, files: [path] })).toBe(true);
+    }
+    for (const path of ['/Users/x/../y/a.png', 'C:\\a:b:c.png']) {
+      expect(needsFilePicture({ ...file, files: [path] })).toBe(false);
+    }
+  });
+
   it('微信的无后缀文件、临时文件和缓存文件可以按需补图', () => {
     for (const name of ['wx_0138', 'wx_0138.tmp', 'wx_0138.DAT', 'wx_0138.cache']) {
       const entry = { ...file, files: ['C:\\Temp\\' + name] };

@@ -55,9 +55,12 @@ export function sameLayout(a: Tile[], b: Tile[]) {
   return a.length === b.length && a.every((p, i) => p.index === b[i]!.index && p.x === b[i]!.x && p.y === b[i]!.y);
 }
 
-/** 只缩放预览。拖动时锁住这三个数，松手后再把新的外接框挪回中央。 */
-export function fitLayout(bounds: Rect, room: { width: number; height: number }) {
-  const scale = Math.max(0.001, Math.min(2, (room.width - 64) / bounds.width, (room.height - 64) / bounds.height));
+/**
+ * 只缩放预览。拖动时锁住这三个数，松手后再把新的外接框挪回中央。
+ * 最大放到一个像素对屏幕一个像素（和图片编辑打开时一样）：再放大字就糊了。四周各留 32，editor.rs 按它定窗口多高
+ */
+export function fitLayout(bounds: Rect, room: { width: number; height: number }, dpr: number) {
+  const scale = Math.max(0.001, Math.min(1 / dpr, (room.width - 64) / bounds.width, (room.height - 64) / bounds.height));
   return {
     scale,
     left: (room.width - bounds.width * scale) / 2 - bounds.x * scale,

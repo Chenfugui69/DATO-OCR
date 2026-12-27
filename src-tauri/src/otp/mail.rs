@@ -138,6 +138,8 @@ impl imap::extensions::idle::SetReadTimeout for Wire<TlsStream<TcpStream>> {
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// 当前连接的套接字（另一个句柄）：要它马上停下 / 重连时把它关掉，卡在读上的后台线程立刻返回
 static SOCKET: Mutex<Option<TcpStream>> = Mutex::new(None);
+/// 设置页「测试连接」的那条，只有切到离线才关它：平常改设置、睡眠唤醒不该打断它
+static TEST_SOCKET: Mutex<Option<TcpStream>> = Mutex::new(None);
 static STATUS: Mutex<Status> = Mutex::new(Status::Off);
 
 /// 设置页上显示的连接状态
@@ -258,12 +260,15 @@ pub fn has_password(app: &AppHandle) -> bool {
 /// 按当前设置重新来过：停掉原来的连接，该连的话另起一条。启动时、改了设置 / 密码 / 离线模式时调用。
 pub fn reconfigure(app: &AppHandle) {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    drop_socket();
+    hang_up(&SOCKET);
     let st = state(app);
     let (cfg, offline) = {
         let s = st.settings.read();
         (s.clipboard.mail_codes.clone(), s.general.offline_mode)
     };
+    if offline {
+        hang_up(&TEST_SOCKET);
+    }
     let start = if !cfg.enabled {
         Err(Status::Off)
     } else if offline {
@@ -291,13 +296,21 @@ pub fn reconfigure(app: &AppHandle) {
 
 /// 睡眠唤醒、换了网络之后：原来的连接多半已经死了，但要等到超时才知道。直接关掉，后台线程马上重连。
 pub fn kick() {
-    drop_socket();
+    hang_up(&SOCKET);
 }
 
-fn drop_socket() {
-    if let Some(socket) = SOCKET.lock().take() {
+fn hang_up(line: &Mutex<Option<TcpStream>>) {
+    if let Some(socket) = line.lock().take() {
         let _ = socket.shutdown(std::net::Shutdown::Both);
     }
+}
+
+/// 一次连接怎么从外面停下来
+struct Leash<'a> {
+    /// 套接字登记在哪：TCP 一连上就放进去，握手、登录卡住的时候也关得掉
+    line: &'a Mutex<Option<TcpStream>>,
+    /// 还要不要接着连。发账号和授权码之前再问一次
+    wanted: &'a dyn Fn() -> AppResult<()>,
 }
 
 /// 设置页的"测试连接"：用填的账号连一次、登录、打开收件箱。`password` 没给就用已经存着的。
@@ -306,6 +319,13 @@ pub fn test(
     cfg: &MailCodeSettings,
     password_input: Option<&str>,
 ) -> AppResult<()> {
+    let result = try_account(app, cfg, password_input);
+    *TEST_SOCKET.lock() = None;
+    // 测到一半切到离线，连接是我们自己断的：别说成服务器的毛病
+    result.map_err(|err| crate::net::require_online(app).err().unwrap_or(err))
+}
+
+fn try_account(app: &AppHandle, cfg: &MailCodeSettings, password_input: Option<&str>) -> AppResult<()> {
     crate::net::require_online(app)?;
     if cfg.address.trim().is_empty() {
         return Err(AppError::msg("还没填邮箱地址"));
@@ -321,7 +341,11 @@ pub fn test(
         .or_else(|| password(app))
         .ok_or_else(|| AppError::msg("还没填邮箱密码"))?;
     let endpoint = endpoint(cfg)?;
-    let (mut session, _socket) = connect(&endpoint, cfg.address.trim(), &password)?;
+    let leash = Leash {
+        line: &TEST_SOCKET,
+        wanted: &|| crate::net::require_online(app),
+    };
+    let (mut session, _socket) = connect(&endpoint, cfg.address.trim(), &password, &leash)?;
     match session.examine("INBOX") {
         Ok(_) => {
             let _ = session.logout();
@@ -380,14 +404,16 @@ fn watch(
     password: &str,
     seen: &mut Option<u32>,
 ) -> AppResult<()> {
-    let (mut session, socket) = connect(endpoint, user, password)?;
-    let timeouts = socket.try_clone()?;
-    *SOCKET.lock() = Some(socket);
-    // 连接期间又被重新配置了：新的那次已经清过 SOCKET，这条是漏网的，自己关掉
-    if !alive(generation) {
-        drop_socket();
-        return Ok(());
-    }
+    let leash = Leash {
+        line: &SOCKET,
+        // 又被重新配置了（切到离线也算），或者离线开关刚打开、还没轮到重新配置
+        wanted: &|| {
+            crate::net::require_online(app)?;
+            // 这句不会显示出来：`run` 看到自己过期了就退出
+            if alive(generation) { Ok(()) } else { Err(AppError::Network("和邮箱服务器的连接断了".into())) }
+        },
+    };
+    let (mut session, timeouts) = connect(endpoint, user, password, &leash)?;
     let fail = |e: imap::Error| explain(&e, endpoint);
 
     let mailbox = session.examine("INBOX").map_err(fail)?;
@@ -432,10 +458,10 @@ fn watch(
     Ok(())
 }
 
-fn connect(endpoint: &Endpoint, user: &str, password: &str) -> AppResult<(Session, TcpStream)> {
+fn connect(endpoint: &Endpoint, user: &str, password: &str, leash: &Leash<'_>) -> AppResult<(Session, TcpStream)> {
     // 本机的网关除外：有人用它替微软的邮箱登录，那时候连不上是网关的事
     let hopeless = microsoft(user) && !endpoint.loopback();
-    sign_in(endpoint, user, password).map_err(|err| {
+    sign_in(endpoint, user, password, leash).map_err(|err| {
         if !hopeless {
             return err;
         }
@@ -444,7 +470,7 @@ fn connect(endpoint: &Endpoint, user: &str, password: &str) -> AppResult<(Sessio
     })
 }
 
-fn sign_in(endpoint: &Endpoint, user: &str, password: &str) -> AppResult<(Session, TcpStream)> {
+fn sign_in(endpoint: &Endpoint, user: &str, password: &str, leash: &Leash<'_>) -> AppResult<(Session, TcpStream)> {
     let unreachable = || {
         AppError::msg(if endpoint.loopback() {
             format!(
@@ -459,13 +485,26 @@ fn sign_in(endpoint: &Endpoint, user: &str, password: &str) -> AppResult<(Sessio
         .to_socket_addrs()
         .map_err(|_| unreachable())?
         .collect();
-    let tcp = addrs
-        .iter()
-        .find_map(|addr| TcpStream::connect_timeout(addr, CONNECT_TIMEOUT).ok())
-        .ok_or_else(unreachable)?;
+    let mut found = None;
+    for addr in &addrs {
+        // 一个地址最多等 15 秒，几个地址轮下来，中间可能已经不要连了
+        (leash.wanted)()?;
+        found = TcpStream::connect_timeout(addr, CONNECT_TIMEOUT).ok();
+        if found.is_some() {
+            break;
+        }
+    }
+    let tcp = found.ok_or_else(unreachable)?;
     tcp.set_read_timeout(Some(IO_TIMEOUT))?;
     tcp.set_write_timeout(Some(IO_TIMEOUT))?;
     let socket = tcp.try_clone()?;
+    {
+        // 拿着锁问、问完就登记：要停的那边是先改开关、再来拿这把锁关套接字，总有一头拦得住。
+        // 过期的那条也不会晚到一步，把新连接的登记顶掉
+        let mut line = leash.line.lock();
+        (leash.wanted)()?;
+        *line = Some(tcp.try_clone()?);
+    }
 
     let insecure = endpoint.loopback();
     let tls = TlsConnector::builder()
@@ -489,6 +528,8 @@ fn sign_in(endpoint: &Endpoint, user: &str, password: &str) -> AppResult<(Sessio
         client.read_greeting().map_err(fail)?;
         client
     };
+    // 握手可能等了好一阵，这期间不要连了的话，账号和授权码就别发出去
+    (leash.wanted)()?;
     let mut session = client.login(user, password).map_err(|(e, _)| match e {
         imap::Error::No(_) | imap::Error::Bad(_) => {
             AppError::msg("邮箱登录失败：请检查邮箱地址和授权码（不是网页登录的密码）")
@@ -724,12 +765,66 @@ mod tests {
     fn microsoft_failures_say_so() {
         // 这个地址马上就连不上，不用联网
         let nowhere = Endpoint { host: "0.0.0.0".into(), port: 1, starttls: false };
-        let why = |user: &str, at: &Endpoint| connect(at, user, "x").err().unwrap().to_string();
+        let leash = Leash { line: &Mutex::new(None), wanted: &|| Ok(()) };
+        let why = |user: &str, at: &Endpoint| connect(at, user, "x", &leash).err().unwrap().to_string();
         assert_eq!(why("a@outlook.com", &nowhere), MICROSOFT);
         assert_eq!(why("a@example.com", &nowhere), "连不上邮箱服务器 0.0.0.0:1");
         // 本机的网关：连不上是网关没开（端口 1 上没有东西）
         let gateway = Endpoint { host: "127.0.0.1".into(), port: 1, starttls: true };
         assert!(why("a@outlook.com", &gateway).starts_with("连不上本机的"));
+    }
+
+    /// 握手、登录卡住的时候也能马上断开，账号和授权码没发出去
+    #[test]
+    fn hanging_up_stops_a_connection_that_is_still_signing_in() {
+        use std::sync::mpsc;
+        // 本机的网关先走明文的 STARTTLS：答一句问候、答应加密，然后握手时什么都不回
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (ready, handshaking) = mpsc::channel();
+        let heard = std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            conn.write_all(b"* OK ready\r\n").unwrap();
+            let mut all = Vec::new();
+            let mut buf = [0u8; 1024];
+            while let Ok(n @ 1..) = conn.read(&mut buf) {
+                all.extend_from_slice(&buf[..n]);
+                if all == b"a0 STARTTLS\r\n" {
+                    conn.write_all(b"a0 OK go\r\n").unwrap();
+                } else {
+                    let _ = ready.send(());
+                }
+            }
+            all
+        });
+        let gateway = Endpoint { host: "127.0.0.1".into(), port, starttls: true };
+        let line = Arc::new(Mutex::new(None));
+        let client = std::thread::spawn({
+            let (line, gateway) = (line.clone(), gateway.clone());
+            move || {
+                let leash = Leash { line: &line, wanted: &|| Ok(()) };
+                connect(&gateway, "me@example.com", "app-pass", &leash).err().map(|e| e.to_string())
+            }
+        });
+        handshaking.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        hang_up(&line);
+        assert!(client.join().unwrap().is_some());
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        let heard = String::from_utf8_lossy(&heard.join().unwrap()).into_owned();
+        assert!(!heard.contains("LOGIN") && !heard.contains("app-pass"));
+
+        // 连上之后、发账号之前切到离线：不发
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = Endpoint { port: server.local_addr().unwrap().port(), ..gateway };
+        let asked = std::cell::Cell::new(0);
+        let wanted = || {
+            asked.set(asked.get() + 1);
+            if asked.get() > 1 { Err(AppError::Offline("离线")) } else { Ok(()) }
+        };
+        let line = Mutex::new(None);
+        let refused = connect(&at, "me@example.com", "x", &Leash { line: &line, wanted: &wanted });
+        assert!(matches!(refused.err(), Some(AppError::Offline(_))));
     }
 
     /// 真连一次各家的服务器（要联网，默认忽略）：`cargo test -- --ignored smoke_connect --nocapture`。
@@ -745,8 +840,13 @@ mod tests {
                 parts.next().unwrap(),
                 parts.next().unwrap(),
             );
-            let (mut session, _socket) =
-                connect(&endpoint(&cfg(provider)).unwrap(), user, pass).unwrap();
+            let (mut session, _socket) = connect(
+                &endpoint(&cfg(provider)).unwrap(),
+                user,
+                pass,
+                &Leash { line: &Mutex::new(None), wanted: &|| Ok(()) },
+            )
+            .unwrap();
             let mailbox = session.examine("INBOX").unwrap();
             let idle = session.capabilities().unwrap().has_str("IDLE");
             println!(
@@ -761,6 +861,7 @@ mod tests {
                 &endpoint(&cfg(provider)).unwrap(),
                 "nobody@example.invalid",
                 "wrong-password",
+                &Leash { line: &Mutex::new(None), wanted: &|| Ok(()) },
             );
             println!(
                 "{provider}: {:?} -> {}",

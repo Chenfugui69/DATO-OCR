@@ -9,6 +9,7 @@ const name = { x: 50, y: 5, width: 50, height: 12 };
 const preview = { x: 5, y: 68, width: 150, height: 16 };
 const bubble = { x: 50, y: 25, width: 460, height: 38 };
 const layout: ChatLayout = {
+  scale: 1, rows: [], panels: [],
   clients: [{ x: 0, y: 0, width: 640, height: 100 }],
   headers: [], avatars: [avatar], nicknames: [name], previews: [preview], messages: [bubble], patches: [avatar, name, preview, bubble], hint: true,
 };

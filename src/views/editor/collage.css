@@ -7,14 +7,10 @@
   touch-action: none;
 }
 
-.ed-layout__size,
-.ed-layout__hint {
-  font: var(--cn-text-callout);
-  color: var(--cn-label-secondary);
-}
-
 .ed-layout__hint {
   padding: 0 12px;
+  font: var(--cn-text-callout);
+  color: var(--cn-label-secondary);
   text-align: center;
 }
 
@@ -48,6 +44,8 @@
   padding: 4px;
   max-width: calc(100% - 32px);
   overflow-x: auto;
+  /* 自动滚到选中的那块时，外面那圈蓝边也要露出来 */
+  scroll-padding-inline: 4px;
   flex-shrink: 0;
 }
 
@@ -73,12 +71,12 @@
   border-radius: var(--cn-radius-xs);
 }
 
+/* 不换行：放不下时几个带字的按钮只留图标（CollageEditor.tsx 照这一行实际要多宽来定） */
 .ed-layout__controls {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
   gap: 4px;
+  white-space: nowrap;
   margin: 0 auto 14px;
   max-width: calc(100% - 24px);
   padding: 6px 8px;

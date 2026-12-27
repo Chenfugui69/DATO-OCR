@@ -108,4 +108,7 @@ pub const SELECTION_BUTTON_SHOW: &str = "selection-button-show";
 pub const AI_CONTEXT: &str = "ai-context";
 /// AI 对话历史变了（存了一轮、改名、删除、清理）：独立 AI 窗口的历史列表据此刷新
 pub const AI_HISTORY_CHANGED: &str = "ai-history-changed";
+/// 编辑窗口换上一张图（payload：EditorDoc）；null = 已经关了，页面把内容放掉
 pub const EDITOR_OPEN: &str = "editor-open";
+/// 要替用户存没输出过的拼图：问页面要合并以后画的标注（`{ ask, docId }`），页面调 `editor_hand_over` 答
+pub const EDITOR_HAND_OVER: &str = "editor-hand-over";

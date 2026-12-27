@@ -148,7 +148,7 @@ function ServicesGroup({ settings, set }: SettingsPageProps) {
       ) : (
         <ServiceList ids={providers.map((p) => p.id)}>
           {providers.map((p) => {
-            const state = aiState(p, keyIds.data?.includes(p.id), agy.data);
+            const state = aiState(p, keyIds.data?.includes(p.id), agy.data, agy.error);
             return (
               <ServiceRow
                 key={p.id}

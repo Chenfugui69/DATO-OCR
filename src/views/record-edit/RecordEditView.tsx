@@ -217,7 +217,7 @@ export default function RecordEditView() {
 
   return (
     <div className="re-root">
-      <TitleBar title={info ? `${t('recordEdit.title')}  ·  ${info.width} × ${info.height}` : t('recordEdit.title')} />
+      <TitleBar title={t('recordEdit.title')} detail={info && `${info.width} × ${info.height}`} />
       <div className="re-preview">
         {!info ? (
           <Spinner size={20} />

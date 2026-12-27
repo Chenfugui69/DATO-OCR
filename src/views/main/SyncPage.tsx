@@ -8,7 +8,7 @@ import { useTranslation } from 'react-i18next';
 
 import { useEvent } from '@/lib/events';
 import { relativeTime } from '@/lib/format';
-import { capture, sync } from '@/lib/ipc';
+import { capture, sync, system } from '@/lib/ipc';
 import { useSettings, useSettingsStore } from '@/lib/settings';
 import type { Settings, SyncPeer, SyncStatus } from '@/lib/types';
 import { Button, IconButton, Select, Switch, TextField } from '@/ui/controls';
@@ -69,7 +69,17 @@ export function SyncPage() {
       <div ref={bodyRef} className="page__body sync">
         <PageTitle title={t('sync.title')} />
         <div className="settings">
-          <p className="sync-intro">{settings.general.offlineMode ? t('settings.page.offlineShort') : t('sync.intro')}</p>
+          <p className="sync-intro">{t('sync.intro')}</p>
+          {/* 离线时下面少了局域网、网盘两块：要说清是为什么、配好的都还在，不然像设备丢了 */}
+          {settings.general.offlineMode && (
+            <Group id="sync-offline">
+              <Row title={t('sync.offline')} desc={t('sync.offlineDesc')}>
+                <Button size="sm" onClick={() => void system.showMain('settings:network').catch(notify.error)}>
+                  {t('settings.page.goSet')}
+                </Button>
+              </Row>
+            </Group>
+          )}
           {/* 有人在等着点"同意"：放最上面，不用往下翻 */}
           {!settings.general.offlineMode && !!s?.pending.length && <PendingRequests status={s} />}
           {s && (

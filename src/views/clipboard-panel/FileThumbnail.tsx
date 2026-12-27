@@ -7,8 +7,12 @@ import type { ClipItem } from '@/lib/types';
 
 type ThumbnailItem = Pick<ClipItem, 'id' | 'lastUsedAt' | 'thumbPath'>;
 
-/** 可见卡片优先显示缓存。多个视图共用请求，已失效的临时文件不反复重试。 */
-export function FileThumbnail({ item, fallback }: { item: ThumbnailItem; fallback?: ReactNode }) {
+/**
+ * 图片文件卡片现在能显示的预览（数据目录里的相对路径），还没有、出不了是 null。没有时顺便向后端要一次；
+ * 多个视图共用请求，已失效的临时文件不反复重试。图片打不开（缓存被清掉了）时调 `onBroken`，会重新要一份。
+ * `wanted`：这条是不是图片文件（见 filePicture.ts），不是的不去要。
+ */
+export function useFilePicture(item: ThumbnailItem, wanted = true): { rel: string | null; onBroken: () => void } {
   const [broken, setBroken] = useState<string | null>(null);
   const cacheMissing = !!item.thumbPath && broken === item.thumbPath;
   const q = useQuery({
@@ -20,12 +24,16 @@ export function FileThumbnail({ item, fallback }: { item: ThumbnailItem; fallbac
       await new Promise((resolve) => setTimeout(resolve, 500));
       return clipboard.filePreview(item.id);
     },
-    enabled: !item.thumbPath || cacheMissing,
+    enabled: wanted && (!item.thumbPath || cacheMissing),
     staleTime: Infinity,
     retry: false,
   });
-  const rel = cacheMissing ? q.data : (item.thumbPath ?? q.data);
-  return rel && broken !== rel ? (
-    <img src={assetUrl(rel)} alt="" loading="lazy" decoding="async" draggable={false} onError={() => setBroken(rel)} />
-  ) : fallback;
+  const rel = (cacheMissing ? null : item.thumbPath) ?? q.data ?? null;
+  return { rel: wanted && rel !== broken ? rel : null, onBroken: () => setBroken(rel) };
+}
+
+/** 有预览就显示预览，没有显示 `fallback` */
+export function FileThumbnail({ item, fallback }: { item: ThumbnailItem; fallback?: ReactNode }) {
+  const { rel, onBroken } = useFilePicture(item);
+  return rel ? <img src={assetUrl(rel)} alt="" loading="lazy" decoding="async" draggable={false} onError={onBroken} /> : fallback;
 }

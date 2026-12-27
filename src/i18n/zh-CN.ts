@@ -192,6 +192,7 @@ const zhCN = {
     mosaicAutoBusy: '正在找…',
     mosaicAutoHint: '按当前档位遮挡勾选的内容。换档后再点此处执行，已添加的遮挡可撤销。',
     mosaicChatHint: '马赛克 · 选区内可能有聊天内容，点「自动打码」遮挡',
+    markers: '更多标注',
     maskFrost: '模糊',
     maskFrostTip: '像隔着毛玻璃，底下的字已经换成假的',
     maskSoft: '柔和',
@@ -296,6 +297,8 @@ const zhCN = {
   },
   capture: {
     levelKeys: '滚轮 外层 / 内层元素',
+    providerSwitched: '「{{wanted}}」没翻出来，这次用的是「{{used}}」',
+    providerReplaced: '指定的翻译源没翻出来，这次用的是「{{used}}」',
     codeBadge: '二维码：移上去看内容',
     colorKeys: 'C 复制 · ⇧C 格式 · P 贴图',
     structured: {
@@ -574,6 +577,8 @@ const zhCN = {
   sync: {
     title: '多端同步',
     intro: '在电脑、Mac 和手机之间同步剪贴板：在一台设备上复制，另一台上直接粘贴。两种方式可以同时开：同一个网络里用设备码直连，不在一起时走 WebDAV 网盘。',
+    offline: '已开启完全离线模式',
+    offlineDesc: '同步暂停，配对的设备和网盘账号都还在',
     copy: '复制',
     copied: '已复制',
     online: '在线',
@@ -1162,8 +1167,9 @@ const zhCN = {
   settings: {
     redact: {
       title: '自动打码',
-      note: '每档独立保存。工具条换档只影响当前图片。关闭「聊天正文」可保留普通消息，仍会遮挡勾选的敏感字段。分享前请检查有无遗漏。',
+      note: '分享前请检查有没有遗漏',
       level: '打码档位',
+      levelHint: '每档独立保存。工具条换档只影响当前图片。关闭「聊天正文」可保留普通消息，仍会遮挡勾选的敏感字段。',
       low: '低',
       medium: '中',
       high: '高',
@@ -1282,7 +1288,8 @@ const zhCN = {
       listComma: '、',
       basic: '基本',
       // 通用
-      offlineShort: '暂停联网翻译、AI、同步、邮箱、上传、下载和更新，本地识字仍可用。',
+      offlineShort: '暂停所有联网功能，本地识字照常',
+      offlineHint: '翻译、AI、多端同步、收邮箱验证码、上传、下载引擎和检查更新都会停下，连在本机的模型和服务也一样。填过的账号、密钥和配对都留着，关掉就恢复。',
       screenShort: '截图、长截图、识字要用',
       accessibilityShort: '划词、自动粘贴、长截图要用',
       permissionRestart: '打开开关后，重新启动 DATO OCR 才生效',
@@ -1607,6 +1614,7 @@ const zhCN = {
       paddleDownloading: '正在下载 {{percent}}%',
       paddleExtracting: '正在解压…',
       paddleFailed: '下载失败：{{error}}',
+      downloadOffline: '离线模式下不能下载',
       latex: '本地公式识别',
       latexDesc: '下载约 {{size}}MB。装好后「识别公式」不用 AI，一般不到一秒就能认出印刷体公式；手写的、很长的公式可以再点 AI 重新识别',
       latexInstalled: '已安装，「识别公式」会先用它本地识别',
@@ -1634,9 +1642,9 @@ const zhCN = {
       moveUp: '上移',
       moveDown: '下移',
       bing: '必应翻译',
-      bingDesc: '免费网页翻译。若返回 403，表示必应拒绝了请求，可改用其他翻译源。',
+      bingDesc: '免费，国内可直接使用',
       transmart: '腾讯交互翻译',
-      transmartDesc: '交互翻译服务可能无法连接。失败时可手动打开腾讯翻译君，原文不会自动发送到网页。',
+      transmartDesc: '服务已停用，多半连不上',
       youdao: '有道翻译',
       youdaoDesc: '免费网页翻译，支持中日韩英等语言。',
       google: '谷歌翻译',
@@ -1801,6 +1809,8 @@ const zhCN = {
       state: {
         off: '已停用',
         agyChecking: '正在检查…',
+        agyOffline: '离线，没有检查',
+        agyFailed: '没有查成',
         agyMissing: '没有安装',
         agySignedOut: '还没登录',
         agyReady: '本机 · 已就绪',
@@ -1817,6 +1827,7 @@ const zhCN = {
       kindOpenai: 'OpenAI 兼容',
       agy: {
         checking: '正在检查…',
+        offline: '离线模式下不检查，关掉离线模式再试',
         missing: '没有找到 agy。在终端里运行下面这条官方安装命令，装好后运行 agy login 登录，再点「重新检查」',
         signedOut: '已安装，还没登录。在终端里运行下面的命令，登录后点「重新检查」',
         ready: '已就绪（{{version}}）。提问用的是你自己 Antigravity 账号的额度',

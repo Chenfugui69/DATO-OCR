@@ -191,6 +191,7 @@ const jaJP: Dict = {
     mosaicAutoBusy: '検索中…',
     mosaicAutoHint: '選択中のレベルで隠します。追加済みのモザイクは元に戻せます。',
     mosaicChatHint: 'モザイク · チャットの可能性があります。「自動モザイク」で隠せます',
+    markers: 'その他の注釈',
     maskFrost: 'ぼかし',
     maskFrostTip: 'すりガラス越しのように見えます。下の文字はダミーに置き換えてあります',
     maskSoft: 'ソフト',
@@ -295,6 +296,8 @@ const jaJP: Dict = {
   },
   capture: {
     levelKeys: 'ホイールで 外側 / 内側の要素',
+    providerSwitched: '「{{wanted}}」で翻訳できず、「{{used}}」を使いました',
+    providerReplaced: '指定の翻訳エンジンで翻訳できず、「{{used}}」を使いました',
     codeBadge: 'QR コード：マウスを乗せると内容を表示',
     colorKeys: 'C コピー · ⇧C 形式 · P ピン留め',
     structured: {
@@ -573,6 +576,8 @@ const jaJP: Dict = {
   sync: {
     title: 'デバイス間同期',
     intro: 'PC・Mac・スマートフォンの間でクリップボードを同期します。あるデバイスでコピーして、別のデバイスでそのまま貼り付けられます。2 つの方法は同時に使えます：同じネットワーク内ならデバイスコードで直接接続、離れているときは WebDAV クラウドを経由します。',
+    offline: '完全オフラインモードがオンです',
+    offlineDesc: '同期は停止中。ペアリングとクラウドの設定は残っています',
     copy: 'コピー',
     copied: 'コピーしました',
     online: 'オンライン',
@@ -1159,8 +1164,9 @@ const jaJP: Dict = {
   settings: {
     redact: {
       title: '自動モザイク',
-      note: '各レベルは個別に保存されます。ツールバーでの変更は現在の画像にのみ適用されます。「メッセージ本文」をオフにすると、通常の文章を残し、指定した情報だけを隠せます。共有前に確認してください。',
+      note: '共有する前に、隠し忘れがないか確認してください',
       level: 'モザイクのレベル',
+      levelHint: '各レベルは個別に保存されます。ツールバーでの変更は現在の画像にのみ適用されます。「メッセージ本文」をオフにすると、通常の文章を残し、指定した情報だけを隠せます。',
       low: '低',
       medium: '中',
       high: '高',
@@ -1278,7 +1284,8 @@ const jaJP: Dict = {
       listComma: '、',
       basic: '基本',
       // 一般
-      offlineShort: 'オンライン翻訳、AI、同期、メール、アップロード、ダウンロードと更新を停止します。ローカル OCR は利用できます。',
+      offlineShort: '通信する機能をすべて停止。文字認識は使えます',
+      offlineHint: '翻訳、AI、同期、メールの確認コード、アップロード、エンジンのダウンロード、更新の確認が止まります。このコンピューター上のモデルやサービスも同じです。アカウント、キー、ペアリングは残り、オフにすると元に戻ります。',
       screenShort: 'キャプチャと文字認識に必要',
       accessibilityShort: '選択翻訳と自動貼り付けに必要',
       permissionRestart: 'スイッチをオンにしたら DATO OCR を再起動すると有効になります',
@@ -1603,6 +1610,7 @@ const jaJP: Dict = {
       paddleDownloading: 'ダウンロード中 {{percent}}%',
       paddleExtracting: '展開しています…',
       paddleFailed: 'ダウンロードに失敗しました：{{error}}',
+      downloadOffline: 'オフラインモードではダウンロード不可',
       latex: 'ローカル数式認識',
       latexDesc: '約 {{size}}MB のダウンロード。インストール後は AI を使わず、印刷された数式なら通常 1 秒以内に認識します。手書きや長い数式は AI で再認識できます',
       latexInstalled: 'インストール済み。数式認識はまずこれを使います',
@@ -1630,9 +1638,9 @@ const jaJP: Dict = {
       moveUp: '上へ',
       moveDown: '下へ',
       bing: 'Bing 翻訳',
-      bingDesc: '無料のウェブ翻訳。403 は Bing がリクエストを拒否したことを示します。別の翻訳サービスをお試しください。',
+      bingDesc: '無料、中国本土でもそのまま使えます',
       transmart: 'Tencent TranSmart',
-      transmartDesc: 'TranSmart に接続できない場合は、Tencent 翻訳を手動で開けます。原文はサイトに送信されません。',
+      transmartDesc: '提供終了のため、ほとんど接続できません',
       youdao: 'Youdao 翻訳',
       youdaoDesc: '中国語、日本語、韓国語、英語などに対応した無料のウェブ翻訳です。',
       google: 'Google 翻訳',
@@ -1796,6 +1804,8 @@ const jaJP: Dict = {
       state: {
         off: '停止中',
         agyChecking: '確認中…',
+        agyOffline: 'オフラインのため未確認',
+        agyFailed: '確認できませんでした',
         agyMissing: '未インストール',
         agySignedOut: '未ログイン',
         agyReady: 'ローカル · 準備完了',
@@ -1812,6 +1822,7 @@ const jaJP: Dict = {
       kindOpenai: 'OpenAI 互換',
       agy: {
         checking: '確認中…',
+        offline: 'オフラインモードでは確認しません。オフにしてからもう一度お試しください',
         missing: 'agy が見つかりません。ターミナルで下の公式インストールコマンドを実行し、agy login でログインしてから「再確認」をクリックしてください',
         signedOut: 'インストール済みですが、ログインしていません。ターミナルで下のコマンドを実行してから「再確認」をクリックしてください',
         ready: '準備完了（{{version}}）。質問にはあなた自身の Antigravity アカウントの利用枠が使われます',

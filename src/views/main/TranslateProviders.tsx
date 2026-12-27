@@ -171,6 +171,7 @@ export function TranslateProvidersGroup({ settings, set }: SettingsPageProps) {
                   state && t(`settings.translate.state.${state}`)
                 )
               }
+              tip={p?.state === 'fail' ? p.error : undefined}
               todo={!p && r.enabled && !ready}
               enabled={r.enabled}
               search={r.desc}

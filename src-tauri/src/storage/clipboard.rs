@@ -37,9 +37,11 @@ pub struct NewClip {
     pub device_kind: Option<String>,
     /// 密码管理器标了"别记录"、设置是"隐藏保护"：记下但打码、不同步、不进全文索引（见迁移 007）
     pub concealed: bool,
+    /// 什么时候复制的（毫秒）；None = 现在
+    pub at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipItem {
     pub id: i64,
@@ -243,6 +245,20 @@ pub fn touch(conn: &Connection, id: i64) -> AppResult<()> {
     Ok(())
 }
 
+/// 同上，但这次复制发生在 `at`：已经比它新的不动
+pub fn touch_at(conn: &Connection, id: i64, at: i64) -> AppResult<()> {
+    conn.execute(
+        "UPDATE clipboard_items SET last_used_at = MAX(last_used_at, ?1) WHERE id = ?2",
+        params![at, id],
+    )?;
+    Ok(())
+}
+
+/// 文件列表在库里的写法
+fn file_list(files: &[String]) -> Option<String> {
+    (!files.is_empty()).then(|| serde_json::to_string(files).unwrap_or_default())
+}
+
 pub fn insert(conn: &mut Connection, item: &NewClip) -> AppResult<i64> {
     let tx = conn.transaction()?;
     let id = insert_row(&tx, item)?;
@@ -252,7 +268,7 @@ pub fn insert(conn: &mut Connection, item: &NewClip) -> AppResult<i64> {
 
 /// 插一行并写全文索引（隐藏内容不写索引：搜不到，也不在索引文件里留下密码的分词）
 fn insert_row(tx: &Connection, item: &NewClip) -> AppResult<i64> {
-    let now = now_ms();
+    let now = item.at.unwrap_or_else(now_ms);
     tx.execute(
         "INSERT INTO clipboard_items (type, content_text, content_html, content_rtf, file_path, thumb_path,
             file_list, preview, hash, char_count, size_bytes, width, height, source_app, source_app_path,
@@ -267,7 +283,7 @@ fn insert_row(tx: &Connection, item: &NewClip) -> AppResult<i64> {
             item.content_rtf,
             item.file_path,
             item.thumb_path,
-            (!item.files.is_empty()).then(|| serde_json::to_string(&item.files).unwrap_or_default()),
+            file_list(&item.files),
             item.preview,
             item.hash,
             item.char_count,
@@ -902,20 +918,50 @@ pub fn set_thumb(conn: &Connection, id: i64, thumb: &str) -> AppResult<()> {
 }
 
 /// 单个图片文件的预览及原始尺寸一起更新，不改变文件列表和粘贴格式。
+/// `seen` 是出预览之前看到的那条：这期间预览又换过、变成隐藏内容、删掉了的都不写，返回 false ——
+/// 调用的人据此决定删哪个文件，写没写进去必须准
 pub fn set_file_preview(
     conn: &Connection,
-    id: i64,
+    seen: &ClipItem,
     path: Option<&str>,
     bytes: Option<i64>,
     width: Option<i64>,
     height: Option<i64>,
-) -> AppResult<()> {
-    conn.execute(
+) -> AppResult<bool> {
+    let n = conn.execute(
         "UPDATE clipboard_items SET thumb_path = ?1, size_bytes = ?2, width = ?3, height = ?4
-         WHERE id = ?5 AND type = 'files' AND concealed = 0",
-        params![path, bytes, width, height, id],
+         WHERE id = ?5 AND type = 'files' AND concealed = 0 AND thumb_path IS ?6 AND file_list IS ?7",
+        params![path, bytes, width, height, seen.id, seen.thumb_path, file_list(&seen.files)],
     )?;
-    Ok(())
+    Ok(n == 1)
+}
+
+/// 先按文件记下的一条，后来读出来是一张图（见 `clipboard::preview_jobs`）：就地换成图片记录，编号、顺序、
+/// 置顶、备注、分组都不动。和上面一样，中间变过就不换，返回 false
+pub fn files_to_image(conn: &mut Connection, seen: &ClipItem, image: &NewClip) -> AppResult<bool> {
+    let tx = conn.transaction()?;
+    let n = tx.execute(
+        "UPDATE clipboard_items SET type = ?1, file_path = ?2, thumb_path = ?3, hash = ?4, size_bytes = ?5,
+            width = ?6, height = ?7, file_list = NULL, content_text = NULL, preview = NULL, char_count = NULL
+         WHERE id = ?8 AND type = 'files' AND concealed = 0 AND thumb_path IS ?9 AND file_list IS ?10",
+        params![
+            image.kind,
+            image.file_path,
+            image.thumb_path,
+            image.hash,
+            image.size_bytes,
+            image.width,
+            image.height,
+            seen.id,
+            seen.thumb_path,
+            file_list(&seen.files),
+        ],
+    )?;
+    if n == 1 {
+        reindex(&tx, seen.id)?;
+    }
+    tx.commit()?;
+    Ok(n == 1)
 }
 
 /// 还指着旧版（48 / 64 / 96 像素、文件名不带 -hd）来源图标的记录：(exe 路径, 图标)，每个图标一行。
@@ -991,7 +1037,10 @@ mod tests {
             };
             let id = insert(c, &item)?;
             for thumb in ["old.jpg", "new.jpg"] {
-                set_file_preview(c, id, Some(thumb), Some(45), Some(4), Some(7))?;
+                let seen = get_item(c, id)?;
+                assert!(set_file_preview(c, &seen, Some(thumb), Some(45), Some(4), Some(7))?);
+                // 拿着旧样子的人晚到了：不写
+                assert!(!set_file_preview(c, &seen, Some("late.jpg"), None, None, None)?);
                 let saved = get_item(c, id)?;
                 assert_eq!(saved.kind, "files");
                 assert_eq!(saved.files, files);
@@ -1004,8 +1053,60 @@ mod tests {
                 hash: "hidden".into(),
                 ..item
             })?;
-            set_file_preview(c, hidden, Some("private.jpg"), None, None, None)?;
+            let seen = get_item(c, hidden)?;
+            assert!(!set_file_preview(c, &seen, Some("private.jpg"), None, None, None)?);
             assert!(get_item(c, hidden)?.thumb_path.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// 先按文件记、后来读出是一张图：同一条就地换，置顶备注都在，文件名搜不到了；中间变过的不换
+    #[test]
+    fn a_files_item_becomes_an_image_in_place() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let files = NewClip {
+                kind: "files".into(),
+                files: vec!["/tmp/chatpic.jpg".into()],
+                content_text: Some("/tmp/chatpic.jpg".into()),
+                preview: Some("chatpic.jpg".into()),
+                hash: "path".into(),
+                char_count: Some(1),
+                source_app: Some("微信".into()),
+                ..Default::default()
+            };
+            let id = insert(c, &files)?;
+            set_flag(c, id, "pinned", true)?;
+            set_note(c, id, Some("合影"))?;
+            let seen = get_item(c, id)?;
+            let image = NewClip {
+                kind: "image".into(),
+                file_path: Some("clipboard/a.jpg".into()),
+                thumb_path: Some("clipboard/a.thumb.jpg".into()),
+                hash: "pixels".into(),
+                size_bytes: Some(9),
+                width: Some(30),
+                height: Some(20),
+                ..Default::default()
+            };
+            let stale = ClipItem { thumb_path: Some("x".into()), ..seen.clone() };
+            assert!(!files_to_image(c, &stale, &image)?);
+            assert!(files_to_image(c, &seen, &image)?);
+            let now = get_detail(c, id)?;
+            assert_eq!(now.item.kind, "image");
+            assert_eq!(now.item.file_path.as_deref(), Some("clipboard/a.jpg"));
+            assert_eq!(now.item.thumb_path.as_deref(), Some("clipboard/a.thumb.jpg"));
+            assert_eq!((now.item.width, now.item.height), (Some(30), Some(20)));
+            assert!(now.item.files.is_empty() && now.content_text.is_none() && now.item.preview.is_none());
+            assert!(now.item.pinned && now.item.note.as_deref() == Some("合影"));
+            assert_eq!(find_duplicate(c, "pixels")?, Some(id));
+            assert_eq!(find_duplicate(c, "path")?, None);
+            let find = |c: &Connection, keyword: &str| {
+                query(c, &ClipQuery { keyword: Some(keyword.into()), limit: 10, ..Default::default() }).map(|p| p.items.len())
+            };
+            assert_eq!((find(c, "chatpic")?, find(c, "合影")?), (0, 1));
+            assert!(!files_to_image(c, &seen, &image)?);
             Ok(())
         })
         .unwrap();

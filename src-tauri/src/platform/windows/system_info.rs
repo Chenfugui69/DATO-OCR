@@ -1,8 +1,9 @@
 //! 系统外观信息：深浅色、透明效果开关、省电模式、减少动画（规格 06 §3.3）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use windows::core::w;
+use windows::core::{w, HSTRING};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
@@ -121,6 +122,15 @@ pub fn visuals() -> SystemVisuals {
         reduced_motion: animations == 0,
         mica_supported: windows_build() >= 22000,
     }
+}
+
+/// `dir` 所在的盘还能写多少字节（给这个用户限了额的按限额算）
+pub fn free_space(dir: &Path) -> Option<u64> {
+    let mut free = 0u64;
+    // SAFETY: 目录名以 NUL 结尾，输出是本地变量
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir.as_os_str()), Some(&mut free), None, None) }
+        .ok()?;
+    Some(free)
 }
 
 pub fn pictures_dir() -> Option<PathBuf> {

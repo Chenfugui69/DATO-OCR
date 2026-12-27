@@ -13,6 +13,7 @@ mod one_by_one;
 pub mod panel;
 pub mod peek;
 pub mod preview;
+mod preview_jobs;
 pub mod smart;
 mod smart_words;
 pub mod snippets;
@@ -31,7 +32,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::error::AppResult;
 use crate::paths::thumb_rel;
-use crate::platform::{self, ClipboardBackup, ClipboardPayload, ClipboardSnapshot};
+use crate::platform::{self, AppInfo, ClipboardBackup, ClipboardPayload, ClipboardSnapshot, ReadFor};
 use crate::settings::ClipboardSettings;
 use crate::state::state;
 use crate::storage::{clipboard as repo, clipboard::NewClip};
@@ -242,6 +243,7 @@ pub fn start(app: &AppHandle) {
             sweep_concealed(&sweeper);
             std::thread::sleep(CONCEAL_CHECK);
         });
+    preview_jobs::start(app);
     let app = app.clone();
     let _ = std::thread::Builder::new()
         .name("clipboard-ingest".into())
@@ -519,36 +521,29 @@ fn ingest(app: &AppHandle, mut snap: ClipboardSnapshot) -> AppResult<()> {
         item.content_html = None;
         item.content_rtf = None;
     }
+    // 从查重到排上队，查到的那条不能正好被预览线程换成图片，见 `preview_jobs::hold`
+    let hold = preview_jobs::hold();
     if let Some(id) = st.db.with(|c| repo::find_duplicate(c, &item.hash))? {
         // 去重：不新增，只让已有那条冒到最前（不改 created_at）。密码管理器又复制了之前普通复制过的
         // 同一段字：那条也改成隐藏内容（打码、从搜索索引里拿掉，之后不再同步）
-        let mut replaced = None;
         st.db.with(|c| {
             if concealed {
                 repo::mark_concealed(c, id)?;
             }
-            // 微信可能反复使用同一个临时路径。去重只看文件路径，预览要跟着这次的图片换。
-            if item.kind == "files" && item.thumb_path.is_some() {
-                let old = repo::get_item(c, id)?;
-                if old.kind == "files" && !old.concealed {
-                    repo::set_file_preview(
-                        c, id, item.thumb_path.as_deref(), item.size_bytes, item.width, item.height,
-                    )?;
-                    replaced = old.thumb_path;
-                    item.thumb_path = None;
-                }
-            }
             repo::touch(c, id)
         })?;
-        if let Some(path) = replaced {
-            let _ = std::fs::remove_file(st.paths.abs(&path));
+        // 微信可能反复使用同一个临时路径。去重只看文件路径，预览要跟着这次的图片换。
+        if !concealed {
+            queue_preview(id, &mut snap);
         }
+        drop(hold);
         let _ = app.emit(events::CLIPBOARD_CHANGED, ClipChanged { id, is_new: false });
         cleanup_unused_files(app, &item);
         // 用户又复制了一遍：其他设备的剪贴板也跟上
         crate::sync::on_local(app, id);
         return Ok(());
     }
+    drop(hold);
     item.device_kind = Some(
         if snap.from_other_device {
             "apple"
@@ -569,6 +564,9 @@ fn ingest(app: &AppHandle, mut snap: ClipboardSnapshot) -> AppResult<()> {
     }
     let id = st.db.with(|c| repo::insert(c, &item))?;
     tracing::debug!(id, kind = %item.kind, chars = item.char_count, "剪贴板新记录");
+    if !concealed {
+        queue_preview(id, &mut snap);
+    }
     let _ = app.emit(events::CLIPBOARD_CHANGED, ClipChanged { id, is_new: true });
     crate::sync::on_local(app, id);
 
@@ -576,6 +574,20 @@ fn ingest(app: &AppHandle, mut snap: ClipboardSnapshot) -> AppResult<()> {
         apply_retention(app);
     }
     Ok(())
+}
+
+/// 复制的是单个图片文件：记录已经存好了，预览交给 `preview_jobs` 去出。要在发 `clipboard-changed` 之前排上，
+/// 界面看到新卡片来要预览时才知道正在出、不会再解一遍
+fn queue_preview(id: i64, snap: &mut ClipboardSnapshot) {
+    let [one] = snap.files.as_slice() else { return };
+    if file_preview::may_have_bitmap(one) {
+        preview_jobs::add(preview_jobs::Job {
+            id,
+            path: one.clone(),
+            source: snap.source.clone(),
+            bitmap: snap.image.take(),
+        });
+    }
 }
 
 fn image_hash(img: &image::RgbaImage) -> String {
@@ -808,11 +820,17 @@ pub(crate) fn store_otp(
 }
 
 /// 旧记录没有缩略图，实际看到卡片时再补。限制并发，避免首次打开历史同时解码几十张大图。
+/// 不是用户要的，所以绝不能因此弹出授权框、触发云端下载（见 [`ReadFor::History`]），读不到的就画文件图标
 pub fn ensure_file_preview(app: &AppHandle, id: i64) -> AppResult<Option<String>> {
+    // 刚复制的，预览正在出：不用再解一遍，好了会发 clipboard-changed
+    if preview_jobs::pending(id) {
+        return Ok(None);
+    }
     static BACKFILL: Mutex<()> = Mutex::new(());
     let _guard = BACKFILL.lock();
     let st = state(app);
-    let item = st.db.with(|c| repo::get_item(c, id))?;
+    let detail = st.db.with(|c| repo::get_detail(c, id))?;
+    let item = detail.item;
     if item.kind != "files" || item.concealed || item.remote {
         return Ok(None);
     }
@@ -824,24 +842,42 @@ pub fn ensure_file_preview(app: &AppHandle, id: i64) -> AppResult<Option<String>
         return Ok(item.thumb_path);
     }
     let max_mb = st.settings.read().clipboard.max_image_mb;
-    let Some(p) = file_preview::make(app, Path::new(one), item.source_app.as_deref(), max_mb, None) else {
-        return Ok(None);
+    let source = AppInfo {
+        name: item.source_app.clone().unwrap_or_default(),
+        exe_path: detail.source_app_path.map(Into::into),
     };
-    // 解码时可能刚刚又复制过或删了这条，不能覆盖更新的图或留下无主文件。
-    let update = st.db.with(|c| {
-        let cur = repo::get_item(c, id)?;
-        if cur.concealed || cur.remote || cur.thumb_path != item.thumb_path || cur.files != item.files {
-            return Ok(false);
-        }
-        repo::set_file_preview(c, id, Some(&p.rel), p.len, Some(p.width), Some(p.height))?;
-        Ok(true)
-    });
-    if !matches!(update, Ok(true)) {
-        let _ = std::fs::remove_file(st.paths.abs(&p.rel));
-        return update.map(|_| None);
+    let made = file_preview::make(&st.paths, Path::new(one), Some(&source), max_mb, None, ReadFor::History);
+    let rel = match &made {
+        file_preview::Made::Ready(p) => Some(p.rel.clone()),
+        _ => None,
+    };
+    // 解码时可能刚刚又复制过或删了这条：apply 里核对过才写，没写进去的那份也由它删掉
+    if !preview_jobs::apply(&st.db, &st.paths, &item, made)? {
+        return Ok(None);
     }
     let _ = app.emit(events::CLIPBOARD_CHANGED, ClipChanged { id, is_new: false });
-    Ok(Some(p.rel))
+    Ok(rel)
+}
+
+/// 单个图片文件看大图用的一份（编码好的 JPEG / PNG），见 `file_preview::large`。轮到它时已经不看这张了是错误，
+/// 不是「没有更清楚的」：页面会把后一种记住，再看这张时就不来要了
+pub fn large_preview(app: &AppHandle, id: i64) -> AppResult<Option<Vec<u8>>> {
+    let st = state(app);
+    let viewing = || peek::current() == Some(id) || preview::current() == Some(id);
+    one_at_a_time(viewing, || {
+        let item = st.db.with(|c| repo::get_item(c, id))?;
+        let max_mb = st.settings.read().clipboard.max_image_mb;
+        Ok(file_preview::large(&item, max_mb))
+    })
+    .unwrap_or_else(|| Err(crate::error::AppError::msg("已经不看这张图了")))
+}
+
+/// 看大图一次只做一张：整张解开很占内存（1200 万像素近 100MB），按住 Shift 从一排照片上扫过去时不能几张一起解。
+/// 排队排到的时候已经不要了（`wanted`）就不做
+fn one_at_a_time<T>(wanted: impl FnOnce() -> bool, make: impl FnOnce() -> T) -> Option<T> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock();
+    wanted().then(make)
 }
 
 /// 去重命中时，classify 里已经写盘的图片要删掉。
@@ -857,7 +893,6 @@ fn classify(
     snap: &mut ClipboardSnapshot,
     settings: &ClipboardSettings,
 ) -> AppResult<Option<NewClip>> {
-    let st = state(app);
     if !snap.files.is_empty() {
         let files: Vec<String> = snap
             .files
@@ -874,28 +909,13 @@ fn classify(
                     .unwrap_or_default()
             })
             .collect();
-        let picture = match snap.files.as_slice() {
-            [one] if !snap.privacy_flagged || settings.privacy_mode != "protect" => {
-                file_preview::make(
-                    app,
-                    one,
-                    snap.source.as_ref().map(|app| app.name.as_str()),
-                    settings.max_image_mb,
-                    snap.image.as_ref(),
-                )
-            }
-            _ => None,
-        };
+        // 图片文件的预览入库以后再出，见 queue_preview
         return Ok(Some(NewClip {
             kind: "files".into(),
             content_text: Some(joined.clone()),
             preview: Some(preview(&names.join("\n"))),
             hash: sha(joined.as_bytes()),
             char_count: Some(files.len() as i64),
-            size_bytes: picture.as_ref().and_then(|p| p.len),
-            width: picture.as_ref().map(|p| p.width),
-            height: picture.as_ref().map(|p| p.height),
-            thumb_path: picture.map(|p| p.rel),
             files,
             ..Default::default()
         }));
@@ -906,61 +926,8 @@ fn classify(
         .as_deref()
         .map(str::to_string)
         .filter(|t| !t.trim().is_empty());
-    if let (Some(img), None) = (&snap.image, &text) {
-        let hash = image_hash(img);
-        // 去重先查，命中就不必编码写盘
-        if st.db.with(|c| repo::find_duplicate(c, &hash))?.is_some() {
-            return Ok(Some(NewClip {
-                kind: "image".into(),
-                hash,
-                ..Default::default()
-            }));
-        }
-        let limit = u64::from(settings.max_image_mb) * 1024 * 1024;
-        // 原样的 PNG / JPEG 字节直接拿走，不再整块拷一份（快照之后用不到它们）
-        let (mut bytes, mut ext) = match (snap.image_png.take(), snap.image_jpeg.take()) {
-            (Some(png), _) => (png, "png"),
-            (None, Some(jpeg)) => (jpeg, "jpg"),
-            (None, None) => (imaging::encode_png_scaled(img, snap.image_scale)?, "png"),
-        };
-        // 我们自己截的图一直存无损的 PNG，不受大小上限管：网页里照片多的大截图 PNG 动不动就过 10MB，
-        // 以前会被悄悄压成 JPEG，再从面板里粘贴出去就糊了
-        let own = crate::platform::is_own_image(snap.sequence);
-        if bytes.len() as u64 > limit && ext == "png" {
-            // 先换压得更狠的 PNG，画质不变
-            let smaller = imaging::with_density(
-                imaging::encode_png_small(img)?,
-                imaging::png_density(&bytes).unwrap_or(1.0),
-            );
-            if smaller.len() < bytes.len() {
-                bytes = smaller;
-            }
-            // 还是超了：别的程序复制的照片转成 PNG 会大好几倍（1200 万像素 60MB 以上），没有透明的改存 JPEG
-            if bytes.len() as u64 > limit && !own && !imaging::has_alpha(img) {
-                bytes = imaging::encode_jpeg(img, 92)?;
-                ext = "jpg";
-            }
-        }
-        if bytes.len() as u64 > limit && !own {
-            tracing::info!(bytes = bytes.len(), "剪贴板图片超过大小上限，不保存");
-            return Ok(None);
-        }
-        let rel = st.paths.new_rel_file("clipboard", ext)?;
-        std::fs::write(st.paths.abs(&rel), &bytes)?;
-        let thumb = thumb_rel(&rel);
-        let thumb = imaging::write_card_thumbnail(img, &st.paths.abs(&thumb))
-            .ok()
-            .map(|_| thumb);
-        return Ok(Some(NewClip {
-            kind: "image".into(),
-            file_path: Some(rel),
-            thumb_path: thumb,
-            hash,
-            size_bytes: Some(bytes.len() as i64),
-            width: Some(i64::from(img.width())),
-            height: Some(i64::from(img.height())),
-            ..Default::default()
-        }));
+    if snap.image.is_some() && text.is_none() {
+        return image_clip(app, snap, settings);
     }
 
     let Some(mut text) = text else {
@@ -1001,12 +968,78 @@ fn classify(
     }))
 }
 
+/// 一张图 → 图片记录：原图、缩略图写进数据目录。历史里已经有同样的一张就不写盘，只给哈希（`file_path` 是空的）；
+/// 太大存不下的返回 None
+fn image_clip(
+    app: &AppHandle,
+    snap: &mut ClipboardSnapshot,
+    settings: &ClipboardSettings,
+) -> AppResult<Option<NewClip>> {
+    let st = state(app);
+    let Some(img) = &snap.image else {
+        return Ok(None);
+    };
+    let hash = image_hash(img);
+    // 去重先查，命中就不必编码写盘
+    if st.db.with(|c| repo::find_duplicate(c, &hash))?.is_some() {
+        return Ok(Some(NewClip {
+            kind: "image".into(),
+            hash,
+            ..Default::default()
+        }));
+    }
+    let limit = u64::from(settings.max_image_mb) * 1024 * 1024;
+    // 原样的 PNG / JPEG 字节直接拿走，不再整块拷一份（快照之后用不到它们）
+    let (mut bytes, mut ext) = match (snap.image_png.take(), snap.image_jpeg.take()) {
+        (Some(png), _) => (png, "png"),
+        (None, Some(jpeg)) => (jpeg, "jpg"),
+        (None, None) => (imaging::encode_png_scaled(img, snap.image_scale)?, "png"),
+    };
+    // 我们自己截的图一直存无损的 PNG，不受大小上限管：网页里照片多的大截图 PNG 动不动就过 10MB，
+    // 以前会被悄悄压成 JPEG，再从面板里粘贴出去就糊了
+    let own = crate::platform::is_own_image(snap.sequence);
+    if bytes.len() as u64 > limit && ext == "png" {
+        // 先换压得更狠的 PNG，画质不变
+        let smaller = imaging::with_density(
+            imaging::encode_png_small(img)?,
+            imaging::png_density(&bytes).unwrap_or(1.0),
+        );
+        if smaller.len() < bytes.len() {
+            bytes = smaller;
+        }
+        // 还是超了：别的程序复制的照片转成 PNG 会大好几倍（1200 万像素 60MB 以上），没有透明的改存 JPEG
+        if bytes.len() as u64 > limit && !own && !imaging::has_alpha(img) {
+            bytes = imaging::encode_jpeg(img, 92)?;
+            ext = "jpg";
+        }
+    }
+    if bytes.len() as u64 > limit && !own {
+        tracing::info!(bytes = bytes.len(), "剪贴板图片超过大小上限，不保存");
+        return Ok(None);
+    }
+    let rel = st.paths.new_rel_file("clipboard", ext)?;
+    std::fs::write(st.paths.abs(&rel), &bytes)?;
+    let thumb = thumb_rel(&rel);
+    let thumb = imaging::write_card_thumbnail(img, &st.paths.abs(&thumb))
+        .ok()
+        .map(|_| thumb);
+    Ok(Some(NewClip {
+        kind: "image".into(),
+        file_path: Some(rel),
+        thumb_path: thumb,
+        hash,
+        size_bytes: Some(bytes.len() as i64),
+        width: Some(i64::from(img.width())),
+        height: Some(i64::from(img.height())),
+        ..Default::default()
+    }))
+}
+
 /// 来源应用图标缓存在 `app-icons/{路径哈希}-hd.png`，每个应用只提取一次。
 /// （更早按 48 / 64 / 96 提取的旧文件，已有记录还指着它们，启动后的维护任务会换成新的，见 `maintenance`。）
 pub(crate) fn app_icon(app: &AppHandle, exe: &Path) -> Option<String> {
     let st = state(app);
-    let key = sha(exe.to_string_lossy().to_lowercase().as_bytes());
-    let rel = format!("app-icons/{}-hd.png", &key[..16]);
+    let rel = app_icon_rel(exe);
     let abs = st.paths.abs(&rel);
     if abs.exists() {
         return Some(rel);
@@ -1016,6 +1049,11 @@ pub(crate) fn app_icon(app: &AppHandle, exe: &Path) -> Option<String> {
     std::fs::write(&abs, bytes).ok()?;
     ensure_card_icon(app, &rel);
     Some(rel)
+}
+
+fn app_icon_rel(exe: &Path) -> String {
+    let key = sha(exe.to_string_lossy().to_lowercase().as_bytes());
+    format!("app-icons/{}-hd.png", &key[..16])
 }
 
 /// Mac 卡片标题栏的图标显示 77pt（Retina 上 154 像素）。256 的原图交给网页缩，WebKit 缩小用的是
@@ -1099,27 +1137,26 @@ pub fn icon_colors(app: &AppHandle, icons: &[String]) -> std::collections::HashM
 /// 取不到（Windows 上普通文档取不到）返回 None，卡片用线条图标。
 pub fn file_icon(app: &AppHandle, path: &str) -> Option<String> {
     let path = Path::new(path);
-    if !platform::local_preview_path(path) {
-        return None;
-    }
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .filter(|e| e.len() <= 12 && e.chars().all(|c| c.is_ascii_alphanumeric()));
-    if matches!(ext.as_deref(), Some("app" | "exe" | "lnk" | "ico")) {
-        return app_icon(app, path);
-    }
-    let key = if path.is_dir() {
-        "folder".to_string()
-    } else {
-        ext.unwrap_or_else(|| "file".into())
-    };
     let st = state(app);
+    let cached = |rel: &str| st.paths.abs(rel).exists();
+    // 网络盘不去碰：断开的会卡很久，Windows 上还会拿本机账号去登录对方。取过的、按扩展名就知道的照样给
+    let local = platform::may_ask_icon(path);
+    if matches!(ext.as_deref(), Some("app" | "exe" | "lnk" | "ico")) {
+        return (local || cached(&app_icon_rel(path))).then(|| app_icon(app, path)).flatten();
+    }
+    let folder = local && path.is_dir();
+    let key = if folder { "folder" } else { ext.as_deref().unwrap_or("file") };
     let rel = format!("app-icons/file-{key}-hd.png");
-    if st.paths.abs(&rel).exists() {
+    if cached(&rel) {
         return Some(rel);
     }
-    let icon = platform::extract_app_icon(path)?;
+    // 先按扩展名问：文件已经删了的话，拿路径去问得到的是一张空白纸，存下来以后这种文件就都是白纸了
+    let by_ext = ext.as_deref().filter(|_| !folder).and_then(platform::extension_icon);
+    let icon = by_ext.or_else(|| local.then(|| platform::extract_app_icon(path)).flatten())?;
     let bytes = imaging::encode_png(&icon).ok()?;
     std::fs::write(st.paths.abs(&rel), bytes).ok()?;
     Some(rel)
@@ -1288,6 +1325,27 @@ mod tests {
         assert_eq!(parse(r#"{"clipboard":{"privacyMode":"record"}}"#).privacy_mode, "record");
         assert_eq!(parse(r#"{"clipboard":{"privacyMode":"bogus"}}"#).privacy_mode, "protect");
         assert_eq!(parse("{}").privacy_expire_mins, 10);
+    }
+
+    /// 一排照片扫过去：同时只做一张，排到时已经不看的不做
+    #[test]
+    fn large_pictures_are_made_one_at_a_time() {
+        let (busy, most, made) = (AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0));
+        std::thread::scope(|s| {
+            for i in 0..6 {
+                let (busy, most, made) = (&busy, &most, &made);
+                s.spawn(move || {
+                    let got = one_at_a_time(|| i % 2 == 0, || {
+                        most.fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(5));
+                        busy.fetch_sub(1, Ordering::SeqCst);
+                        made.fetch_add(1, Ordering::SeqCst);
+                    });
+                    assert_eq!(got.is_some(), i % 2 == 0);
+                });
+            }
+        });
+        assert_eq!((most.into_inner(), made.into_inner()), (1, 3));
     }
 
     #[test]

@@ -476,7 +476,7 @@ async fn first_manifest(client: &reqwest::Client, urls: &[String]) -> Result<(St
 pub async fn check(app: &AppHandle, manual: bool) -> AppResult<UpdateStatus> {
     let (settings, offline) = switches(app);
     if offline {
-        return Err(AppError::msg("已开启离线模式，不能检查更新"));
+        return Err(AppError::Offline("已开启离线模式，不能检查更新"));
     }
     if !with(app, Flow::check_begin) {
         return Ok(status(app));
@@ -487,6 +487,11 @@ pub async fn check(app: &AppHandle, manual: bool) -> AppResult<UpdateStatus> {
     }).await;
     let (source, manifest) = match response.unwrap_or_else(|e| Err(vec![e])) {
         Ok(found) => found,
+        // 查到一半用户打开了离线模式：不是没查成，关掉离线后照常再查，也不留一句过时的红字
+        Err(errors) if errors.iter().any(|e| matches!(e, AppError::Offline(_))) => {
+            with(app, Flow::check_dropped);
+            return Ok(status(app));
+        }
         Err(errors) => {
             let message = check_error(&errors);
             with(app, |f| f.check_failed(message, now_ms()));
@@ -582,7 +587,7 @@ fn discard_files(app: &AppHandle) {
 pub fn download(app: &AppHandle, by_user: bool) -> AppResult<()> {
     let (settings, offline) = switches(app);
     if offline {
-        return Err(AppError::msg("已开启离线模式，不能下载更新"));
+        return Err(AppError::Offline("已开启离线模式，不能下载更新"));
     }
     let st = state(app);
     let (version, manual) = {

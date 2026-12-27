@@ -26,7 +26,8 @@ use parking_lot::Mutex;
 use tauri::AppHandle;
 
 use super::latex::{self, Asset, Progress, Runtime, LIB};
-use super::reflow::OcrBlock;
+use super::reflow::{aabb, OcrBlock};
+use super::seam::{self, Span, Tile};
 use crate::error::{AppError, AppResult};
 use crate::net;
 use crate::state::state;
@@ -45,9 +46,9 @@ const REC: Asset = Asset {
     sha256: "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
 };
 
-/// 这台电脑能不能用：Apple 芯片的 Mac（Windows 用 paddle.rs 那个）
+/// 这台电脑能不能用：Mac 上和本地公式识别是同一个动态库，看它行不行（Windows 用 paddle.rs 那个）
 pub fn supported() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    cfg!(target_os = "macos") && latex::supported()
 }
 
 fn root(paths: &crate::paths::AppPaths) -> PathBuf {
@@ -95,10 +96,11 @@ pub async fn install(
             latex::verify(&path, asset.size, asset.sha256)?;
         }
         match (latex::installed_dir(paths), latex::runtime()) {
-            (Some(dir), _) => {
+            // 那边的被改动过就不拿来用，照样下一份
+            (Some(dir), Some(rt)) if rt.verify_lib(&dir.join(LIB)).is_ok() => {
                 std::fs::copy(dir.join(LIB), staging.join(LIB))?;
             }
-            (None, Some(Runtime::TarGz { url, size, sha256 })) => {
+            (_, Some(rt @ Runtime::TarGz { url, size, sha256, .. })) => {
                 let archive = staging.join("runtime.tgz");
                 net::while_online(app, latex::fetch_ranges(&client, url, *size, &archive, &progress)).await?;
                 latex::verify(&archive, *size, sha256)?;
@@ -111,8 +113,9 @@ pub async fn install(
                 })
                 .await
                 .map_err(|e| AppError::msg(format!("解压失败：{e}")))??;
+                rt.verify_lib(&staging.join(LIB))?;
             }
-            _ => return Err(AppError::msg("PaddleOCR 暂时只支持 Apple 芯片的 Mac 和 64 位 Windows")),
+            _ => return Err(AppError::msg("PaddleOCR 只支持 macOS 14 起的 Apple 芯片 Mac 和 64 位 Windows")),
         }
         unload();
         let target = base.join("ppocr");
@@ -248,7 +251,7 @@ fn run(model: &mut Model, image: &RgbaImage) -> AppResult<Vec<OcrBlock>> {
         .into_iter()
         .zip(texts)
         .filter(|(_, (text, score))| *score >= MIN_TEXT_SCORE && !text.trim().is_empty())
-        .map(|(quad, (text, score))| OcrBlock { text, quad, score })
+        .map(|(quad, (text, score))| OcrBlock { text, quad, score, words: Vec::new() })
         .collect())
 }
 
@@ -298,46 +301,49 @@ const MIN_TEXT_SCORE: f64 = 0.5;
 fn detect(session: &mut Session, image: &RgbImage) -> AppResult<Vec<Quad>> {
     let (w, h) = image.dimensions();
     let shrink = (f64::from(TILE) / f64::from(w)).min(1.0);
-    let mut quads = Vec::new();
-    for (top, bottom, keep_from, keep_to) in tiles(h, shrink) {
+    let mut found = Vec::new();
+    for (top, bottom) in tiles(h, shrink) {
         let part = image::imageops::crop_imm(image, 0, top, w, bottom - top).to_image();
-        for mut quad in detect_tile(session, &part)? {
-            for p in &mut quad {
-                p[1] += f64::from(top);
-            }
-            // 重叠的地方两段都会认到：按中心落在哪段的"自留地"里归谁
-            let middle = quad.iter().map(|p| p[1]).sum::<f64>() / 4.0;
-            if middle >= keep_from && middle < keep_to {
-                quads.push(quad);
-            }
+        let mut lines = detect_tile(session, &part)?;
+        for p in lines.iter_mut().flatten() {
+            p[1] += f64::from(top);
         }
+        found.push(Tile { top: f64::from(top), bottom: f64::from(bottom), lines });
     }
+    // 重叠的地方两段都会认到，一行只留一份
+    let mut quads = seam::share(found, span);
     quads.truncate(MAX_BOXES);
     Ok(quads)
 }
 
-/// 竖着怎么分段：每段的（上、下，中心在哪个范围里的框归它），都是原图像素
-fn tiles(height: u32, shrink: f64) -> Vec<(u32, u32, f64, f64)> {
+/// 重叠区里的行留哪一份：斜着的一行外框很高，行高按字本身算
+fn span(quad: &Quad) -> Span {
+    let outer = aabb(quad);
+    Span {
+        middle: quad.iter().map(|p| p[1]).sum::<f64>() / 4.0,
+        height: side(quad[0], quad[3]),
+        top: outer.y,
+        bottom: outer.bottom(),
+        left: outer.x,
+        right: outer.right(),
+    }
+}
+
+/// 竖着怎么分段：每段的上、下，都是原图像素
+fn tiles(height: u32, shrink: f64) -> Vec<(u32, u32)> {
     let tile = (f64::from(TILE_HEIGHT) / shrink).floor().max(1.0) as u32;
     let overlap = (f64::from(OVERLAP) / shrink).round() as u32;
     // 只比一段高一点点的不分，整张缩一点送进去
     if height <= tile + overlap {
-        return vec![(0, height, f64::NEG_INFINITY, f64::INFINITY)];
+        return vec![(0, height)];
     }
     let step = tile - overlap;
-    let half = f64::from(overlap) / 2.0;
     let mut out = Vec::new();
     let mut top = 0;
     loop {
         let bottom = (top + tile).min(height);
-        let last = bottom == height;
-        out.push((
-            top,
-            bottom,
-            if top == 0 { f64::NEG_INFINITY } else { f64::from(top) + half },
-            if last { f64::INFINITY } else { f64::from(bottom) - half },
-        ));
-        if last {
+        out.push((top, bottom));
+        if bottom == height {
             return out;
         }
         top += step;
@@ -778,11 +784,8 @@ mod tests {
             assert!(t.len() > 1);
             assert_eq!(t[0].0, 0);
             assert_eq!(t.last().map(|x| x.1), Some(height));
-            for pair in t.windows(2) {
-                // 归属的范围首尾相接，段和段之间有重叠
-                assert!((pair[0].3 - pair[1].2).abs() < 1e-6, "{pair:?}");
-                assert!(pair[1].0 < pair[0].1);
-            }
+            // 段和段之间有重叠
+            assert!(t.windows(2).all(|pair| pair[1].0 < pair[0].1), "{t:?}");
         }
     }
 

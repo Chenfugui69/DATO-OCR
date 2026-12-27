@@ -4,6 +4,8 @@
 // 做法：`selection` 照旧是"正在调的那个框"，另外记一份框的列表，改选区时顺手写回列表里那一个。
 // 这样拖动、改大小、方向键、尺寸面板、放大镜都不用知道有几个框。
 
+import type { CaptureIntent, FinishAction } from '@/lib/types';
+
 import { bottom, contains, hitHandle, intersect, right, union, type Handle, type Point, type Rect } from './geometry';
 
 export interface PickedFrame {
@@ -35,6 +37,16 @@ export const MAX_FRAMES = 20;
 /** 新画的框任一边比这还小（逻辑像素）就当是手抖，不算 */
 export const MIN_FRAME = 8;
 const MAX_STEPS = 100;
+
+/**
+ * 「完成」/ 回车做什么。框了好几块就先去编辑窗口排版；按「截图识字」的快捷键进来的例外 ——
+ * 屏幕上写着「按 Enter 识字」，要的是字，照拼好的图直接识
+ */
+export function doneAction(intent: CaptureIntent, frames: number): FinishAction {
+  if (intent === 'ocr') return 'ocr';
+  if (frames > 1) return 'arrange';
+  return intent === 'longshot' ? 'longshot' : 'copy';
+}
 
 export function startMulti(rect: Rect, shape: Point[] | null): MultiFrames {
   return { frames: [{ id: 1, rect, shape }], active: 1, nextId: 2 };

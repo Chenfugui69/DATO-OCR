@@ -790,6 +790,8 @@ export interface EditorDoc {
   width: number;
   height: number;
   screenshotId: number | null;
+  /** 图自己是按几倍截的（和窗口在哪块屏上无关）；手机截图、别处来的图说不清，是 null */
+  scale: number | null;
   collage?: EditorCollage;
 }
 
@@ -1044,8 +1046,10 @@ export interface TranslateRequest {
   from?: string | null;
   to?: string | null;
   provider?: string | null;
-  /** 不读缓存 */
+  /** 不读缓存（设置里的「检测」） */
   fresh?: boolean;
+  /** 用户点了重试：刚失败、正歇着的源也马上再试 */
+  retry?: boolean;
   /** 多源卡片的自动请求。已被服务明确拒绝时暂缓，手动重试不受影响 */
   parallel?: boolean;
 }
@@ -1575,6 +1579,8 @@ export interface OcrTextBlock {
   y: number;
   width: number;
   height: number;
+  /** 和 text 的下标一一对应，只有字母、数字有（一段连着的共用一个框）。引擎不给时没有这一项 */
+  chars?: ({ x: number; y: number; width: number; height: number } | null)[];
 }
 
 // ───────────────────────── 翻译记录 / 术语表 ─────────────────────────

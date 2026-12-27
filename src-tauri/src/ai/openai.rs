@@ -103,8 +103,8 @@ pub async fn stream(
 ) -> AppResult<()> {
     let url = format!("{base}/chat/completions");
     let bodies = bodies(params, messages);
-    let (mut resp, used) = send_first_ok(&bodies, |body| {
-        let req = client.post(&url).json(body);
+    let (mut resp, used) = send_first_ok(&bodies, || {
+        let req = client.post(&url);
         match key {
             Some(key) => req.bearer_auth(key),
             None => req,

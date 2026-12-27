@@ -41,12 +41,24 @@ describe('可编辑拼图', () => {
   it('不同缩放的屏幕只改变预览，相邻的两块始终共用一条边', () => {
     const row = pack(initial, 'x');
     const bounds = layoutBounds(row, 2);
-    const fit = fitLayout(bounds, { width: 157, height: 156 });
     for (const dpr of [1, 1.25, 1.5, 2]) {
+      const fit = fitLayout(bounds, { width: 157, height: 156 }, dpr);
       const [a, b] = row.map((p) => previewRect(p, fit, dpr));
       expect(a!.left + a!.width).toBeCloseTo(b!.left);
       expect(a!.top).toEqual(b!.top);
     }
     expect(layoutBounds(row, 2)).toEqual(bounds);
+  });
+
+  it('预览最大是一个像素对屏幕一个像素：小图不放大，窗口按 editor.rs 的算法开时大图正好是原大小', () => {
+    for (const dpr of [1, 1.5, 2]) {
+      expect(fitLayout({ x: 0, y: 0, width: 310, height: 60 }, { width: 640, height: 300 }, dpr).scale).toBe(1 / dpr);
+      const [w, h] = [2400, 1400];
+      // 窗口：宽 = 图 + 64；高 = 图 + 标题栏 44 + 底下三行 134 + 64，中间留给图的就是去掉标题栏和三行
+      const room = { width: w / dpr + 64, height: h / dpr + 64 };
+      expect(fitLayout({ x: 0, y: 0, width: w, height: h }, room, dpr).scale).toBeCloseTo(1 / dpr, 6);
+    }
+    // 放不下的照旧缩小
+    expect(fitLayout({ x: 0, y: 0, width: 2000, height: 100 }, { width: 564, height: 400 }, 2).scale).toBe(0.25);
   });
 });

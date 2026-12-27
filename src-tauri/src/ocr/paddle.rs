@@ -37,11 +37,22 @@ pub struct DownloadStatus {
     pub error: Option<String>,
 }
 
+impl DownloadStatus {
+    /// 没下成。用户自己打开离线模式停下来的不算失败：记下来的话，关掉离线以后这一行还写着「请先关闭离线模式」
+    pub fn stopped(err: &AppError) -> Self {
+        let failed = !matches!(err, AppError::Offline(_));
+        Self {
+            error: failed.then(|| crate::i18n::text(err)),
+            ..Default::default()
+        }
+    }
+}
+
 fn engines_root(paths: &crate::paths::AppPaths) -> PathBuf {
     paths.root().join("engines")
 }
 
-/// 这台电脑能不能用：Windows 要处理器支持 AVX，Mac 要 Apple 芯片
+/// 这台电脑能不能用：Windows 要处理器支持 AVX，Mac 要 Apple 芯片、macOS 14 起
 pub fn supported() -> bool {
     if cfg!(windows) {
         super::supports_avx()
@@ -93,7 +104,7 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
         return Err(AppError::msg(if cfg!(windows) {
             "这台电脑的处理器不支持 AVX 指令集，用不了 PaddleOCR"
         } else {
-            "PaddleOCR 暂时只支持 Apple 芯片的 Mac 和 64 位 Windows"
+            "PaddleOCR 只支持 macOS 14 起的 Apple 芯片 Mac 和 64 位 Windows"
         }));
     }
     {
@@ -132,12 +143,7 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
         }
         Err(err) => {
             tracing::warn!("PaddleOCR 引擎安装失败：{err}");
-            set(app, |s| {
-                *s = DownloadStatus {
-                    error: Some(crate::i18n::text(err)),
-                    ..Default::default()
-                }
-            });
+            set(app, |s| *s = DownloadStatus::stopped(err));
         }
     }
     result
@@ -241,6 +247,13 @@ pub fn remove(app: &AppHandle) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn going_offline_is_not_a_failed_download() {
+        let stopped = DownloadStatus::stopped(&AppError::Offline("已开启完全离线模式"));
+        assert!(stopped.error.is_none() && stopped.stage.is_none() && stopped.progress.is_none());
+        assert_eq!(DownloadStatus::stopped(&AppError::msg("下载失败")).error.as_deref(), Some("下载失败"));
+    }
 
     /// 用本地已经下好的引擎包测解压 + 识别：
     /// `CHENOCR_TEST_PADDLE_7Z=包路径 CHENOCR_TEST_OCR_IMAGE=图片 cargo test paddle_extract_and_run -- --ignored`

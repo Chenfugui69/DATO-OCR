@@ -131,7 +131,7 @@ impl Busy {
             return Some(UpdateBlock::Busy(what));
         }
         let lost: Vec<_> = [
-            (self.editor_open, "编辑图片窗口还开着，没保存的标注会丢"),
+            (self.editor_open, "编辑图片窗口还开着，没保存的拼图和标注会丢"),
             (self.recedit_pending, "剪辑录制窗口还开着，会先把录制按原样保存"),
             (self.ai_answering, "AI 正在回答，会中断"),
             (pins, "屏幕上的贴图会消失"),
@@ -294,7 +294,8 @@ pub(crate) fn is_encoding() -> bool {
 /// 用户点了「仍然重启」：后台有一份的先存下来（剪辑窗口里的录制、编辑窗口的底图）。
 /// 录制的存盘在后台线程上，调用方要等到 [`is_encoding`] 变回 false
 pub(crate) fn save_before_restart(app: &AppHandle) {
-    rescue(app);
+    crate::record_edit::keep_pending(app);
+    crate::editor::rescue(app, true);
 }
 
 // ───────────────────────── 对外 ─────────────────────────
@@ -526,7 +527,7 @@ fn check_pending() -> bool {
 /// 浏览器进程崩了：页面里的东西已经没了，后台有一份的先存下来
 fn rescue(app: &AppHandle) {
     crate::record_edit::keep_pending(app);
-    crate::editor::rescue(app);
+    crate::editor::rescue(app, false);
 }
 
 fn restart(app: &AppHandle, cause: Cause) {
@@ -839,7 +840,7 @@ mod tests {
         assert_eq!(
             open.update_block(true),
             Some(UpdateBlock::Unsaved(vec![
-                "编辑图片窗口还开着，没保存的标注会丢",
+                "编辑图片窗口还开着，没保存的拼图和标注会丢",
                 "AI 正在回答，会中断",
                 "屏幕上的贴图会消失",
             ]))

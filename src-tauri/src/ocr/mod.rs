@@ -15,6 +15,7 @@ pub mod glyphs;
 pub mod latex;
 pub mod reflow;
 pub mod regions;
+pub mod seam;
 pub mod table;
 pub mod xlsx;
 
@@ -313,6 +314,7 @@ fn run_system(image: &RgbaImage) -> AppResult<Vec<OcrBlock>> {
                 [l.x, l.y + l.height],
             ],
             score: 1.0,
+            words: l.words,
         })
         .collect())
 }
@@ -378,6 +380,12 @@ pub fn recognize(
             for p in &mut b.quad {
                 p[0] /= factor;
                 p[1] /= factor;
+            }
+            for w in &mut b.words {
+                w.x /= factor;
+                w.y /= factor;
+                w.width /= factor;
+                w.height /= factor;
             }
         }
     }

@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::platform::WordBox;
 use crate::storage::tokenize::is_cjk;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -22,6 +23,9 @@ pub struct OcrBlock {
     #[serde(rename = "box")]
     pub quad: [[f64; 2]; 4],
     pub score: f64,
+    /// 行里每段字母、数字的真实位置，只有自动打码用（见 `commands::capture::text_blocks`）。不存进识字记录，也不给识字窗口
+    #[serde(skip)]
+    pub words: Vec<WordBox>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -248,6 +252,7 @@ mod tests {
             text: text.into(),
             quad: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
             score: 0.99,
+            words: Vec::new(),
         }
     }
 

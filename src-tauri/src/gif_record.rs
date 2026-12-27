@@ -22,7 +22,7 @@
 //! 哪一样卡住都不能把录制框留在屏幕上（见 `record`）。
 //!
 //! 停止标记和分工（录制线程、编码线程、看门狗、页面命令都看同一个标记）：
-//! - `RUNNING` → `FINISH`：录完要保存（点停止、快捷键、托盘、到时长、抓屏断了、遮罩页面没了）
+//! - `RUNNING` → `FINISH`：录完要保存（点停止、快捷键、托盘、到时长、抓屏断了、盘快满了、遮罩页面没了）
 //! - → `CANCEL`：不要了（点丢掉、录制所属的会话被收掉）
 //! - → `SALVAGE`：录制线程卡在系统抓屏里，看门狗不等它了，已经编进文件的就此收尾保存
 //! - 谁把 `Active` 从 `ACTIVE` 里取走，收界面和保存这段就归谁，只取得走一次：平时是录制线程自己
@@ -89,6 +89,11 @@ const STOP_STALLED_AFTER: Duration = Duration::from_secs(5);
 /// 录完给编码线程递最后一帧，队列一直是满的最多等这么久（编码卡死了）。看门狗接过来的那段，
 /// 等编码线程写完也最多等这么久
 const ENCODER_STALLED_AFTER: Duration = Duration::from_secs(60);
+/// 录制要写的盘剩下不到这么多，就停下并保存。真写满的话这一段整个打不开（视频的目录最后才写），
+/// 导出、系统自己也都要留点地方
+const MIN_FREE: u64 = 1 << 30;
+/// 隔多久看一眼盘
+const DISK_EVERY: Duration = Duration::from_secs(5);
 /// 开了摄像头：开始计时之前最多等这么久，等它出第一张能用的画面，不然成片开头缺一截人像
 const CAMERA_WAIT: Duration = Duration::from_millis(1500);
 
@@ -212,6 +217,9 @@ struct Active {
     cut: Arc<AtomicU64>,
     /// 编码线程起来之后才有
     footage: Option<Footage>,
+    /// 录着的时候不熄屏、不休眠。放在这里而不是录制线程手上：它卡住时这份状态会被看门狗取走，
+    /// 不管哪条路结束，取走的人一丢就恢复
+    _awake: Option<platform::KeepAwake>,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -348,6 +356,33 @@ struct EncodeSide {
     stop: Option<Arc<AtomicU8>>,
     /// 标记是 `SALVAGE` 时，这段录到第几毫秒为止
     cut: Arc<AtomicU64>,
+    /// 怎么问一个目录所在的盘还剩多少。没给就不盯（剪辑时重新编码，没有录制可停）
+    free_space: Option<fn(&Path) -> Option<u64>>,
+    /// 录完还要再导出一份（混音、剪辑、画进度条）：得给那一份也留出地方
+    export_after: bool,
+}
+
+/// 盯着录像要写的那个盘
+struct DiskWatch {
+    /// 正在写的录像
+    file: PathBuf,
+    /// 剩到这么多就停；问不出来的不盯
+    floor: Option<u64>,
+    checked: Instant,
+    /// 因为盘快满了停下的
+    full: bool,
+}
+
+/// 开始录的时候还剩 `free`，剩到多少就停。平时是 `MIN_FREE`；本来就没剩多少的最多再用掉一半，
+/// 不然盘有点紧的人连几秒的 GIF 都录不了
+fn disk_floor(free: u64) -> u64 {
+    MIN_FREE.min(free / 2)
+}
+
+/// 录像写到 `written` 字节时，剩到多少就停。录完还要再导出一份的，那份差不多一样大，
+/// 停下的时候得还装得下它
+fn stop_at(floor: u64, written: u64, export_after: bool) -> u64 {
+    floor + if export_after { written } else { 0 }
 }
 
 /// 编码线程等到了什么
@@ -381,6 +416,34 @@ impl EncodeSide {
         }
     }
 
+    fn disk_watch(&self, file: &Path) -> DiskWatch {
+        let dir = file.parent().unwrap_or(file);
+        let floor = self.free_space.and_then(|free| free(dir)).map(disk_floor);
+        DiskWatch { file: file.to_path_buf(), floor, checked: Instant::now(), full: false }
+    }
+
+    /// 每收到一帧问一次，隔几秒才真的看一眼。盘快满了就让录制停下、保存，和到了时长一样。
+    /// 放在编码线程上：盘卡住的话它反正也写不动，录制线程不能跟着等
+    fn check_disk(&self, disk: &mut DiskWatch, now: Instant) {
+        let (Some(free_space), Some(floor), Some(stop)) = (self.free_space, disk.floor, &self.stop)
+        else {
+            return;
+        };
+        if disk.full || now.saturating_duration_since(disk.checked) < DISK_EVERY {
+            return;
+        }
+        disk.checked = now;
+        let written = std::fs::metadata(&disk.file).map_or(0, |m| m.len());
+        let limit = stop_at(floor, written, self.export_after);
+        let dir = disk.file.parent().unwrap_or(&disk.file);
+        let Some(free) = free_space(dir).filter(|free| *free < limit) else { return };
+        // 已经按了停止、丢掉的不算
+        disk.full = stop
+            .compare_exchange(RUNNING, FINISH, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        tracing::warn!(free, limit, written, stopped = disk.full, "录制要写的盘快满了，停下");
+    }
+
     fn took_frame(&self) {
         if let Some(q) = &self.queued {
             // 新版 Rust 把它改名成 try_update；项目最低支持 1.82，那时还没有新名字
@@ -410,6 +473,8 @@ pub struct Stats {
     /// 没开成的声音（没权限之类）
     pub warnings: Vec<String>,
     pub thumbs: Vec<Thumb>,
+    /// 盘快满了，提前停下的
+    pub disk_full: bool,
 }
 
 /// 每 THUMB_EVERY_MS 存一张小缩略图（`on` = false 时什么都不存：没开"录完先剪辑"用不上）
@@ -489,11 +554,12 @@ pub fn start(
     let stop = Arc::new(AtomicU8::new(RUNNING));
     let cut = Arc::new(AtomicU64::new(0));
     let began = Instant::now();
+    let awake = platform::keep_awake(true);
     {
         // 查和占是一步：连点两下开始时两次调用是并发的
         let mut active = ACTIVE.lock();
         if active.is_some() {
-            return Err(AppError::msg("已经在录制 GIF 了"));
+            return Err(AppError::msg("已经在录制了"));
         }
         *active = Some(Active {
             monitor: monitor.clone(),
@@ -511,6 +577,7 @@ pub fn start(
             started: None,
             cut: cut.clone(),
             footage: None,
+            _awake: awake,
         });
     }
     // 准备阶段的穿透和键盘监听先当场收掉，下面换录制自己的
@@ -642,6 +709,8 @@ fn launch(
         thumbs: rec.edit_before_save,
         stop: Some(stop.clone()),
         cut,
+        free_space: Some(platform::free_space),
+        export_after: crate::record_edit::exports_after(&rec, format),
     };
     let encoder = std::thread::Builder::new()
         .name("rec-encode".into())
@@ -884,8 +953,10 @@ fn record(mut ctx: RecordCtx, ui_ready: &Receiver<()>) {
     };
     let session = ctx.session_id;
     if owned {
-        // 用户点了退出、只等这段存好（见 `crate::quit`）：录制框不用再回来
-        restore_ui(&ctx, ending.keeps_frame(ctx.edit) && !crate::quitting());
+        // 用户点了退出、只等这段存好（见 `crate::quit`）：录制框不用再回来。那块屏拔掉了也不留：
+        // 框没地方画，系统会把它挪到别的屏上乱放着
+        let keep = ending.keeps_frame(ctx.edit) && !recorded.screen_gone && !crate::quitting();
+        restore_ui(&ctx, keep);
     }
     let ui_ms = stopped.elapsed().as_millis() as u64;
     if let Some(footage) = mine.and_then(|a| a.footage) {
@@ -1007,11 +1078,15 @@ struct Recorded {
     ms: u64,
     /// 交给编码线程几帧
     frames: u32,
+    /// 录着的那块屏拔掉了
+    screen_gone: bool,
 }
 
 const STALLED_SAVED: &str = "系统抓屏没有响应，录制已停下，录到的部分已保存";
 const STALLED_EDIT: &str = "系统抓屏没有响应，录制已停下，录到的部分在剪辑窗口里";
 const STALLED_EMPTY: &str = "系统抓屏没有响应，已经收起录制框，请重新来一次";
+const DISK_SAVED: &str = "磁盘快满了，录制已停下，录到的部分已保存";
+const DISK_EDIT: &str = "磁盘快满了，录制已停下，录到的部分在剪辑窗口里";
 
 /// 录制停下之后还没做完的事
 struct Tail {
@@ -1063,6 +1138,8 @@ fn save_tail(t: Tail) {
 /// 最后都走这里
 fn wrap_up(app: &AppHandle, footage: Footage, ending: Ending) {
     let started = Instant::now();
+    // 写完、混音、搬到保存位置可能要好一阵：电脑别自己休眠，屏幕熄不熄随它
+    let _awake = platform::keep_awake(false);
     let stalled = matches!(ending, Ending::Stalled);
     let discarded = matches!(ending, Ending::Discarded | Ending::Empty);
     // 抓屏卡住多半是显卡出了问题，编码也可能跟着卡住：接过来的、不要了的那段不能一直等，
@@ -1093,15 +1170,15 @@ fn wrap_up(app: &AppHandle, footage: Footage, ending: Ending) {
             match result {
                 // 编码那边自己先出了错（编码器、文件没开成）：报它的原因
                 Ok(Err(err)) if !is_dropped(&err) => {
-                    tracing::error!("GIF 编码失败：{err}");
-                    wm::toast(app, "error", format!("GIF 编码失败：{err}"));
+                    tracing::error!("录制的编码失败：{err}");
+                    wm::toast(app, "error", format!("录制失败：{err}"));
                 }
                 _ => wm::toast(app, "info", "没有录到画面"),
             }
             return;
         }
         Ending::Failed(err) => {
-            tracing::error!("GIF 录制启动失败：{err}");
+            tracing::error!("录制启动失败：{err}");
             wm::toast(app, "error", format!("录制失败：{err}"));
             let _ = std::fs::remove_file(&tmp);
             return;
@@ -1114,33 +1191,39 @@ fn wrap_up(app: &AppHandle, footage: Footage, ending: Ending) {
             for w in &stats.warnings {
                 wm::toast(app, "error", format!("这次没录到声音：{w}"));
             }
+            // 不是用户自己停的，说一声为什么：（在剪辑窗口里，已经保存）
+            let why = if stalled {
+                Some((STALLED_EDIT, STALLED_SAVED))
+            } else {
+                stats.disk_full.then_some((DISK_EDIT, DISK_SAVED))
+            };
             // 正在退出：剪辑窗口开了也马上要关，直接按原样存
             if footage.edit && !crate::quitting() {
                 crate::record_edit::open(app, tmp, footage.format, stats);
-                if stalled {
-                    wm::toast(app, "error", STALLED_EDIT);
+                if let Some((in_editor, _)) = why {
+                    wm::toast(app, "error", in_editor);
                 }
             } else {
                 let saved =
                     crate::record_edit::finalize(app, &tmp, footage.format, &stats, None);
                 // 没存成的话上面已经提示过了
-                if stalled && saved {
-                    wm::toast(app, "error", STALLED_SAVED);
+                if let Some((_, kept)) = why.filter(|_| saved) {
+                    wm::toast(app, "error", kept);
                 }
             }
         }
         Ok(Err(err)) => {
-            tracing::error!(stalled, "GIF 编码失败：{err}");
+            tracing::error!(stalled, "录制的编码失败：{err}");
             if stalled {
                 // 多半是一帧都还没录到就卡住了
                 wm::toast(app, "error", STALLED_EMPTY);
             } else {
-                wm::toast(app, "error", format!("GIF 编码失败：{err}"));
+                wm::toast(app, "error", format!("录制失败：{err}"));
             }
             let _ = std::fs::remove_file(&tmp);
         }
         Err(_) => {
-            wm::toast(app, "error", "GIF 编码线程异常退出");
+            wm::toast(app, "error", "录制的编码线程异常退出");
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -1206,6 +1289,7 @@ fn run(
     let mut frames = 0u32;
     let mut dropped = 0u32;
     let mut last_progress: Option<Instant> = None;
+    let mut screen_gone = false;
     // 最近出的那一帧里画着摄像头
     let mut camera_drawn = false;
     loop {
@@ -1220,7 +1304,10 @@ fn run(
         }
         // 显示器被拔掉、显卡设备丢了：再录也只是最后一帧定格，按"完成"收尾，录到的照常保存
         if recorder.lost() {
-            tracing::warn!("录屏中断：显示器断开或显卡设备丢了");
+            // 显卡设备丢了的，那块屏可能还在
+            screen_gone = platform::list_monitors()
+                .is_ok_and(|all| all.iter().all(|m| m.id != ctx.monitor.id));
+            tracing::warn!(screen_gone, "录屏中断：显示器断开或显卡设备丢了");
             wm::toast(&ctx.app, "error", "录屏中断（显示器断开或显卡出了问题），已保存录到的部分");
             let _ = ctx
                 .stop
@@ -1368,6 +1455,7 @@ fn run(
     Recorded {
         ms: started.elapsed().as_millis() as u64,
         frames,
+        screen_gone,
     }
 }
 
@@ -1532,6 +1620,7 @@ fn encode(
     side: EncodeSide,
 ) -> AppResult<Stats> {
     let mut enc = AnimWriter::create(path, (w, h), format, looping)?;
+    let mut disk = side.disk_watch(path);
     // 现在显示的画面（下一帧和它比）
     let mut shown: Option<RgbaImage> = None;
     // 已经编好、还不知道该持续多久的那一帧，和它的开始时间
@@ -1559,6 +1648,7 @@ fn encode(
             Msg::Origin(_) => {}
             Msg::Frame(img, t) if img.width() == 0 => end_ms = t,
             Msg::Frame(img, t) => {
+                side.check_disk(&mut disk, Instant::now());
                 // 没有带结束时间的空帧时（录制线程卡住），至少录到最后一帧
                 end_ms = end_ms.max(t);
                 let img = if img.dimensions() == (w, h) {
@@ -1597,6 +1687,7 @@ fn encode(
         width: w,
         height: h,
         thumbs: thumbs.list,
+        disk_full: disk.full,
         ..Default::default()
     })
 }
@@ -1708,6 +1799,37 @@ fn delta_rect(shown: &mut RgbaImage, cur: &RgbaImage) -> Option<Delta> {
     })
 }
 
+/// 往视频里写画面：记着第一张和编码器没收下的
+#[derive(Default)]
+struct Pictures {
+    /// 写进去几张
+    written: u32,
+    /// 编码器收不下、丢掉的最后一张（后面又写进去了就不要了）
+    missed: Option<(RgbaImage, u64)>,
+}
+
+impl Pictures {
+    /// `push` 返回写进去了没有。第一张真正写进去的算在第 0 毫秒：抓到它已经过去几十毫秒了，照实写的话
+    /// 文件开头空着一截 —— 剪辑窗口打开时没有画面，导出以后那一截变成一张黑的
+    fn put(
+        &mut self,
+        frame: RgbaImage,
+        t: u64,
+        thumbs: &mut Thumbs,
+        push: impl FnOnce(&RgbaImage, u64) -> AppResult<bool>,
+    ) -> AppResult<()> {
+        let at = if self.written == 0 { 0 } else { t };
+        if push(&frame, at)? {
+            thumbs.offer(&frame, at);
+            self.written += 1;
+            self.missed = None;
+        } else {
+            self.missed = Some((frame, t));
+        }
+        Ok(())
+    }
+}
+
 /// 视频编码线程：帧缩到输出尺寸（视频要偶数宽高，多半只是裁掉一个像素），交给 VideoWriter。
 /// 和 GIF 一样：空帧（0×0）带结束时间，End 才算写完；没收到 End 就断开 = 取消，录制线程卡住被接手的除外。
 fn encode_video(
@@ -1720,7 +1842,8 @@ fn encode_video(
 ) -> AppResult<Stats> {
     let mut writer = platform::VideoWriter::create(path, w, h, fps, options)?;
     let warnings = writer.warnings().to_vec();
-    let mut frames = 0u32;
+    let mut disk = side.disk_watch(path);
+    let mut pictures = Pictures::default();
     let mut end_ms = 0u64;
     let mut thumbs = Thumbs::new(side.thumbs);
     loop {
@@ -1732,19 +1855,15 @@ fn encode_video(
                     end_ms = t;
                     continue;
                 }
+                side.check_disk(&mut disk, Instant::now());
                 // 只差一两个像素（凑偶数）就直接裁，否则等比缩
-                let fitted;
                 let frame = if img.width() < w + 2 && img.height() < h + 2 {
-                    &img
+                    img
                 } else {
-                    fitted =
-                        image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
-                    &fitted
+                    image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
                 };
-                writer.push(frame, t)?;
-                thumbs.offer(frame, t);
-                frames += 1;
                 end_ms = end_ms.max(t);
+                pictures.put(frame, t, &mut thumbs, |f, at| writer.push(f, at))?;
             }
             Next::Msg(Msg::End) => break,
             Next::WrapUp(ms) => {
@@ -1759,15 +1878,20 @@ fn encode_video(
             }
         }
     }
+    // 最后一张编码器没收下的话再给一次：结尾停在它上面；一张都没收下过的，没有它就等于什么都没录到
+    if let Some((frame, t)) = pictures.missed.take() {
+        pictures.put(frame, t, &mut thumbs, |f, at| writer.push(f, at))?;
+    }
     let audio_tracks = writer.finish(end_ms)?;
     Ok(Stats {
-        frames,
+        frames: pictures.written,
         duration_ms: end_ms,
         width: w,
         height: h,
         audio_tracks,
         warnings,
         thumbs: thumbs.list,
+        disk_full: disk.full,
     })
 }
 
@@ -2116,6 +2240,114 @@ mod tests {
     }
 
     #[test]
+    fn the_first_picture_written_starts_at_zero() {
+        // 编码器这几帧收不收，和写进去的时间
+        let run = |frames: &[(u64, bool)]| {
+            let mut thumbs = Thumbs::new(true);
+            let mut pictures = Pictures::default();
+            let mut wrote = Vec::new();
+            for &(t, takes) in frames {
+                let put = pictures.put(solid(4, 4, [t as u8, 0, 0, 255]), t, &mut thumbs, |f, at| {
+                    if takes {
+                        wrote.push((at, f.get_pixel(0, 0).0[0]));
+                    }
+                    Ok(takes)
+                });
+                put.unwrap();
+            }
+            let starts: Vec<u64> = thumbs.list.iter().map(|t| t.ms).collect();
+            (wrote, pictures.written, pictures.missed.map(|m| m.1), starts)
+        };
+        assert_eq!(
+            run(&[(40, true), (80, true)]),
+            (vec![(0, 40), (80, 80)], 2, None, vec![0])
+        );
+        // 开头两张没收下：真正写进去的那一张从 0 开始，缩略图也是
+        assert_eq!(
+            run(&[(40, false), (80, false), (120, true), (160, true)]),
+            (vec![(0, 120), (160, 160)], 2, None, vec![0])
+        );
+        // 结尾没收下的记着，收尾时再给一次；一张都没收下的也是
+        assert_eq!(run(&[(40, true), (80, false)]).2, Some(80));
+        assert_eq!(run(&[(40, false), (80, false)]), (vec![], 0, Some(80), vec![]));
+    }
+
+    #[test]
+    fn a_nearly_full_disk_stops_and_saves() {
+        const GB: u64 = 1 << 30;
+        // 平时剩 1 GB 就停；本来就没剩多少的，最多用掉一半
+        assert_eq!(disk_floor(80 * GB), GB);
+        assert_eq!(disk_floor(GB), GB / 2);
+
+        // 这个盘现在剩多少
+        static FREE: AtomicU64 = AtomicU64::new(80 * GB);
+        FREE.store(80 * GB, Ordering::SeqCst);
+        let watch = |stop: u8| {
+            let stop = Arc::new(AtomicU8::new(stop));
+            let side = EncodeSide {
+                stop: Some(stop.clone()),
+                free_space: Some(|dir| {
+                    assert_eq!(dir, Path::new("/录像"));
+                    Some(FREE.load(Ordering::SeqCst))
+                }),
+                ..EncodeSide::default()
+            };
+            (side.disk_watch(Path::new("/录像/rec-1-1.mp4")), side, stop)
+        };
+        let (mut disk, side, stop) = watch(RUNNING);
+        let (mut done, asked, cancel) = watch(CANCEL);
+        let at = |s| Instant::now() + Duration::from_secs(s);
+        side.check_disk(&mut disk, at(6));
+        assert_eq!((disk.full, stop.load(Ordering::SeqCst)), (false, RUNNING));
+        FREE.store(GB - 1, Ordering::SeqCst);
+        // 还没到看的时候
+        side.check_disk(&mut disk, at(8));
+        assert!(!disk.full);
+        // 停下、要保存，和到了时长一样
+        side.check_disk(&mut disk, at(12));
+        assert_eq!((disk.full, stop.load(Ordering::SeqCst)), (true, FINISH));
+        // 用户已经说了不要的，不改成保存
+        asked.check_disk(&mut done, at(12));
+        assert_eq!((done.full, cancel.load(Ordering::SeqCst)), (false, CANCEL));
+        // 剪辑时重新编码：没有录制可停，不盯
+        let mut none = EncodeSide::default().disk_watch(Path::new("/录像/a.gif"));
+        EncodeSide::default().check_disk(&mut none, at(60));
+        assert!(!none.full);
+    }
+
+    /// 录完还要混音、剪辑的，得给导出的那一份也留出地方：不然刚因为盘快满停下，接着的导出就把盘写满
+    #[test]
+    fn a_recording_that_will_be_exported_leaves_room_for_the_copy() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(stop_at(GB, 3 * GB, false), GB);
+        assert_eq!(stop_at(GB, 3 * GB, true), 4 * GB);
+
+        // 录像写了 100 字节，盘剩 1 GB 又 50 字节
+        let file = std::env::temp_dir().join(format!("dato-disk-watch-{}.mp4", std::process::id()));
+        std::fs::write(&file, [0u8; 100]).unwrap();
+        for (export_after, stops) in [(false, false), (true, true)] {
+            let side = EncodeSide {
+                stop: Some(Arc::new(AtomicU8::new(RUNNING))),
+                free_space: Some(|_| Some(GB + 50)),
+                export_after,
+                ..EncodeSide::default()
+            };
+            let mut disk = side.disk_watch(&file);
+            disk.floor = Some(GB);
+            side.check_disk(&mut disk, Instant::now() + DISK_EVERY);
+            assert_eq!(disk.full, stops, "录完还要导出：{export_after}");
+        }
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn free_space_of_a_real_folder() {
+        let dir = std::env::temp_dir();
+        assert!(platform::free_space(&dir).is_some_and(|free| free > 0));
+        assert_eq!(platform::free_space(&dir.join("没有这个目录/里面")), None);
+    }
+
+    #[test]
     fn a_recording_taken_away_is_left_alone() {
         assert!(gone(SALVAGE) && gone(CANCEL));
         // 按了停止的还要把这一拍录完
@@ -2149,6 +2381,7 @@ mod tests {
             started: beat.checked_sub(Duration::from_secs(3)),
             cut: Arc::default(),
             footage: None,
+            _awake: None,
         }
     }
 
@@ -2286,6 +2519,38 @@ mod tests {
         assert!(std::fs::metadata(&path).unwrap().len() > 500);
         drop(tx);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 真录时第一帧总是晚几十毫秒才到：文件从第 0 毫秒就有画面，从开头剪一段导出来也不是黑的
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "要用系统的视频编码器：cargo test --lib first_video_frame -- --ignored"]
+    fn first_video_frame_is_there_from_the_start() {
+        let dir = std::env::temp_dir();
+        let raw = dir.join(format!("dato-mp4-first-{}.mp4", std::process::id()));
+        let cut = dir.join(format!("dato-mp4-first-cut-{}.mp4", std::process::id()));
+        let (tx, rx) = sync_channel(8);
+        tx.send(Msg::Origin(Instant::now())).unwrap();
+        for (t, color) in [(40, [210, 90, 30, 255]), (80, [30, 90, 210, 255])] {
+            tx.send(Msg::Frame(solid(1280, 720, color), t)).unwrap();
+        }
+        tx.send(Msg::Frame(RgbaImage::new(0, 0), 600)).unwrap();
+        tx.send(Msg::End).unwrap();
+        let encoding = video_encoding(&Default::default());
+        let options = platform::VideoOptions { system_audio: false, microphone: false, encoding };
+        let side = EncodeSide { thumbs: true, ..EncodeSide::default() };
+        let stats = encode_video(rx, &raw, (1280, 720), 30, options, side).unwrap();
+        assert_eq!((stats.frames, stats.duration_ms, stats.thumbs[0].ms), (2, 600, 0));
+        let edit = platform::VideoEdit { start_ms: 0, end_ms: 400, speed: 2.0 };
+        platform::export_video(&raw, &cut, edit, encoding, true).unwrap();
+        for (file, ms) in [(&raw, 600.0), (&cut, 200.0)] {
+            let got = platform::probe_video(file);
+            assert!((got.ms - ms).abs() < 4.0, "{}", got.ms);
+            let (at, [r, g, b]) = got.frames[0];
+            assert_eq!(at, 0.0);
+            assert!(r > 190 && g.abs_diff(90) < 20 && b < 50, "{r} {g} {b}");
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     /// 等摄像头时就按了停止：一帧都没有的视频直接丢掉，不留文件，也不当成编码出错

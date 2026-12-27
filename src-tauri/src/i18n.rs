@@ -298,6 +298,23 @@ mod tests {
         );
     }
 
+    /// 新加了句子、逐字换的表没跟着补，繁体界面里就夹着简体字。大五码只收繁体，转完还编不进去的汉字就是漏掉的。
+    /// 「于」「干」这种两边都有的字查不出来，要自己留意
+    #[test]
+    fn traditional_leaves_no_simplified_characters() {
+        let left: Vec<String> = TABLE
+            .iter()
+            .filter_map(|(zh, _)| {
+                let missed: String = to_traditional(zh)
+                    .chars()
+                    .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c) && encoding_rs::BIG5.encode(&c.to_string()).2)
+                    .collect();
+                (!missed.is_empty()).then(|| format!("{missed}：{zh}"))
+            })
+            .collect();
+        assert!(left.is_empty(), "i18n_tw.rs 的两张字表里要补：\n{}", left.join("\n"));
+    }
+
     #[test]
     fn every_entry_keeps_its_placeholders() {
         for (zh, en) in TABLE {

@@ -1117,12 +1117,6 @@ pub fn finish(app: &AppHandle) {
     let (w, h) = (active.local.width, active.local.height);
     let dir = active.dir.clone();
     let single = active.stitcher.frame_count() == 1;
-    let global = PhysicalRect::new(
-        active.monitor.bounds.x + active.local.x,
-        active.monitor.bounds.y + active.local.y,
-        w,
-        h,
-    );
     let (scale, source_app) = (active.monitor.scale_factor, active.source_app.clone());
     let composed = active.stitcher.compose(|i| {
         let bytes = std::fs::read(frame_path(&dir, i)).ok()?;
@@ -1131,6 +1125,12 @@ pub fn finish(app: &AppHandle) {
     drop(active);
     let _ = std::fs::remove_dir_all(&dir);
     stop_ui(app);
+    // 在编辑窗口里点「完成」以后，焦点还给截图前的程序
+    let previous = state(app)
+        .capture
+        .current()
+        .filter(|s| s.id == session)
+        .and_then(|s| s.focus_back());
     capture::end_session(app, session, false);
 
     let Some(image) = composed else {
@@ -1144,10 +1144,10 @@ pub fn finish(app: &AppHandle) {
             app,
             capture::FinishAction::Copy,
             Arc::new(image),
-            global,
             scale,
             source_app,
             false,
+            None,
             None,
         );
         if let Err(err) = result {
@@ -1167,7 +1167,11 @@ pub fn finish(app: &AppHandle) {
     let image = Arc::new(image);
     let to_library = state(app).settings.read().capture.save_to_library;
     // 先开编辑窗口让用户看到图，再入库（长图编码 PNG 要一会儿）
-    match editor::open_shared(app, image.clone(), None, scale) {
+    let source = editor::Source {
+        previous,
+        ..editor::Source::shot(None, scale)
+    };
+    match editor::open_shared(app, image.clone(), source) {
         Ok(doc_id) => {
             match copied {
                 Ok(()) => wm::toast(app, "success", "长图已复制到剪贴板"),

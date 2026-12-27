@@ -19,7 +19,7 @@ import { highlightCode, looksLikeCode } from './codeText';
 import { ConcealedBody, RevealButton } from './Concealed';
 import { DeviceIcon, isDeviceKind } from './DeviceIcon';
 import { isFilePicture, needsFilePicture, pictureCaption } from './filePicture';
-import { FileThumbnail } from './FileThumbnail';
+import { useFilePicture } from './FileThumbnail';
 import { OtpBody } from './OtpBody';
 import { tableOf } from './tablePreview';
 
@@ -39,10 +39,11 @@ function GifIcon({ className, strokeWidth = 1.6 }: { className?: string; strokeW
  * GIF 预览：平时是静止的第一帧（画在 canvas 上），鼠标放上去才放动图，移开就停。
  * 预览用的是数据目录里那份副本（原文件多半在面板读不到的地方），早先的记录现在补一份
  */
-function GifPreview({ item, playing, layout, label }: { item: ClipItem; playing: boolean; layout: 'card' | 'row'; label: string }) {
-  const [failed, setFailed] = useState(false);
+function GifPreview({ rel, playing, layout, onBroken }: { rel: string; playing: boolean; layout: 'card' | 'row'; onBroken: () => void }) {
+  const broken = useRef(onBroken);
+  broken.current = onBroken;
   const canvas = useRef<HTMLCanvasElement>(null);
-  const src = assetUrl(item.thumbPath);
+  const src = assetUrl(rel);
   // 画面出来之前就画好第一帧（useLayoutEffect）：预加载过（preloadCard）的直接画，不然卡片先空着出来一帧
   useLayoutEffect(() => {
     if (!src) return;
@@ -62,21 +63,13 @@ function GifPreview({ item, playing, layout, label }: { item: ClipItem; playing:
     }
     const img = new window.Image();
     img.onload = () => draw(img);
-    img.onerror = () => setFailed(true);
+    img.onerror = () => broken.current();
     img.src = src;
     return () => {
       img.onload = null;
       img.onerror = null;
     };
   }, [src]);
-  if (!src || failed) {
-    return (
-      <div className="clip-card__files">
-        <GifIcon className="clip-card__gif-fallback" />
-        <div className="clip-card__fname">{label}</div>
-      </div>
-    );
-  }
   return (
     <div className="clip-card__image clip-card__gif">
       <canvas ref={canvas} style={{ visibility: playing ? 'hidden' : undefined }} />
@@ -224,7 +217,7 @@ export async function preloadCard(item: ClipItem, qc: QueryClient): Promise<void
   if (item.sourceIcon) jobs.push(decodeImage(assetUrl(cardIconPath(item.sourceIcon))));
   if (item.type === 'image') jobs.push(decodeImage(assetUrl(item.thumbPath ?? item.filePath)));
   else if (isFilePicture(item)) jobs.push(decodeImage(assetUrl(item.thumbPath)));
-  else if (item.type === 'files' && item.files[0] && !needsFilePicture(item)) {
+  else if (item.type === 'files' && item.files[0]) {
     jobs.push(
       qc
         .fetchQuery(fileIconQuery(item.files[0]))
@@ -247,7 +240,7 @@ export function imageFit(width: number | null | undefined, height: number | null
 }
 
 export const ClipCard = memo(function ClipCard({
-  item,
+  item: stored,
   tint,
   board,
   selected,
@@ -301,9 +294,14 @@ export const ClipCard = memo(function ClipCard({
   onContextMenu: (e: React.MouseEvent) => void;
 }) {
   const { t } = useTranslation();
+  // 图片文件：真有预览可看才按图片画，还没有、出不了的照文件画（访达图标加路径）。刚补好的不等列表刷新
+  const picture = useFilePicture(stored, isFilePicture(stored) || needsFilePicture(stored));
+  const item = stored.type !== 'files' || picture.rel === stored.thumbPath ? stored : { ...stored, thumbPath: picture.rel };
   const text = item.preview ?? '';
   const filePicture = isFilePicture(item);
   const caption = item.type === 'files' ? pictureCaption(item, t('clip.type.image')) : null;
+  /** 微信给的一串乱码文件名，换成「JPG」「图片」这样能看懂的；正常的名字不动 */
+  const nickname = caption && caption.label !== caption.name ? caption.label : null;
   const gif = filePicture && /\.gif$/i.test(item.thumbPath!);
   const [hover, setHover] = useState(false);
   /** 隐藏内容：按住眼睛按钮的这一会儿显示原文 */
@@ -357,25 +355,17 @@ export const ClipCard = memo(function ClipCard({
       break;
     case 'files':
       if (gif) {
-        body = <GifPreview key={item.thumbPath} item={item} playing={hover} layout={layout} label={caption?.label ?? 'GIF'} />;
+        body = <GifPreview key={item.thumbPath} rel={item.thumbPath!} playing={hover} layout={layout} onBroken={picture.onBroken} />;
         if (item.width && item.height) detail = `${item.width} × ${item.height}`;
         break;
       }
-      if (caption) {
+      if (filePicture) {
         body = (
           <div className="clip-card__image">
-            <FileThumbnail
-              item={item}
-              fallback={
-                <div className="clip-card__files">
-                  <File size={18} />
-                  <div className="clip-card__fname">{caption.label}</div>
-                </div>
-              }
-            />
+            <img src={assetUrl(item.thumbPath)} alt="" loading="lazy" decoding="async" draggable={false} onError={picture.onBroken} />
           </div>
         );
-        detail = caption.label;
+        detail = caption?.label ?? null;
         break;
       }
       if (layout === 'card') {
@@ -385,13 +375,13 @@ export const ClipCard = memo(function ClipCard({
             {item.files.length > 1 && <span className="clip-card__filecount">+{item.files.length - 1}</span>}
           </div>
         );
-        detail = item.files.length > 1 ? t('clip.moreFilesNamed', { name: fileName(item.files[0] ?? ''), total: item.files.length, more: item.files.length - 1 }) : shortPath(item.files[0] ?? text);
+        detail = item.files.length > 1 ? t('clip.moreFilesNamed', { name: fileName(item.files[0] ?? ''), total: item.files.length, more: item.files.length - 1 }) : (nickname ?? shortPath(item.files[0] ?? text));
         break;
       }
       body = (
         <div className="clip-card__files">
           <File size={18} strokeWidth={1.5} />
-          <div className="clip-card__fname">{fileName(item.files[0] ?? text)}</div>
+          <div className="clip-card__fname">{nickname ?? fileName(item.files[0] ?? text)}</div>
           {item.files.length > 1 && <div className="clip-card__more">{t('clip.moreFiles', { count: item.files.length - 1 })}</div>}
         </div>
       );

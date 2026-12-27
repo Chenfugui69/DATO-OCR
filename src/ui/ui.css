@@ -627,6 +627,7 @@
 }
 
 /* ── 自绘标题栏（Windows 样式的窗口按钮） ── */
+/* 软件名：Windows 的侧栏顶上、两个平台子窗口的标题栏 */
 .cn-wordmark {
   flex: none;
   font: 650 15px/22px 'Segoe UI Variable Display', 'Segoe UI', var(--cn-font-sans);
@@ -635,6 +636,11 @@
   color: var(--cn-label);
   user-select: none;
   white-space: nowrap;
+}
+/* macOS 用系统字，和别的程序的窗口标题一样大 */
+[data-platform='mac'] .cn-wordmark {
+  font: 600 14px/20px var(--cn-font-sans);
+  letter-spacing: 0.02em;
 }
 .cn-titlebar {
   position: relative;
@@ -673,6 +679,18 @@
   font: 600 14px/20px var(--cn-font-sans);
   color: var(--cn-label);
   pointer-events: none;
+}
+/* 软件名右边补一句：图片尺寸、对话的名字。灰的、小一号，窗口窄了先省略它，不去挤右边的按钮 */
+.cn-titlebar__detail {
+  min-width: 0;
+  margin: 0 var(--cn-space-2) 0 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 400 13px/18px var(--cn-font-sans);
+  font-variant-numeric: tabular-nums;
+  color: var(--cn-label-secondary);
+  user-select: none;
 }
 .cn-titlebar__spacer {
   flex: 1;
@@ -791,6 +809,10 @@
   background: var(--cn-bg-inverse);
   color: var(--cn-label-on-inverse);
   box-shadow: var(--cn-shadow-float);
+}
+/* 几个翻译源失败的原因不一样时，后端一行写一个：换行吃掉的话挤成一长句，分不清谁是谁 */
+.cn-toast:not(.cn-glass) > span {
+  white-space: pre-line;
 }
 .cn-toast:not(.cn-glass) svg {
   color: var(--cn-accent-on-inverse);

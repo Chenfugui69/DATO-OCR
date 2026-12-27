@@ -27,11 +27,11 @@ const PROVIDER_ICONS: Record<string, string> = {
   youdao: new URL('../../assets/providers/youdao.png', import.meta.url).href,
   google: new URL('../../assets/providers/google.ico', import.meta.url).href,
   baidu: new URL('../../assets/providers/baidu.ico', import.meta.url).href,
-  deepl: new URL('../../assets/providers/deepl.png', import.meta.url).href,
+  deepl: new URL('../../assets/providers/deepl.svg', import.meta.url).href,
   caiyun: new URL('../../assets/providers/caiyun.png', import.meta.url).href,
-  niutrans: new URL('../../assets/providers/niutrans.ico', import.meta.url).href,
+  niutrans: new URL('../../assets/providers/niutrans.svg', import.meta.url).href,
   azure: new URL('../../assets/providers/azure.ico', import.meta.url).href,
-  tencentcloud: new URL('../../assets/providers/tencentcloud.ico', import.meta.url).href,
+  tencentcloud: new URL('../../assets/providers/tencentcloud.svg', import.meta.url).href,
   volcengine: new URL('../../assets/providers/volcengine.png', import.meta.url).href,
 };
 

@@ -93,6 +93,9 @@ const FILTER_ICONS: Partial<Record<Filter, LucideIcon>> = {
   favorite: Star,
 };
 
+/** 竖版面板里画成高卡片的：图片，和有预览的图片文件 */
+const isTall = (item: ClipItem | undefined) => !!item && (item.type === 'image' || isFilePicture(item));
+
 /** 片段卡片标题栏的颜色（片段没有来源应用，统一一个靛蓝） */
 const SNIPPET_COLOR = '#5856d6';
 
@@ -297,11 +300,15 @@ export default function PanelView() {
     count: items.length,
     horizontal,
     getScrollElement: () => scrollRef.current,
-    estimateSize: (i) => (horizontal ? CARD_W + CARD_GAP : items[i]?.type === 'image' || (items[i] && isFilePicture(items[i])) ? 120 + 8 : 72 + 8),
+    estimateSize: (i) => (horizontal ? CARD_W + CARD_GAP : isTall(items[i]) ? 120 + 8 : 72 + 8),
     overscan: 3,
     paddingStart: horizontal ? CARD_INSET : 8,
     paddingEnd: horizontal ? CARD_INSET : 8,
   });
+
+  // react-virtual 只在条数变了时重算高度。图片文件补上预览后从矮卡片变成高的，条数没变，得自己说一声，不然图被压成一条
+  const tall = useMemo(() => (horizontal ? '' : items.map((i) => (isTall(i) ? 1 : 0)).join('')), [horizontal, items]);
+  useLayoutEffect(() => virt.measure(), [tall, virt]);
 
   // 滚到接近末尾时加载下一页（keyset 分页）
   const virtualItems = virt.getVirtualItems();
@@ -921,7 +928,8 @@ export default function PanelView() {
       if (!visible || e.isComposing || e.keyCode === 229) return;
       // Esc 在捕获阶段就能卸载对话框。按原始事件路径判断，避免顺带关闭面板
       // 或让确认、取消按钮上的按键触发底下的粘贴。
-      if (e.composedPath().some((node) => node instanceof Element && node.getAttribute('role') === 'dialog')) return;
+      // 只认真正的弹窗：筛选面板也标着 role="dialog"，Windows 上点过筛选项后焦点就在它里面，不能连它一起不管
+      if (e.composedPath().some((node) => node instanceof Element && node.classList.contains('cn-dialog'))) return;
       // 对话框（新建分组、给卡片起名）里打字：不归面板管
       const active = document.activeElement;
       if ((active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) && active !== searchRef.current) return;

@@ -480,9 +480,10 @@ impl VideoWriter {
     }
 
     /// 写一帧。`frame` 至少 `width × height`（多出来的右边、下边裁掉）；时间不比上一帧晚的丢掉。
-    pub fn push(&mut self, frame: &RgbaImage, ms: u64) -> AppResult<()> {
+    /// 返回写进去了没有：积压太多时丢掉这一帧，不算出错
+    pub fn push(&mut self, frame: &RgbaImage, ms: u64) -> AppResult<bool> {
         if self.last_ms.is_some_and(|last| ms <= last) {
-            return Ok(());
+            return Ok(false);
         }
         if frame.width() < self.width || frame.height() < self.height {
             return Err(AppError::msg("视频帧尺寸不对"));
@@ -503,7 +504,7 @@ impl VideoWriter {
                     "视频编码跟不上，写入器积压太多，丢帧"
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
         let (w, h) = (self.width as usize, self.height as usize);
         let time = ms as i64 * 10_000;
@@ -519,7 +520,7 @@ impl VideoWriter {
         }
         self.held = Some((sample, ms));
         self.last_ms = Some(ms);
-        Ok(())
+        Ok(true)
     }
 
     fn write_video(&self, sample: &IMFSample, from_ms: u64, to_ms: u64) -> AppResult<()> {

@@ -142,6 +142,7 @@ mod tests {
             text: text.into(),
             quad: [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
             score: 1.0,
+            words: Vec::new(),
         }
     }
 

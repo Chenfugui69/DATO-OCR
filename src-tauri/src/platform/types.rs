@@ -516,6 +516,19 @@ pub struct SysOcrLine {
     pub height: f64,
     /// 有多大把握（0 到 1）。Windows 的引擎不给，一律 1
     pub confidence: f32,
+    /// 行里每一段连续的字母、数字各自在哪。引擎不给的留空，用的地方按字宽估
+    pub words: Vec<WordBox>,
+}
+
+/// 一行字里的一小段和它的位置。`start`、`len` 按 UTF-16 码元数：系统的接口和前端的字符串都这么数
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WordBox {
+    pub start: usize,
+    pub len: usize,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 #[cfg(test)]

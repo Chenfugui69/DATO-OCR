@@ -164,14 +164,32 @@ html[data-bar-drag] * {
   flex: none;
 }
 
-/* 截图、设置预览和编辑器共用。用户单独选的工具条材质优先于窗口的系统毛玻璃开关。
-   半透明能透出原始细节，磨砂才模糊。截图窗口的原生底图另由 capture.css 采样。 */
+/* 工具条的三种样式。截图、编辑窗口、设置预览都挂着 data-toolbar-style，颜色只在这里定一份，
+   预览什么样，用的时候就什么样。用户单独选的材质优先于窗口的系统毛玻璃开关。
+   半透明能透出原始细节，磨砂才模糊。截图窗口的原生底图另由 capture.css 采样。
+   --an-bar-bg：底下可能是纯白（深色主题）、纯黑（浅色主题），再薄图标和字就糊在画面里了。
+   --an-accent：直接写在条上的主色（认出了能打码的内容、鼠标移到移动把手上），没有蓝底垫着。原来的主色压在
+   这层底上最差只有 1.2，浅色主题压深、深色主题提亮，压纯黑、纯白都不低于 4.5。改浓度时两个一起重算。
+   --an-bar-edge：条外面那圈细边。浅色主题压在白网页上没有它就看不出条到哪里为止；深色主题里面已经有一圈亮边，
+   外面再来一圈白的，压在黑画面上是双线 */
+:is([data-toolbar-style='glass'], [data-toolbar-style='frosted']) {
+  --an-bar-bg: var(--cn-glass-bg-thick);
+  --an-bar-edge: var(--cn-edge);
+  --an-accent: color-mix(in srgb, var(--cn-accent) 75%, #000);
+}
+[data-theme='dark'] :is([data-toolbar-style='glass'], [data-toolbar-style='frosted']) {
+  --an-bar-edge: transparent;
+  --an-accent: color-mix(in srgb, var(--cn-accent) 55%, #fff);
+}
 :is([data-toolbar-style='glass'], [data-toolbar-style='frosted'])
   :is(.an-toolbar, .an-subtoolbar, .an-groupbar, .rec-move).cn-glass {
-  background: var(--cn-glass-bg);
+  background: var(--an-bar-bg);
   backdrop-filter: none;
   border: 0;
-  box-shadow: inset 0 0 0 1px var(--cn-glass-border), var(--cn-shadow-thumb);
+  box-shadow:
+    0 0 0 1px var(--an-bar-edge),
+    inset 0 0 0 1px var(--cn-glass-border),
+    var(--cn-shadow-thumb);
 }
 :is([data-toolbar-style='glass'], [data-toolbar-style='frosted'])
   :is(.an-toolbar, .an-subtoolbar, .an-groupbar, .rec-move).cn-glass::before {
@@ -179,8 +197,19 @@ html[data-bar-drag] * {
 }
 :is(.ed-dock, .tb-order)[data-toolbar-style='frosted']
   :is(.an-toolbar, .an-subtoolbar, .an-groupbar).cn-glass {
-  background: var(--cn-glass-bg-thin);
   backdrop-filter: blur(16px) saturate(160%);
+}
+/* 半透明、磨砂的条底下什么颜色都可能有：灰字改成接近正文的深浅，深色主题里选中的按钮改成蓝底白字，
+   不然压在反色的画面上对比度不到 4.5。只改条上的这几样，录制栏的弹层是实底的，照常 */
+[data-toolbar-style]:not([data-toolbar-style='flat']) :is(.rec-time:not(.is-warn), .rec-swatches__icon, .an-range__value, .an-hint) {
+  color: color-mix(in srgb, var(--cn-label) 92%, transparent);
+}
+[data-theme='dark'] [data-toolbar-style]:not([data-toolbar-style='flat'])
+  :is(.an-btn--active, .an-size--active, .an-choice--active, .an-auto-redact:is([aria-busy], :active), .an-groupbar__item--active, .an-groupbar__item--hint:not([data-tool='mosaic']), .rec-format--on) {
+  --cn-accent-subtle: color-mix(in srgb, var(--cn-accent-solid) 55%, transparent);
+  --cn-accent-on-subtle: #fff;
+  --cn-accent: #fff;
+  --an-accent: #fff;
 }
 /* 扁平：不透明、不模糊、没有玻璃高光。给低配机器和不喜欢玻璃的人。
    外沿画在条的里面：深色条的外沿是半透明的白，画在外面压到黑色画面上就和条一个颜色、看不出边了 */
@@ -212,7 +241,7 @@ html[data-bar-drag] * {
 /* 聊天窗口或气泡：单独摆放和折进工具组都提示，保留原有的选中背景。 */
 .an-btn[data-hint]:is([data-tool='mosaic'], [data-members~='mosaic']) {
   position: relative;
-  color: var(--cn-accent);
+  color: var(--an-accent, var(--cn-accent));
 }
 /* 马赛克的可用提示只改变前景色。选中工具、按下动作才显示底色。 */
 .an-btn[data-hint]:is([data-tool='mosaic'], [data-members~='mosaic'])::before {
@@ -225,7 +254,7 @@ html[data-bar-drag] * {
 }
 .an-groupbar__item[data-tool='mosaic'].an-groupbar__item--hint:not(.an-groupbar__item--active),
 .an-auto-redact:is([data-available], [aria-busy], :hover:not(:disabled)) {
-  color: var(--cn-accent);
+  color: var(--an-accent, var(--cn-accent));
 }
 .an-choice.an-auto-redact:is([aria-busy], :active:not(:disabled)) {
   color: var(--cn-accent-on-subtle);

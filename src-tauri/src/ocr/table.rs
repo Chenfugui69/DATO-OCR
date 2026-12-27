@@ -1397,6 +1397,7 @@ mod tests {
             text: text.into(),
             quad: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
             score: 1.0,
+            words: Vec::new(),
         }
     }
 
@@ -1715,6 +1716,7 @@ mod smoke {
                     [l.x, l.y + l.height],
                 ],
                 score: 1.0,
+                words: l.words,
             })
             .collect();
         println!(

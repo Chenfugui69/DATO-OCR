@@ -95,6 +95,7 @@ pub fn recognize(image: &RgbaImage) -> AppResult<Vec<SysOcrLine>> {
             width: (x1 - x0) / scale,
             height: (y1 - y0) / scale,
             confidence: 1.0,
+            words: Vec::new(),
         });
     }
     Ok(lines)

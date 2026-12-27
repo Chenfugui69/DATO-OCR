@@ -934,7 +934,12 @@ pub struct Server {
     pub host: Arc<Host>,
     pub port: u16,
     shutdown: Option<oneshot::Sender<()>>,
+    /// 服务自己的运行时：每个连接都是 axum 另起的任务，外面拿不到，只有连运行时一起收掉才断得干净
+    runtime: Option<tokio::runtime::Runtime>,
 }
+
+/// 停服务时给正在传的留多久收尾。只等它自己收尾的话，切到离线时正给手机发的一张大图会一直发完
+const WIND_DOWN: Duration = Duration::from_millis(300);
 
 impl Server {
     /// 在端口上起服务。先同步地绑端口，端口被占用时立刻报错。
@@ -948,7 +953,12 @@ impl Server {
         let host = Host::new(backend);
         let app = router(host.clone());
         let (tx, rx) = oneshot::channel::<()>();
-        tauri::async_runtime::spawn(async move {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("lan-sync")
+            .enable_all()
+            .build()?;
+        runtime.spawn(async move {
             let listener = match tokio::net::TcpListener::from_std(listener) {
                 Ok(l) => l,
                 Err(err) => {
@@ -972,6 +982,7 @@ impl Server {
             host,
             port,
             shutdown: Some(tx),
+            runtime: Some(runtime),
         })
     }
 }
@@ -981,6 +992,12 @@ impl Drop for Server {
         self.host.disconnect_all();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
+        }
+        if let Some(runtime) = self.runtime.take() {
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(WIND_DOWN).await;
+                runtime.shutdown_background();
+            });
         }
         tracing::info!("局域网同步服务已停止");
     }

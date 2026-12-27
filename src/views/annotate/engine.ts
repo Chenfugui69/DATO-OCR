@@ -215,6 +215,8 @@ export class AnnotationEngine {
   /** 已提交的那层画布上现在有没有东西（没有就不用清） */
   private committedDirty = false;
   private history: Annotation[][] = [];
+  /** 撤销掉、还能重做回来的，下一步要重做的在最后 */
+  private undone: Annotation[][] = [];
   /** 撤销记录满了以后从最早那头丢掉的步数（见 `depth`） */
   private dropped = 0;
   private transform: { handle: AnnotationHandle | 'move'; at: Point; orig: Annotation; moved: boolean } | null = null;
@@ -274,6 +276,7 @@ export class AnnotationEngine {
     this.anglePending = false;
     this.watermark = null;
     this.history = [];
+    this.undone = [];
     this.dropped = 0;
     this.clearCanvas(this.committed);
     this.committedEmpty = true;
@@ -344,6 +347,8 @@ export class AnnotationEngine {
   /** 改动之前调一次：存一份快照，撤销时回到这里。 */
   private checkpoint() {
     this.history.push(structuredClone(this.annotations));
+    // 退回去之后又改了新的：原来往前的那些对不上了
+    this.undone = [];
     if (this.history.length > MAX_HISTORY) {
       this.history.shift();
       this.dropped += 1;
@@ -362,15 +367,35 @@ export class AnnotationEngine {
     return this.history.length > 0;
   }
 
+  get canRedo(): boolean {
+    return this.undone.length > 0;
+  }
+
   undo() {
     const prev = this.history.pop();
     if (!prev) return;
+    this.undone.push(this.annotations);
+    this.travel(prev);
+  }
+
+  /** 把刚撤销的一步再做回来 */
+  redo() {
+    const next = this.undone.pop();
+    if (!next) return;
+    this.history.push(this.annotations);
+    this.travel(next);
+  }
+
+  /** 换成撤销记录里的另一版 */
+  private travel(to: Annotation[]) {
+    // 接着改同一个标注的样式要另记一步：并进撤销之前那一步的话，这次改动就撤销不掉了
+    this.lastRestyle = null;
     // 退回去的打码一下子就换了地方，颜色也直接到位；旁边跟着换色的照旧缓着走
-    for (const a of prev) {
+    for (const a of to) {
       const now = isMask(a) && this.find(a.id);
       if (now && JSON.stringify(annotationBounds(a)) !== JSON.stringify(annotationBounds(now))) this.fades.forget(a.id);
     }
-    this.annotations = prev;
+    this.annotations = to;
     if (this.selected && !this.find(this.selected)) this.selected = null;
     this.renderCommitted();
     this.changed();

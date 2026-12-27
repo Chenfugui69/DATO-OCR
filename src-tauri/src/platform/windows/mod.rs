@@ -17,6 +17,7 @@ pub mod media;
 pub mod ocr;
 pub mod pdf;
 pub mod pin_surface;
+pub mod power;
 pub mod press_watch;
 pub mod process;
 pub mod record_input;

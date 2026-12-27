@@ -1,6 +1,6 @@
 use super::*;
 
-const UNSAVED_EDITOR: &str = "编辑图片窗口还开着，没保存的标注会丢";
+const UNSAVED_EDITOR: &str = "编辑图片窗口还开着，没保存的拼图和标注会丢";
 const UNSAVED_PINS: &str = "屏幕上的贴图会消失";
 
 #[test]

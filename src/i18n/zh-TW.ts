@@ -191,6 +191,7 @@ const zhTW: Dict = {
     mosaicAutoBusy: '正在找…',
     mosaicAutoHint: '依目前等級遮蔽勾選的內容。切換後再按一下執行，已加上的遮蔽可復原。',
     mosaicChatHint: '馬賽克 · 選取範圍內可能有聊天內容，按「自動打碼」遮蔽',
+    markers: '更多標註',
     maskFrost: '模糊',
     maskFrostTip: '像隔著毛玻璃，底下的字已經換成假的',
     maskSoft: '柔和',
@@ -295,6 +296,8 @@ const zhTW: Dict = {
   },
   capture: {
     levelKeys: '滾輪 外層 / 內層元素',
+    providerSwitched: '「{{wanted}}」沒翻出來，這次用的是「{{used}}」',
+    providerReplaced: '指定的翻譯來源沒翻出來，這次用的是「{{used}}」',
     codeBadge: 'QR 碼：移上去看內容',
     colorKeys: 'C 複製 · ⇧C 格式 · P 釘選',
     structured: {
@@ -573,6 +576,8 @@ const zhTW: Dict = {
   sync: {
     title: '多裝置同步',
     intro: '在電腦、Mac 和手機之間同步剪貼簿：在一台裝置上複製，另一台上直接貼上。兩種方式可以同時開：同一個網路裡用裝置碼直接連線，不在一起時走 WebDAV 雲端硬碟。',
+    offline: '已開啟完全離線模式',
+    offlineDesc: '同步暫停，配對的裝置和雲端硬碟帳號都還在',
     copy: '複製',
     copied: '已複製',
     online: '線上',
@@ -1159,8 +1164,9 @@ const zhTW: Dict = {
   settings: {
     redact: {
       title: '自動打碼',
-      note: '各等級獨立儲存。工具列切換只影響目前圖片。關閉「聊天內文」可保留一般訊息，仍會遮蔽已勾選的敏感欄位。分享前請檢查有無遺漏。',
+      note: '分享前請檢查有沒有遺漏',
       level: '打碼等級',
+      levelHint: '各等級獨立儲存。工具列切換只影響目前圖片。關閉「聊天內文」可保留一般訊息，仍會遮蔽已勾選的敏感欄位。',
       low: '低',
       medium: '中',
       high: '高',
@@ -1278,7 +1284,8 @@ const zhTW: Dict = {
       listComma: '、',
       basic: '基本',
       // 一般
-      offlineShort: '暫停線上翻譯、AI、同步、郵件、上傳、下載和更新，仍可使用本機文字辨識。',
+      offlineShort: '暫停所有連網功能，本機辨識照常',
+      offlineHint: '翻譯、AI、多端同步、收郵件驗證碼、上傳、下載引擎和檢查更新都會停下，連在本機的模型和服務也一樣。填過的帳號、金鑰和配對都留著，關掉就恢復。',
       screenShort: '截圖、長截圖、辨識要用',
       accessibilityShort: '選字、自動貼上、長截圖要用',
       permissionRestart: '開啟開關後，重新啟動 DATO OCR 才會生效',
@@ -1603,6 +1610,7 @@ const zhTW: Dict = {
       paddleDownloading: '正在下載 {{percent}}%',
       paddleExtracting: '正在解壓縮…',
       paddleFailed: '下載失敗：{{error}}',
+      downloadOffline: '離線模式下不能下載',
       latex: '本機公式辨識',
       latexDesc: '下載約 {{size}}MB。裝好後「辨識公式」不用 AI，一般不到一秒就能認出印刷體公式；手寫的、很長的公式可以再點 AI 重新辨識',
       latexInstalled: '已安裝，「辨識公式」會先用它在本機辨識',
@@ -1630,9 +1638,9 @@ const zhTW: Dict = {
       moveUp: '上移',
       moveDown: '下移',
       bing: 'Bing 翻譯',
-      bingDesc: '免費網頁翻譯。若傳回 403，表示 Bing 拒絕了請求，可改用其他翻譯來源。',
+      bingDesc: '免費，在中國大陸也能直接用',
       transmart: '騰訊互動翻譯',
-      transmartDesc: '互動翻譯服務可能無法連線。可手動開啟騰訊翻譯君，原文不會自動傳送到網頁。',
+      transmartDesc: '服務已停用，多半連不上',
       youdao: '有道翻譯',
       youdaoDesc: '免費網頁翻譯，支援中日韓英等語言。',
       google: 'Google 翻譯',
@@ -1796,6 +1804,8 @@ const zhTW: Dict = {
       state: {
         off: '已停用',
         agyChecking: '正在檢查…',
+        agyOffline: '離線，沒有檢查',
+        agyFailed: '沒有查成',
         agyMissing: '沒有安裝',
         agySignedOut: '還沒登入',
         agyReady: '本機 · 已就緒',
@@ -1812,6 +1822,7 @@ const zhTW: Dict = {
       kindOpenai: 'OpenAI 相容',
       agy: {
         checking: '正在檢查…',
+        offline: '離線模式下不檢查，關掉離線模式再試',
         missing: '找不到 agy。在終端機執行下面這條官方安裝指令，裝好後執行 agy login 登入，再點「重新檢查」',
         signedOut: '已安裝，還沒登入。在終端機執行下面的指令，登入後點「重新檢查」',
         ready: '已就緒（{{version}}）。提問用的是你自己 Antigravity 帳號的額度',

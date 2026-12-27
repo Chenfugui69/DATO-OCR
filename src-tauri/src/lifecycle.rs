@@ -155,8 +155,17 @@ pub fn start(app: &AppHandle) {
         .ok();
 }
 
+/// 这个窗口算不算闲着（可以开始、接着计时）。`counting`：已经在计时了。
+/// 整个程序被藏起来（⌘H）时每个窗口都报"不可见"，分不出是用户关掉的还是跟着藏起来的：
+/// 只有在那之前就已经藏着的才接着算，别的当还开着 —— 不然隐藏两分钟回来，主窗口、识字窗口就没了
+fn idle(visible: bool, minimized: bool, app_hidden: bool, counting: bool) -> bool {
+    // 收进程序坞的窗口不算藏着：那是用户放着待会儿要用的。销毁的话程序坞里会留下一个没有页面的空窗口
+    !visible && !minimized && (!app_hidden || counting)
+}
+
 fn sweep(app: &AppHandle) {
     let now = Instant::now();
+    let app_hidden = crate::platform::own_app_hidden();
     let mut hidden = HIDDEN_SINCE.lock();
     let hidden = hidden.get_or_insert_with(HashMap::new);
     for &(label, after) in RELEASE_AFTER {
@@ -164,8 +173,12 @@ fn sweep(app: &AppHandle) {
             hidden.remove(label);
             continue;
         };
-        // 收进程序坞的窗口不算藏着：那是用户放着待会儿要用的。销毁的话程序坞里会留下一个没有页面的空窗口
-        if window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false) {
+        if !idle(
+            window.is_visible().unwrap_or(true),
+            window.is_minimized().unwrap_or(false),
+            app_hidden,
+            hidden.contains_key(label),
+        ) {
             hidden.remove(label);
             continue;
         }
@@ -177,5 +190,21 @@ fn sweep(app: &AppHandle) {
             tracing::debug!(label, "窗口闲置，释放");
             let _ = window.destroy();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::idle;
+
+    #[test]
+    fn hiding_the_whole_app_does_not_make_open_windows_idle() {
+        // 平常：看得见、收进程序坞的不算，藏起来的算
+        assert!(!idle(true, false, false, false));
+        assert!(!idle(false, true, false, true));
+        assert!(idle(false, false, false, false));
+        // ⌘H 之后：开着的窗口也报不可见，不开始计时；之前就关掉的接着计时
+        assert!(!idle(false, false, true, false));
+        assert!(idle(false, false, true, true));
     }
 }

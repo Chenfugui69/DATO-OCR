@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use parking_lot::Mutex;
@@ -16,10 +16,11 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, AnyThread};
 use objc2_app_kit::{NSBitmapImageRep, NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSWorkspace};
-use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString, NSURL};
 
 use super::util::{self, encode_handle};
-use super::window_enum;
+use super::{ffi, file_access, window_enum};
+use crate::clipboard::file_preview;
 use crate::error::{AppError, AppResult};
 use crate::platform::{AppInfo, ClipboardPayload, ClipboardSnapshot, Picture, WindowHandle};
 
@@ -38,6 +39,8 @@ const TYPE_IOS_PHOTOS: &str = "com.apple.mobileslideshow.asset.localidentifier";
 /// 用 Mac 上的「照片」当来源图标
 const PHOTOS_APP: &str = "/System/Applications/Photos.app";
 const TYPE_FILE_URL: &str = "public.file-url";
+/// 文件图标。访达和别的文件管理器复制文件时会带上
+const TYPE_ICNS: &str = "com.apple.icns";
 
 /// 应用用这些类型标记"别记进剪贴板历史"（nspasteboard.org 的约定，密码管理器都遵守）
 const PRIVACY_TYPES: [&str; 4] = [
@@ -65,11 +68,16 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// 用系统剪贴板。里面不要再调用它自己（锁不能重入，会白等 [`LOCK_WAIT`]）
 fn with_pasteboard<T>(run: impl FnOnce(&NSPasteboard) -> T) -> T {
+    with_board(&NSPasteboard::generalPasteboard, run)
+}
+
+/// 哪一块剪贴板由 `board` 给：平时是系统那块，测试用自己建的，不碰用户正在用的
+fn with_board<T>(board: &dyn Fn() -> Retained<NSPasteboard>, run: impl FnOnce(&NSPasteboard) -> T) -> T {
     let turn = LOCK.try_lock_for(LOCK_WAIT);
     if turn.is_none() {
         tracing::debug!("剪贴板一直有人在用，不等了");
     }
-    autoreleasepool(|_| run(&NSPasteboard::generalPasteboard()))
+    autoreleasepool(|_| run(&board()))
 }
 
 fn ns(text: &str) -> Retained<NSString> {
@@ -97,33 +105,141 @@ fn listener_thread() {
     loop {
         std::thread::sleep(POLL_INTERVAL);
         autoreleasepool(|_| {
-            let mut now = sequence_number();
+            let now = sequence_number();
             if now == last {
                 return;
             }
-            // 先同步记下来源应用，再等内容写完：很多程序是先清空、再分几步写入
-            let source = NSWorkspace::sharedWorkspace()
-                .frontmostApplication()
-                .and_then(|app| {
-                    window_enum::app_info_of(WindowHandle(encode_handle(
-                        app.processIdentifier(),
-                        0,
-                    )))
-                });
-            for _ in 0..5 {
-                std::thread::sleep(Duration::from_millis(30));
-                let again = sequence_number();
-                if again == now {
+            last = follow(&NSPasteboard::generalPasteboard, now, &front_app, &mut |snapshot| {
+                if let Some(tx) = SENDER.get() {
+                    let _ = tx.send(snapshot);
+                }
+            });
+        });
+    }
+}
+
+fn front_app() -> Option<AppInfo> {
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    window_enum::app_info_of(WindowHandle(encode_handle(app.processIdentifier(), 0)))
+}
+
+/// 这次读到了多少
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    /// 能记的一样都没有：刚清空，内容还没放上来（也可能就是被清空了）
+    Nothing,
+    /// 文件地址有了，说好要给的位图还没给
+    Partial,
+    /// 数据在，这次却没读到：刚读完它才放上来，或者本来就记不了（图太大、解不开、只有空格）
+    Late,
+    /// 齐了，或者等也没用（反正不会记）
+    Whole,
+    /// 读这一次就等了很久，对方多半卡住了：什么都不再问它要，就用读到的
+    Stuck,
+}
+
+/// 内容刚放上来时再等这么一下：同一次复制的几种格式是一样一样放的，别只读到前一半。也是最短的一次等待
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+/// 位图最多等这么久。只有声明了位图、数据却没到才等，平常的复制走不到这里
+const PARTIAL_WAIT: Duration = Duration::from_millis(400);
+/// 清空以后最多等这么久。大图要先编码才放得上来，几千万像素的要好几秒
+const EMPTY_WAIT: Duration = Duration::from_secs(30);
+/// 等久了最少也隔这么久看一眼
+const LOOK_SELDOM: Duration = Duration::from_secs(1);
+/// 读一次超过这么久就当对方卡住了。别的程序可以等人来读才给数据，不给的话每种格式系统要等满两分钟，
+/// 这期间一直占着 [`LOCK`]，排队的都等不住了
+const STUCK_READ: Duration = LOCK_WAIT;
+
+/// 要不要过一会儿再看一眼、隔多久；None = 不等了，就用这次读到的。
+/// `arrived`：前面没读到，这次才看到内容；`waited`：`found` 这种样子已经等了多久。间隔跟着等过的时间拉长
+fn next_look(found: Found, arrived: bool, waited: Duration) -> Option<Duration> {
+    let limit = match found {
+        Found::Whole | Found::Late => return arrived.then_some(LOOK_AGAIN),
+        Found::Stuck => return None,
+        Found::Partial => PARTIAL_WAIT,
+        Found::Nothing => EMPTY_WAIT,
+    };
+    let left = limit.checked_sub(waited).filter(|left| !left.is_zero())?;
+    Some((waited / 3).clamp(LOOK_AGAIN, LOOK_SELDOM).min(left))
+}
+
+/// 剪贴板变了（现在是 `now` 号）：等内容写完，读出来交给 `send`。返回处理到了几号。
+///
+/// 有的程序先清空、编码完大图才放上来，放的时候 `changeCount` 不再变。只读一次的话读到的是空的，
+/// 之后也看不出变化，这次复制就永远漏了，所以空的时候要接着看
+fn follow(
+    board: &dyn Fn() -> Retained<NSPasteboard>,
+    mut now: u32,
+    source_of: &dyn Fn() -> Option<AppInfo>,
+    send: &mut dyn FnMut(ClipboardSnapshot),
+) -> u32 {
+    let count = || with_board(board, |pb| pb.changeCount() as u32);
+    'change: loop {
+        // 先同步记下来源应用，再等内容写完：很多程序是先清空、再分几步写入，等的时候用户可能已经切走了
+        let source = source_of();
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(30));
+            let again = count();
+            if again == now {
+                break;
+            }
+            now = again;
+        }
+        let mut started = None;
+        let mut empty = false;
+        // 已经碰到过「数据在、却没读到」：只为它多看一次，本来就记不了的不会没完没了地看
+        let mut late = false;
+        // 上一眼读到的，还没交出去
+        let mut held: Option<ClipboardSnapshot> = None;
+        loop {
+            let first = started.is_none();
+            let read = with_board(board, |pb| {
+                // 第一眼不管变没变都照读：有的程序一直在改，老是从头来就永远读不到。
+                // 之后每一眼，读之前、读之后号都没变才算数：读到的要是已经换成了新的那份，就记错了号和来源
+                let at = pb.changeCount() as u32;
+                if !first && at != now {
+                    return None;
+                }
+                let from = Instant::now();
+                let snapshot = snapshot_of(pb, source.clone());
+                let found = how_much(pb, &snapshot, from.elapsed());
+                (first || pb.changeCount() as u32 == at).then_some((at, snapshot, found, from))
+            });
+            let Some((at, mut snapshot, found, from)) = read else {
+                // 又复制了别的：前面读到过东西就照样交出去，再从头跟新的这次
+                if let Some(half) = held {
+                    send(half);
+                }
+                now = count();
+                continue 'change;
+            };
+            now = at;
+            snapshot.sequence = now;
+            // 从第一次动手读算起（排队等剪贴板的时间不算）：有的程序等人来读才给数据，读一次就可能卡很久，
+            // 只数次数的话会一直卡下去
+            let mut since = *started.get_or_insert(from);
+            let arrived = (empty && found != Found::Nothing) || (found == Found::Late && !late);
+            late |= found == Found::Late;
+            if arrived {
+                tracing::debug!(waited_ms = since.elapsed().as_millis() as u64, "剪贴板的内容晚到");
+                since = Instant::now();
+                started = Some(since);
+            }
+            empty = found == Found::Nothing;
+            let Some(wait) = next_look(found, arrived, since.elapsed()) else {
+                send(snapshot);
+                return now;
+            };
+            held = (!empty).then_some(snapshot);
+            // 歇得久也照平时那样勤看号：又复制了别的，不会比平时晚发现
+            let until = Instant::now() + wait;
+            while let Some(left) = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+                std::thread::sleep(left.min(POLL_INTERVAL));
+                if count() != now {
                     break;
                 }
-                now = again;
             }
-            last = now;
-            let Some(tx) = SENDER.get() else { return };
-            let mut snapshot = with_pasteboard(|pb| snapshot_of(pb, source));
-            snapshot.sequence = now;
-            let _ = tx.send(snapshot);
-        });
+        }
     }
 }
 
@@ -131,6 +247,44 @@ fn listener_thread() {
 
 fn has_type(types: &[String], wanted: &str) -> bool {
     types.iter().any(|t| t == wanted)
+}
+
+fn types_of(pb: &NSPasteboard) -> Vec<String> {
+    pb.types()
+        .map(|t| t.iter().map(|s| s.to_string()).collect())
+        .unwrap_or_default()
+}
+
+const BITMAP_TYPES: [&str; 4] = [TYPE_PNG, TYPE_JPEG, TYPE_HEIC, TYPE_TIFF];
+
+/// `snap` 是刚从 `pb` 读出来的，看它齐了没有。`took`：读它用了多久
+fn how_much(pb: &NSPasteboard, snap: &ClipboardSnapshot, took: Duration) -> Found {
+    if took >= STUCK_READ {
+        return Found::Stuck;
+    }
+    // 反正不会记的不用等，也别为了弄清楚再去读一遍图
+    if snap.own_secret || !crate::clipboard::want_images(snap.privacy_flagged) {
+        return Found::Whole;
+    }
+    let has_text = snap.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+    if snap.image.is_some() || (snap.files.is_empty() && has_text) {
+        return Found::Whole;
+    }
+    let types = types_of(pb);
+    // 类型可以先声明、数据后给：光有类型不算
+    let given = |kinds: &[&str]| {
+        kinds
+            .iter()
+            .any(|kind| has_type(&types, kind) && pb.dataForType(&ns(kind)).is_some_and(|d| d.length() > 0))
+    };
+    if snap.files.is_empty() {
+        return if given(&[TYPE_TEXT, TYPE_FILE_URL]) || given(&BITMAP_TYPES) { Found::Late } else { Found::Nothing };
+    }
+    let promised = BITMAP_TYPES.iter().any(|kind| has_type(&types, kind));
+    if !promised || !wants_preview(&types, snap) {
+        return Found::Whole;
+    }
+    if given(&BITMAP_TYPES) { Found::Late } else { Found::Partial }
 }
 
 fn read_files(pb: &NSPasteboard) -> Vec<PathBuf> {
@@ -158,7 +312,7 @@ fn read_files(pb: &NSPasteboard) -> Vec<PathBuf> {
 ///
 /// 这些文件过一会儿就被系统删掉，按文件记的话卡片没有预览，之后也粘贴不出来。
 /// 访达里复制的图片文件不在这些位置，照旧按文件记。
-fn is_temp_image(path: &std::path::Path) -> bool {
+pub fn is_temp_image(path: &std::path::Path) -> bool {
     const IMAGE_EXT: [&str; 10] = [
         "png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "webp", "bmp", "avif",
     ];
@@ -219,7 +373,7 @@ fn load_shared_text(path: &std::path::Path, snap: &mut ClipboardSnapshot) {
     }
     use objc2_app_kit::NSAttributedStringDocumentFormats as _;
     let url = NSURL::fileURLWithPath(&ns(&path.to_string_lossy()));
-    let options = objc2_foundation::NSDictionary::new();
+    let options = NSDictionary::new();
     // SAFETY: 读本地的 RTF / RTFD 文件，不涉及界面，可以不在主线程上（HTML 才必须在主线程）。
     let parsed = unsafe {
         objc2_foundation::NSAttributedString::initWithURL_options_documentAttributes_error(
@@ -245,8 +399,8 @@ fn load_shared_text(path: &std::path::Path, snap: &mut ClipboardSnapshot) {
 }
 
 /// 读临时图片文件放进 `snap.image`。PNG 留原字节（透明度），正着的 JPEG 也留原字节（省空间）；
-/// HEIC 之类交给系统解码。
-fn load_temp_image(path: &std::path::Path, snap: &mut ClipboardSnapshot) -> bool {
+/// HEIC 之类交给系统解码。`usable`：看一眼读到的内容，能不能用。
+fn load_temp_image(path: &std::path::Path, usable: &dyn Fn(&[u8]) -> bool, snap: &mut ClipboardSnapshot) -> bool {
     const MAX_BYTES: u64 = 64 * 1024 * 1024;
     if std::fs::metadata(path).map_or(true, |m| m.len() > MAX_BYTES) {
         return false;
@@ -255,7 +409,7 @@ fn load_temp_image(path: &std::path::Path, snap: &mut ClipboardSnapshot) -> bool
         return false;
     };
     // 先看文件头里的宽高，太大的不解码（HEIC 之类读不出头的交给 decode_image 判断）
-    if !crate::clipboard::encoded_image_ok(&bytes) {
+    if !crate::clipboard::encoded_image_ok(&bytes) || !usable(&bytes) {
         return false;
     }
     let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
@@ -273,6 +427,41 @@ fn load_temp_image(path: &std::path::Path, snap: &mut ClipboardSnapshot) -> bool
     }
     put_image(snap, decode_image(&NSData::with_bytes(&bytes)));
     snap.image.is_some()
+}
+
+/// 见 `platform::read_temp_image`。调用的人已经等它写完了，等不完整的就这么残缺，也照样给
+pub fn read_temp_image(path: &std::path::Path) -> Option<ClipboardSnapshot> {
+    autoreleasepool(|_| {
+        let mut snap = ClipboardSnapshot::default();
+        load_temp_image(path, &|_| true, &mut snap).then_some(snap)
+    })
+}
+
+/// 临时文件里的图和剪贴板上的位图是不是同一张：形状一样，缩成 32×32 格颜色也差不多。同一张重新压缩、缩小过的，
+/// 平均差不到 4（满分 255），两张不同的图几乎都在 8 以上。程序把照片转成位图时常常丢掉拍照方向，转过 90° 的也算同一张。
+/// 有一边解不开就没法比，当作一样
+fn same_picture(file: &NSData, bitmap: &NSData) -> bool {
+    let grid = |data: &NSData| {
+        let (small, size) = shrink_data(data, 400, 1600)?;
+        Some((image::imageops::thumbnail(&small, 32, 32), size))
+    };
+    let (Some((mut a, (aw, ah))), Some((b, (bw, bh)))) = (grid(file), grid(bitmap)) else { return true };
+    // 缩小时宽高各会差一个像素以内
+    let fits = |w: u32, h: u32| {
+        let [aw, ah, w, h] = [aw, ah, w, h].map(u64::from);
+        (aw * h).abs_diff(ah * w) <= (aw + ah).max(w + h)
+    };
+    (fits(bw, bh) || fits(bh, bw))
+        && (0..4).any(|_| {
+            a = image::imageops::rotate90(&a);
+            let (mut off, mut count) = (0, 0);
+            // 透明的地方颜色不算数
+            for (p, q) in a.pixels().zip(b.pixels()).filter(|(p, q)| p[3] > 250 && q[3] > 250) {
+                off += (0..3).map(|i| u32::from(p[i].abs_diff(q[i]))).sum::<u32>();
+                count += 3;
+            }
+            off <= 6 * count
+        })
 }
 
 /// 照片（JPEG）：按 EXIF 方向摆正。存的时候也用 JPEG —— 转成 PNG 的话一张 1200 万像素的
@@ -321,6 +510,58 @@ pub fn decode_bytes(bytes: &[u8]) -> Option<RgbaImage> {
     autoreleasepool(|_| decode_image(&NSData::with_bytes(bytes)).map(|(image, _)| image))
 }
 
+/// 见 `platform::shrink_picture`。HEIC、JPEG、PNG、WebP、TIFF 都认，方向摆正，颜色转成 sRGB
+pub fn shrink_picture(bytes: &[u8], short: u32, long: u32) -> Option<(RgbaImage, (u32, u32))> {
+    autoreleasepool(|_| shrink_data(&NSData::with_bytes(bytes), short, long))
+}
+
+fn shrink_data(data: &NSData, short: u32, long: u32) -> Option<(RgbaImage, (u32, u32))> {
+    struct Source(ffi::CGImageSourceRef);
+    impl Drop for Source {
+        fn drop(&mut self) {
+            // SAFETY: 只在指针非空时构造。
+            unsafe { ffi::CFRelease(self.0.cast_const()) };
+        }
+    }
+    autoreleasepool(|_| {
+        // SAFETY: NSData / NSString / NSDictionary 和对应的 CF 类型可直接互换；名字里带 Create、Copy 的返回值归我们，
+        // 分别由 Source、Retained、CgImage 放掉；键是 ImageIO 导出的常量。
+        unsafe {
+            let source = ffi::CGImageSourceCreateWithData(std::ptr::from_ref(data).cast(), std::ptr::null());
+            let source = Source((!source.is_null()).then_some(source)?);
+            let index = ffi::CGImageSourceGetPrimaryImageIndex(source.0);
+            let props: Retained<NSDictionary<NSString, AnyObject>> = Retained::from_raw(
+                ffi::CGImageSourceCopyPropertiesAtIndex(source.0, index, std::ptr::null()).cast_mut().cast(),
+            )?;
+            let number = |key: ffi::CFStringRef| {
+                let value = props.objectForKey(&*key.cast::<NSString>())?;
+                Some(value.downcast_ref::<NSNumber>()?.unsignedIntValue())
+            };
+            let (w, h) = (number(ffi::kCGImagePropertyPixelWidth)?, number(ffi::kCGImagePropertyPixelHeight)?);
+            if w == 0 || h == 0 || !crate::clipboard::image_size_ok(u64::from(w), u64::from(h)) {
+                return None;
+            }
+            // 5–8 是横竖对调的几种方向，宽高写的是没摆正之前的
+            let turned = number(ffi::kCGImagePropertyOrientation).is_some_and(|o| (5..=8).contains(&o));
+            let size = if turned { (h, w) } else { (w, h) };
+            let side = (f64::from(w.max(h)) * crate::imaging::card_scale(size, short, long)).round().max(1.0);
+            let (yes, side) = (NSNumber::new_bool(true), NSNumber::new_f64(side));
+            let options = NSDictionary::<NSString, AnyObject>::from_slices(
+                &[
+                    &*ffi::kCGImageSourceCreateThumbnailFromImageAlways.cast::<NSString>(),
+                    &*ffi::kCGImageSourceCreateThumbnailWithTransform.cast::<NSString>(),
+                    &*ffi::kCGImageSourceThumbnailMaxPixelSize.cast::<NSString>(),
+                ],
+                &[yes.as_ref(), yes.as_ref(), side.as_ref()],
+            );
+            let small = ffi::CGImageSourceCreateThumbnailAtIndex(source.0, index, Retained::as_ptr(&options).cast());
+            let small = util::CgImage((!small.is_null()).then_some(small)?);
+            let (sw, sh) = (ffi::CGImageGetWidth(small.0), ffi::CGImageGetHeight(small.0));
+            Some((util::rgba_from_cgimage(small.0, sw as u32, sh as u32, false)?, size))
+        }
+    })
+}
+
 /// 见 `platform::clipboard_read_picture`
 pub fn read_picture() -> Option<Picture> {
     with_pasteboard(picture_of)
@@ -346,12 +587,96 @@ fn put_image(snap: &mut ClipboardSnapshot, decoded: Option<(RgbaImage, f64)>) {
     }
 }
 
+/// 剪贴板上的位图放进快照。`keep`：这张图就是要存的内容，PNG、JPEG 的原字节也留着；只当文件的预览用就不留
+fn read_bitmap(pb: &NSPasteboard, types: &[String], snap: &mut ClipboardSnapshot, keep: bool) {
+    if has_type(types, TYPE_PNG) {
+        if let Some(data) = pb.dataForType(&ns(TYPE_PNG)) {
+            put_image(snap, decode_image(&data));
+            if keep && snap.image.is_some() {
+                snap.image_png = Some(data.to_vec());
+            }
+        }
+    }
+    // iPhone 通用剪贴板过来的照片常常直接带 JPEG / HEIC 数据
+    if snap.image.is_none() && has_type(types, TYPE_JPEG) {
+        if let Some(data) = pb.dataForType(&ns(TYPE_JPEG)) {
+            take_jpeg(data.to_vec(), snap);
+            if !keep {
+                snap.image_jpeg = None;
+            }
+        }
+    }
+    for kind in [TYPE_HEIC, TYPE_TIFF] {
+        if snap.image.is_none() && has_type(types, kind) {
+            put_image(snap, pb.dataForType(&ns(kind)).and_then(|d| decode_image(&d)));
+        }
+    }
+}
+
+/// 和文件地址一起放上来的位图，是不是这张图本身。微信、企业微信、QQ、飞书这类程序放的是图；
+/// 访达放的是文件图标，不能用。来源不明的、从 iPhone 过来的说不准，也不用。
+/// 来源是轮询到变化那一刻在最前面的程序，按完 ⌘C 马上切走就认错了，所以先看放的是不是图标
+fn lends_picture(types: &[String], snap: &ClipboardSnapshot) -> bool {
+    if has_type(types, TYPE_ICNS) {
+        return false;
+    }
+    let Some(app) = snap.source.as_ref().filter(|_| !snap.from_other_device) else { return false };
+    match &app.exe_path {
+        // 按程序文件认：显示名跟着系统语言变，访达在英文系统里叫 Finder
+        Some(path) => path.file_name().is_none_or(|name| name != "Finder.app"),
+        None => file_preview::from_wechat(Some(&app.name)),
+    }
+}
+
+/// 微信、QQ 这类程序可能同时放入文件地址、文件名和图片。保留原路径用于粘贴，位图仅作预览
+fn wants_preview(types: &[String], snap: &ClipboardSnapshot) -> bool {
+    !snap.privacy_flagged
+        && matches!(snap.files.as_slice(), [path] if file_preview::may_have_bitmap(path))
+        && lends_picture(types, snap)
+}
+
+/// 剪贴板上的这段字只是那个文件的名字、路径
+fn names_file(text: &str, path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| name.to_string_lossy() == text)
+        || std::path::Path::new(text) == path
+        || url::Url::parse(text).is_ok_and(|url| url.scheme() == "file" && url.to_file_path().is_ok_and(|p| p == path))
+}
+
+/// 临时图片文件（见 [`is_temp_image`]）记成一张图。`may_read`：现在去读它不会弹授权框。
+/// 读不到的先留着文件，入库以后再去读，见 `clipboard::preview_jobs`
+fn take_temp_image(pb: &NSPasteboard, types: &[String], path: &std::path::Path, may_read: bool, snap: &mut ClipboardSnapshot) {
+    match snap.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        // 程序顺带放的文件名，不是用户复制的字。留着的话入库时有字就只认字，图就没了
+        Some(text) if names_file(text, path) => (snap.text, snap.html, snap.rtf) = (None, None, None),
+        // 真的带着一段字：按文字记
+        Some(_) => return snap.files.clear(),
+        None => {}
+    }
+    // 能读就读原文件：照片留着原来的 JPEG，位图重新编码又大又慢。会弹「想访问其他 App 的数据」的一下都不碰，
+    // 不然这条线程就停在那里等用户回答，这期间复制的都记不下来；剪贴板上带着位图的用位图
+    let lends = lends_picture(types, snap);
+    if may_read {
+        // 有的程序先放地址和位图、再慢慢写文件：只写了一半的不要，同一个路径上还留着上一张的也不要
+        let usable = |file: &[u8]| {
+            let bitmap = || {
+                let kind = BITMAP_TYPES.iter().find(|kind| lends && has_type(types, kind))?;
+                pb.dataForType(&ns(kind))
+            };
+            file_preview::is_whole(file) && bitmap().is_none_or(|b| same_picture(&NSData::with_bytes(file), &b))
+        };
+        load_temp_image(path, &usable, snap);
+    }
+    if snap.image.is_none() && lends {
+        read_bitmap(pb, types, snap, true);
+    }
+    if snap.image.is_some() {
+        snap.files.clear();
+    }
+}
+
 fn snapshot_of(pb: &NSPasteboard, source: Option<AppInfo>) -> ClipboardSnapshot {
     let mut snap = ClipboardSnapshot::default();
-    let types: Vec<String> = pb
-        .types()
-        .map(|t| t.iter().map(|s| s.to_string()).collect())
-        .unwrap_or_default();
+    let types = types_of(pb);
     snap.privacy_flagged = PRIVACY_TYPES.iter().any(|p| has_type(&types, p));
     snap.own_secret = has_type(&types, TYPE_OWN_SECRET);
     if snap.own_secret {
@@ -373,12 +698,6 @@ fn snapshot_of(pb: &NSPasteboard, source: Option<AppInfo>) -> ClipboardSnapshot 
     let want_images = crate::clipboard::want_images(snap.privacy_flagged);
     if has_type(&types, TYPE_FILE_URL) {
         snap.files = read_files(pb);
-        if let [one] = snap.files.as_slice() {
-            let one = one.clone();
-            if want_images && is_temp_image(&one) && load_temp_image(&one, &mut snap) {
-                snap.files.clear();
-            }
-        }
     }
     if has_type(&types, TYPE_TEXT) {
         snap.text = pb.stringForType(&ns(TYPE_TEXT)).map(|s| s.to_string());
@@ -391,9 +710,13 @@ fn snapshot_of(pb: &NSPasteboard, source: Option<AppInfo>) -> ClipboardSnapshot 
             .dataForType(&ns(TYPE_RTF))
             .map(|d| String::from_utf8_lossy(&d.to_vec()).into_owned());
     }
-    // 手机上复制的带格式文字：给的是个富文本临时文件，按文字记
     if let [one] = snap.files.as_slice() {
         let one = one.clone();
+        if want_images && is_temp_image(&one) {
+            let may_read = !file_access::is_protected(&one) || super::messages::full_disk_access_granted();
+            take_temp_image(pb, &types, &one, may_read, &mut snap);
+        }
+        // 手机上复制的带格式文字：给的是个富文本临时文件，按文字记
         if is_shared_text_file(&one) {
             if snap.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
                 load_shared_text(&one, &mut snap);
@@ -403,43 +726,11 @@ fn snapshot_of(pb: &NSPasteboard, source: Option<AppInfo>) -> ClipboardSnapshot 
             }
         }
     }
-    // 微信可能同时放入临时文件地址、文件名和图片。保留原路径用于粘贴，位图仅作预览。
-    // 不推广到其他来源：访达附送的常是文件图标。成功读到的临时图片也不再被覆盖。
-    use crate::clipboard::file_preview;
-    let preview = !snap.privacy_flagged
-        && matches!(snap.files.as_slice(), [path] if file_preview::may_have_bitmap(path))
-        && file_preview::from_wechat(snap.source.as_ref().map(|app| app.name.as_str()));
+    // 成功读到的临时图片不再被覆盖
+    let preview = wants_preview(&types, &snap);
     let has_text = snap.text.as_deref().is_some_and(|t| !t.trim().is_empty());
     if want_images && snap.image.is_none() && (preview || (snap.files.is_empty() && !has_text)) {
-        if has_type(&types, TYPE_PNG) {
-            if let Some(data) = pb.dataForType(&ns(TYPE_PNG)) {
-                put_image(&mut snap, decode_image(&data));
-                if !preview && snap.image.is_some() {
-                    snap.image_png = Some(data.to_vec());
-                }
-            }
-        }
-        // iPhone 通用剪贴板过来的照片常常直接带 JPEG / HEIC 数据
-        if snap.image.is_none() && has_type(&types, TYPE_JPEG) {
-            if let Some(data) = pb.dataForType(&ns(TYPE_JPEG)) {
-                take_jpeg(data.to_vec(), &mut snap);
-                if preview {
-                    snap.image_jpeg = None;
-                }
-            }
-        }
-        if snap.image.is_none() && has_type(&types, TYPE_HEIC) {
-            let decoded = pb
-                .dataForType(&ns(TYPE_HEIC))
-                .and_then(|d| decode_image(&d));
-            put_image(&mut snap, decoded);
-        }
-        if snap.image.is_none() && has_type(&types, TYPE_TIFF) {
-            let decoded = pb
-                .dataForType(&ns(TYPE_TIFF))
-                .and_then(|d| decode_image(&d));
-            put_image(&mut snap, decoded);
-        }
+        read_bitmap(pb, &types, &mut snap, !preview);
     }
     snap
 }
@@ -688,6 +979,507 @@ mod tests {
         assert!(snapshot_of(&pb, source("微信")).image.is_none());
         // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
         let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    /// 随附的位图看是谁放的：访达（不管系统是哪种语言）放的是文件图标，来源不明、从 iPhone 过来的说不准，都不用；
+    /// 其余程序放的是图本身
+    #[test]
+    fn attached_picture_depends_on_the_source() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let png = crate::imaging::encode_png(&RgbaImage::new(7, 5)).unwrap();
+        let mut items = vec![vec![
+            (TYPE_FILE_URL.into(), b"file:///Users/x/chat/pic.jpg".to_vec()),
+            (TYPE_PNG.into(), png),
+        ]];
+        restore_to(&pb, &items);
+        let app = |name: &str, path: &str| {
+            Some(AppInfo { name: name.into(), exe_path: (!path.is_empty()).then(|| path.into()) })
+        };
+        for (name, path, used) in [
+            ("微信", "/Applications/WeChat.app", true),
+            ("위챗", "/Applications/WeChat.app", true),
+            ("企业微信", "/Applications/企业微信.app", true),
+            ("QQ", "/Applications/QQ.app", true),
+            ("飞书", "/Applications/Lark.app", true),
+            ("访达", "/System/Library/CoreServices/Finder.app", false),
+            ("Finder", "/System/Library/CoreServices/Finder.app", false),
+            ("Editor", "", false),
+        ] {
+            let snap = snapshot_of(&pb, app(name, path));
+            assert_eq!(snap.image.is_some(), used, "{name}");
+            assert_eq!(snap.files.len(), 1, "{name}");
+        }
+        assert!(snapshot_of(&pb, None).image.is_none());
+        items[0].push((TYPE_REMOTE.into(), vec![]));
+        restore_to(&pb, &items);
+        assert!(snapshot_of(&pb, app("QQ", "/Applications/QQ.app")).image.is_none());
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    /// 访达放的文件图标（系统会顺着它补出一份 TIFF）：在访达里按完 ⌘C 马上切走，来源会记成别的程序；
+    /// 第三方文件管理器也这么放。不管记的是谁，都不能当成照片
+    #[test]
+    fn a_file_icon_is_never_the_picture() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let icon = std::fs::read("/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericDocumentIcon.icns").unwrap();
+        restore_to(&pb, &vec![vec![
+            (TYPE_FILE_URL.into(), b"file:///Users/x/Desktop/pic.jpg".to_vec()),
+            (TYPE_ICNS.into(), icon),
+        ]]);
+        let types: Vec<String> = pb.types().unwrap().iter().map(|t| t.to_string()).collect();
+        assert!(has_type(&types, TYPE_TIFF), "系统补的 TIFF 不在了，这条测试测不到东西：{types:?}");
+        for (name, path) in [("备忘录", "/System/Applications/Notes.app"), ("微信", "/Applications/WeChat.app"), ("QSpace", "/Applications/QSpace.app")] {
+            let snap = snapshot_of(&pb, Some(AppInfo { name: name.into(), exe_path: Some(path.into()) }));
+            assert!(snap.image.is_none(), "{name}");
+            assert_eq!(snap.files.len(), 1, "{name}");
+        }
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    /// 临时图片文件带着文件名：记成图，文件名不算复制的字；带着一段真的字：还是文字
+    #[test]
+    fn temp_image_with_its_own_name_is_a_picture() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let path = std::env::temp_dir().join(format!("dato 图 {}.png", uuid::Uuid::new_v4()));
+        let png = crate::imaging::encode_png(&RgbaImage::new(7, 5)).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let url = NSURL::fileURLWithPath(&ns(&path.to_string_lossy())).absoluteString().unwrap().to_string();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let put = |text: &str| {
+            restore_to(&pb, &vec![vec![
+                (TYPE_FILE_URL.into(), url.clone().into_bytes()),
+                (TYPE_TEXT.into(), text.as_bytes().to_vec()),
+                (TYPE_HTML.into(), b"<img>".to_vec()),
+            ]]);
+            snapshot_of(&pb, None)
+        };
+        for text in [name.as_str(), &format!(" {name}\n"), &path.to_string_lossy(), &url, "", "  "] {
+            let snap = put(text);
+            assert_eq!(snap.image.as_ref().map(|i| i.dimensions()), Some((7, 5)), "{text:?}");
+            assert_eq!(snap.image_png.as_deref(), Some(&png[..]), "{text:?}");
+            assert!(snap.files.is_empty() && snap.text.is_none_or(|t| t.trim().is_empty()), "{text:?}");
+        }
+        for text in ["看看这张图", "other.png", "https://example.com/a.png"] {
+            let snap = put(text);
+            assert_eq!(snap.text.as_deref(), Some(text));
+            assert!(snap.files.is_empty() && snap.image.is_none(), "{text:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    /// 图在别的 App 的容器里、剪贴板上又带着位图：直接用位图。路径故意不存在，读了文件就不会有图
+    #[test]
+    fn container_image_uses_the_attached_bitmap_without_touching_the_file() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let home = std::env::var("HOME").unwrap();
+        let png = crate::imaging::encode_png(&RgbaImage::new(7, 5)).unwrap();
+        restore_to(&pb, &vec![vec![
+            (TYPE_FILE_URL.into(), format!("file://{home}/Library/Containers/dato.test.none/Data/tmp/a.jpg").into_bytes()),
+            (TYPE_TEXT.into(), b"a.jpg".to_vec()),
+            (TYPE_PNG.into(), png.clone()),
+        ]]);
+        let snap = snapshot_of(&pb, Some(AppInfo { name: "微信".into(), exe_path: Some("/Applications/WeChat.app".into()) }));
+        assert_eq!(snap.image.map(|i| i.dimensions()), Some((7, 5)));
+        assert_eq!(snap.image_png, Some(png));
+        assert!(snap.files.is_empty() && snap.text.is_none());
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    /// 能读的临时图读原文件、原来的 JPEG 一个字节不动；会弹授权框的才用随附的位图
+    #[test]
+    fn a_readable_temp_photo_keeps_its_own_bytes() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let path = std::env::temp_dir().join(format!("dato-photo-{}.jpg", uuid::Uuid::new_v4()));
+        let photo = crate::imaging::encode_jpeg(&RgbaImage::new(30, 20), 90).unwrap();
+        std::fs::write(&path, &photo).unwrap();
+        let png = crate::imaging::encode_png(&RgbaImage::new(7, 5)).unwrap();
+        restore_to(&pb, &vec![vec![(TYPE_PNG.into(), png.clone())]]);
+        let take = |may_read: bool| {
+            let mut snap = ClipboardSnapshot {
+                files: vec![path.clone()],
+                source: Some(AppInfo { name: "微信".into(), exe_path: Some("/Applications/WeChat.app".into()) }),
+                ..Default::default()
+            };
+            take_temp_image(&pb, &[TYPE_FILE_URL.into(), TYPE_PNG.into()], &path, may_read, &mut snap);
+            assert!(snap.files.is_empty());
+            (snap.image.unwrap().dimensions(), snap.image_jpeg, snap.image_png)
+        };
+        assert_eq!(take(true), ((30, 20), Some(photo), None));
+        assert_eq!(take(false), ((7, 5), None, Some(png)));
+        std::fs::remove_file(&path).unwrap();
+        // 读不到了：还是有位图
+        assert_eq!(take(true).0, (7, 5));
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    /// 先放地址和位图、再慢慢写文件的：文件只写了一半、或者同一个路径上还是上一张，都以剪贴板上的位图为准。
+    /// 没有位图的先留着文件，等它写完再读。文件就是这张图的（位图缩小过、丢了拍照方向的也算）照样留原来的 JPEG
+    #[test]
+    fn a_temp_photo_not_written_yet_gives_way_to_the_bitmap() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let path = std::env::temp_dir().join(format!("dato-photo-{}.jpg", uuid::Uuid::new_v4()));
+        let url = NSURL::fileURLWithPath(&ns(&path.to_string_lossy())).absoluteString().unwrap().to_string();
+        let img = RgbaImage::from_fn(300, 200, |x, y| image::Rgba([(x * 5 / 6) as u8, y as u8, ((x * y) % 97) as u8, 255]));
+        let jpeg = crate::imaging::encode_jpeg(&img, 90).unwrap();
+        let take = |file: &[u8], bitmap: Option<&RgbaImage>| {
+            std::fs::write(&path, file).unwrap();
+            let mut item = vec![(TYPE_FILE_URL.into(), url.clone().into_bytes())];
+            item.extend(bitmap.map(|b| (TYPE_TIFF.into(), encode_tiff(b, 1.0).unwrap().to_vec())));
+            restore_to(&pb, &vec![item]);
+            snapshot_of(&pb, app("微信", "/Applications/WeChat.app"))
+        };
+        for percent in [20, 50, 90, 99] {
+            let half = &jpeg[..jpeg.len() * percent / 100];
+            let snap = take(half, Some(&img));
+            assert!(snap.image.as_ref() == Some(&img) && snap.image_jpeg.is_none() && snap.files.is_empty(), "{percent}%");
+            let snap = take(half, None);
+            assert!(snap.image.is_none() && snap.files == [path.clone()], "{percent}%");
+        }
+        // 等过了还是这么残缺的（有的 JPEG 就是没有结尾）：照样当图
+        assert!(read_temp_image(&path).is_some());
+
+        // 上一张：大小一样的、形状不一样的
+        for old in [image::imageops::flip_horizontal(&img), RgbaImage::from_pixel(300, 240, *img.get_pixel(150, 100))] {
+            let snap = take(&crate::imaging::encode_jpeg(&old, 90).unwrap(), Some(&img));
+            assert!(snap.image.as_ref() == Some(&img) && snap.image_jpeg.is_none() && snap.files.is_empty());
+        }
+
+        let small = image::imageops::resize(&img, 101, 67, image::imageops::FilterType::Triangle);
+        for bitmap in [&img, &small] {
+            assert_eq!(take(&jpeg, Some(bitmap)).image_jpeg.as_ref(), Some(&jpeg), "{:?}", bitmap.dimensions());
+        }
+        // 位图是没摆正的，文件里的是摆正了的
+        let snap = take(&turned_jpeg(&img), Some(&img));
+        assert_eq!(snap.image.unwrap().dimensions(), (200, 300));
+        std::fs::remove_file(&path).unwrap();
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    /// 浏览器里复制的「图 + 字」没有文件地址：照旧按字记
+    #[test]
+    fn picture_with_text_but_no_file_is_text() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let png = crate::imaging::encode_png(&RgbaImage::new(7, 5)).unwrap();
+        restore_to(&pb, &vec![vec![(TYPE_TEXT.into(), "a.png".into()), (TYPE_PNG.into(), png)]]);
+        let snap = snapshot_of(&pb, None);
+        assert_eq!(snap.text.as_deref(), Some("a.png"));
+        assert!(snap.image.is_none());
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    /// 拍照方向写在 EXIF 里的 JPEG（转 90°）
+    fn turned_jpeg(img: &RgbaImage) -> Vec<u8> {
+        let jpeg = crate::imaging::encode_jpeg(img, 95).unwrap();
+        let mut exif = b"\xFF\xE1\0\x22Exif\0\0II*\0\x08\0\0\0".to_vec();
+        exif.extend(b"\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        [&jpeg[..2], &exif, &jpeg[2..]].concat()
+    }
+
+    /// 缩小的图：大小按短边、长边的上限来，方向摆正，宽高给的是摆正以后的；小图不放大；透明还在
+    #[test]
+    fn shrinks_without_decoding_everything() {
+        // 左半红、右半蓝：转 90° 以后上面红、下面蓝
+        let img = RgbaImage::from_fn(1200, 800, |x, _| {
+            image::Rgba(if x < 600 { [220, 30, 30, 255] } else { [30, 30, 220, 255] })
+        });
+        let (small, size) = shrink_picture(&crate::imaging::encode_png(&img).unwrap(), 400, 1600).unwrap();
+        assert_eq!((small.dimensions(), size), ((600, 400), (1200, 800)));
+
+        let (small, size) = shrink_picture(&turned_jpeg(&img), 400, 1600).unwrap();
+        assert_eq!((small.dimensions(), size), ((400, 600), (800, 1200)));
+        let (top, bottom) = (small.get_pixel(200, 60), small.get_pixel(200, 540));
+        assert!(top[0] > 150 && top[2] < 90, "{top:?}");
+        assert!(bottom[2] > 150 && bottom[0] < 90, "{bottom:?}");
+
+        // 长条图按长边封顶
+        let tall = RgbaImage::from_pixel(100, 5000, image::Rgba([9, 9, 9, 255]));
+        let (small, _) = shrink_picture(&crate::imaging::encode_png(&tall).unwrap(), 400, 1600).unwrap();
+        assert_eq!(small.dimensions(), (32, 1600));
+
+        let clear = RgbaImage::from_pixel(30, 20, image::Rgba([200, 100, 50, 0]));
+        let (small, size) = shrink_picture(&crate::imaging::encode_png(&clear).unwrap(), 400, 1600).unwrap();
+        assert_eq!((small.dimensions(), size, small.get_pixel(3, 3)[3]), ((30, 20), (30, 20), 0));
+        assert!(shrink_picture(b"not a picture", 400, 1600).is_none());
+    }
+
+    /// 越等看得越稀，最稀一秒一次；空的一共等半分钟，缺位图的零点四秒，齐了马上走
+    #[test]
+    fn looks_again_less_and_less_often() {
+        let looks = |found| {
+            let (mut waited, mut gaps) = (Duration::ZERO, Vec::new());
+            while let Some(gap) = next_look(found, false, waited) {
+                gaps.push(gap);
+                waited += gap;
+                assert!(gaps.len() < 50, "{gaps:?}");
+            }
+            (waited, gaps)
+        };
+        let (total, mut gaps) = looks(Found::Nothing);
+        assert_eq!(total, EMPTY_WAIT);
+        // 最后一次只补够总时间
+        gaps.pop();
+        assert!(gaps.is_sorted() && gaps[0] == LOOK_AGAIN && gaps.last() == Some(&LOOK_SELDOM), "{gaps:?}");
+        assert_eq!(looks(Found::Partial).0, PARTIAL_WAIT);
+        for found in [Found::Whole, Found::Late, Found::Stuck] {
+            assert_eq!(looks(found).0, Duration::ZERO, "{found:?}");
+        }
+        // 刚看到内容：再看一次就走
+        for found in [Found::Whole, Found::Late] {
+            assert_eq!(next_look(found, true, Duration::ZERO), Some(LOOK_AGAIN), "{found:?}");
+        }
+        // 读一次就卡了很久：不管读没读到，都不再读
+        assert_eq!(next_look(Found::Stuck, true, Duration::ZERO), None);
+    }
+
+    fn app(name: &str, path: &str) -> Option<AppInfo> {
+        Some(AppInfo { name: name.into(), exe_path: Some(path.into()) })
+    }
+
+    fn declare(pb: &NSPasteboard, kinds: &[&str]) {
+        let kinds: Vec<_> = kinds.iter().map(|kind| ns(kind)).collect();
+        // SAFETY: 不给所有者，数据由我们自己随后放。
+        unsafe { pb.declareTypes_owner(&NSArray::from_retained_slice(&kinds), None) };
+    }
+
+    #[test]
+    fn knows_what_is_still_missing() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let (wechat, finder) = (
+            app("微信", "/Applications/WeChat.app"),
+            app("访达", "/System/Library/CoreServices/Finder.app"),
+        );
+        let look = |source: &Option<AppInfo>| how_much(&pb, &snapshot_of(&pb, source.clone()), Duration::ZERO);
+        let put = |kind: &str, bytes: &[u8]| pb.setData_forType(Some(&NSData::with_bytes(bytes)), &ns(kind));
+
+        // 刚清空；只有带格式的那份、字还没来；字是空的；只声明了图
+        pb.clearContents();
+        assert_eq!(look(&None), Found::Nothing);
+        put(TYPE_HTML, b"<b>a</b>");
+        assert_eq!(look(&None), Found::Nothing);
+        put(TYPE_TEXT, b"");
+        assert_eq!(look(&None), Found::Nothing);
+        put(TYPE_TEXT, b"a");
+        assert_eq!(look(&None), Found::Whole);
+        declare(&pb, &[TYPE_TIFF]);
+        assert_eq!(look(&None), Found::Nothing);
+
+        // 数据在、只是记不了：和刚读完才放上来的分不开，只多看一次
+        put(TYPE_TIFF, b"not a picture");
+        assert_eq!(look(&None), Found::Late);
+        pb.clearContents();
+        put(TYPE_TEXT, b"  \n");
+        assert_eq!(look(&None), Found::Late);
+
+        // 刚读完内容才放上来
+        pb.clearContents();
+        let before = snapshot_of(&pb, None);
+        put(TYPE_TEXT, b"a");
+        assert_eq!(how_much(&pb, &before, Duration::ZERO), Found::Late);
+        // 读那一次就等了很久：不再去问
+        assert_eq!(how_much(&pb, &before, STUCK_READ), Found::Stuck);
+
+        // 文件地址先到。访达放的位图是图标，本来就不用，也就不等
+        declare(&pb, &[TYPE_FILE_URL, TYPE_PNG]);
+        put(TYPE_FILE_URL, b"file:///Users/x/chat/pic.jpg");
+        assert_eq!((look(&wechat), look(&finder)), (Found::Partial, Found::Whole));
+        let before = snapshot_of(&pb, wechat.clone());
+        put(TYPE_PNG, &crate::imaging::encode_png(&RgbaImage::new(7, 5)).unwrap());
+        assert_eq!(how_much(&pb, &before, Duration::ZERO), Found::Late);
+        assert_eq!(look(&wechat), Found::Whole);
+        // 根本没说有位图的（平常复制文件）：不等
+        declare(&pb, &[TYPE_FILE_URL]);
+        put(TYPE_FILE_URL, b"file:///Users/x/chat/pic.jpg");
+        assert_eq!(look(&wechat), Found::Whole);
+
+        // 我们自己的密钥：标记先放、内容后放，看到标记就不等了
+        begin(&pb, true);
+        assert_eq!(look(&None), Found::Whole);
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    type Board<'a> = &'a dyn Fn() -> Retained<NSPasteboard>;
+
+    /// 用一块自己的剪贴板演一遍：先做 `begin`，另一条线程隔 `delay` 毫秒再做 `then`，这边照监听线程的样子跟。
+    /// 返回交出来的快照和用了多久
+    fn play(
+        source: &dyn Fn() -> Option<AppInfo>,
+        begin: fn(&NSPasteboard),
+        delay: u64,
+        then: fn(Board),
+    ) -> (Vec<ClipboardSnapshot>, Duration) {
+        // 名字自己起：几条线程同时跟系统要，偶尔会要到同一个，两出戏就串了
+        let name = format!("dato-test-{}", uuid::Uuid::new_v4());
+        let open = move || NSPasteboard::pasteboardWithName(&ns(&name));
+        let first = with_board(&open, |pb| {
+            begin(pb);
+            pb.changeCount() as u32
+        });
+        let theirs = open.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay));
+            then(&theirs);
+        });
+        let (from, mut got) = (Instant::now(), Vec::new());
+        let mut last = follow(&open, first, source, &mut |snap| got.push(snap));
+        let mut took = from.elapsed();
+        writer.join().unwrap();
+        // 别的测试占着剪贴板时，那边可能排到这边跟完以后才写上：和监听线程一样，看到变了就再跟
+        let now = with_board(&open, |pb| pb.changeCount() as u32);
+        if now != last {
+            last = follow(&open, now, source, &mut |snap| got.push(snap));
+            took = from.elapsed();
+        }
+        assert_eq!(got.last().map(|snap| snap.sequence), Some(last));
+        with_board(&open, |pb| {
+            assert_eq!(pb.changeCount() as u32, last);
+            // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+            let _: () = unsafe { msg_send![pb, releaseGlobally] };
+        });
+        (got, took)
+    }
+
+    fn empty(pb: &NSPasteboard) {
+        pb.clearContents();
+    }
+
+    /// 每问一次来源换一个名字：看得出用的是哪一次问到的
+    fn counted() -> impl Fn() -> Option<AppInfo> {
+        let asked = std::cell::Cell::new(0);
+        move || {
+            asked.set(asked.get() + 1);
+            Some(AppInfo { name: format!("第 {} 次", asked.get()), exe_path: None })
+        }
+    }
+
+    /// 先清空、过一阵才写（计数不再变）：照样记下来，只记一次，来源是刚变的那一刻的
+    #[test]
+    fn content_written_long_after_the_clear_is_not_missed() {
+        let text = |board: Board| {
+            with_board(board, |pb| pb.setString_forType(&ns("晚到"), &ns(TYPE_TEXT)));
+        };
+        let picture = |board: Board| {
+            let tiff = encode_tiff(&RgbaImage::new(1200, 900), 1.0).unwrap();
+            with_board(board, |pb| pb.setData_forType(Some(&tiff), &ns(TYPE_TIFF)));
+        };
+        std::thread::scope(|scope| {
+            for delay in [0, 100, 250, 600, 1500, 4000] {
+                scope.spawn(move || {
+                    let (got, took) = play(&counted(), empty, delay, text);
+                    let [snap] = got.as_slice() else { panic!("{delay}：{} 次", got.len()) };
+                    assert_eq!(snap.text.as_deref(), Some("晚到"), "{delay}");
+                    assert_eq!(snap.source.as_ref().unwrap().name, "第 1 次");
+                    println!("隔 {delay} 毫秒才写的字：{} 毫秒后记下", took.as_millis());
+                    assert!(took < Duration::from_millis(delay + 3000), "{delay} {took:?}");
+                });
+                scope.spawn(move || {
+                    let (got, took) = play(&counted(), empty, delay, picture);
+                    let [snap] = got.as_slice() else { panic!("{delay}：{} 次", got.len()) };
+                    assert_eq!(snap.image.as_ref().map(|i| i.dimensions()), Some((1200, 900)), "{delay}");
+                    println!("隔 {delay} 毫秒才写的图：{} 毫秒后记下", took.as_millis());
+                });
+            }
+        });
+    }
+
+    /// 内容正好在第一眼刚读完时放上来：读到的是空的，数据却在。要再看一次，不能把空的交出去
+    #[test]
+    fn content_landing_right_after_the_first_look_is_not_missed() {
+        let name = format!("dato-test-{}", uuid::Uuid::new_v4());
+        let asked = std::cell::Cell::new(0);
+        let open = || {
+            let pb = NSPasteboard::pasteboardWithName(&ns(&name));
+            asked.set(asked.get() + 1);
+            match asked.get() {
+                1 => {
+                    pb.clearContents();
+                    pb.setString_forType(&ns(" "), &ns(TYPE_TEXT));
+                }
+                // 2 是等号稳下来，3 是第一眼，4 已经在歇着了
+                4 => {
+                    pb.setString_forType(&ns("晚到"), &ns(TYPE_TEXT));
+                }
+                _ => {}
+            }
+            pb
+        };
+        let now = with_board(&open, |pb| pb.changeCount() as u32);
+        let mut got = Vec::new();
+        assert_eq!(follow(&open, now, &|| None, &mut |snap| got.push(snap)), now);
+        assert!(got.len() == 1 && got[0].text.as_deref() == Some("晚到"), "{got:?}");
+        // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        with_board(&open, |pb| unsafe { msg_send![pb, releaseGlobally] })
+    }
+
+    /// 真的只是清空：等够就算了，交出去的是空的，入库那边不记
+    #[test]
+    #[ignore = "要等满半分钟"]
+    fn a_plain_clear_records_nothing() {
+        let (got, took) = play(&counted(), empty, 0, |_| {});
+        assert!(got.len() == 1 && got[0].is_empty(), "{got:?}");
+        assert!(took >= EMPTY_WAIT && took < EMPTY_WAIT + Duration::from_secs(2), "{took:?}");
+    }
+
+    /// 正等着，又复制了别的：马上换成跟新的，来源也是新的那一刻的
+    #[test]
+    fn a_new_copy_does_not_wait_for_the_old_one() {
+        for delay in [300, 4000] {
+            let (got, took) = play(&counted(), empty, delay, |board| {
+                with_board(board, |pb| {
+                    pb.clearContents();
+                    pb.setString_forType(&ns("新的"), &ns(TYPE_TEXT));
+                });
+            });
+            let [snap] = got.as_slice() else { panic!("{delay}：{} 次", got.len()) };
+            assert_eq!(snap.text.as_deref(), Some("新的"));
+            assert_eq!(snap.source.as_ref().unwrap().name, "第 2 次");
+            println!("清空后隔 {delay} 毫秒又复制：{} 毫秒后记下", took.as_millis());
+            assert!(took < Duration::from_millis(delay + 1700), "{delay} {took:?}");
+        }
+    }
+
+    /// 文件地址先到、说好的位图稍后才到：等一下，一起记；一直不来就照文件记；等的时候又复制了别的，两次都记
+    #[test]
+    fn a_promised_picture_is_waited_for_briefly() {
+        let wechat = || app("微信", "/Applications/WeChat.app");
+        fn file_first(pb: &NSPasteboard) {
+            declare(pb, &[TYPE_FILE_URL, TYPE_TIFF]);
+            pb.setString_forType(&ns("file:///Users/x/chat/pic.jpg"), &ns(TYPE_FILE_URL));
+        }
+        let (got, _) = play(&wechat, file_first, 150, |board| {
+            let tiff = encode_tiff(&RgbaImage::new(7, 5), 1.0).unwrap();
+            with_board(board, |pb| pb.setData_forType(Some(&tiff), &ns(TYPE_TIFF)));
+        });
+        assert!(got.len() == 1 && got[0].files.len() == 1 && got[0].image.is_some());
+
+        let (got, took) = play(&wechat, file_first, 0, |_| {});
+        assert!(got.len() == 1 && got[0].files.len() == 1 && got[0].image.is_none());
+        assert!(took >= PARTIAL_WAIT && took < PARTIAL_WAIT + Duration::from_secs(1), "{took:?}");
+
+        let (got, _) = play(&wechat, file_first, 150, |board| {
+            with_board(board, |pb| {
+                pb.clearContents();
+                pb.setString_forType(&ns("新的"), &ns(TYPE_TEXT));
+            });
+        });
+        assert!(got.len() == 2 && got[0].files.len() == 1 && got[1].text.as_deref() == Some("新的"));
+        assert!(got[0].sequence < got[1].sequence);
     }
 
     #[test]

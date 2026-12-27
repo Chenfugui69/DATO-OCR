@@ -1,7 +1,6 @@
 // 剪贴板图片的大预览窗口（像「快速查看」）：屏幕正中间一个和主窗口差不多大的窗口，里面一张能缩放、拖动的图。
 // 顶上是来源和尺寸（按住能拖动窗口），右边复制 / 识字 / 关闭；Esc、空格也关。
 
-import { useQuery } from '@tanstack/react-query';
 import { Copy, ScanText, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -12,7 +11,7 @@ import { clipboard, ocr } from '@/lib/ipc';
 import { assetUrl } from '@/lib/platform';
 import { notify } from '@/ui/overlays';
 
-import { isFilePicture } from './filePicture';
+import { useViewedClip, useViewedPicture } from './viewer';
 import { ZoomImage } from './ZoomImage';
 import './preview.css';
 
@@ -24,7 +23,7 @@ export default function PreviewView() {
     void clipboard.previewCurrent().then((cur) => cur !== null && setId(cur));
   }, []);
   useEvent('clip-preview', (next) => setId(next));
-  const item = useQuery({ queryKey: ['clip-detail-preview', id], queryFn: () => clipboard.get(id!), enabled: id !== null });
+  const item = useViewedClip(id, clipboard.get);
   const close = useCallback(() => {
     setId(null);
     void clipboard.previewClose();
@@ -56,7 +55,7 @@ export default function PreviewView() {
   }, [close]);
 
   const d = item.data;
-  const src = d ? assetUrl(d.type === 'image' ? d.filePath : isFilePicture(d) ? d.thumbPath : null) : undefined;
+  const { src, standIn } = useViewedPicture(d);
   return (
     <div className="qv">
       <header className="qv__bar" data-tauri-drag-region>
@@ -96,7 +95,7 @@ export default function PreviewView() {
       </header>
       <div className="qv__stage">
         {/* key：换一张图时缩放回到原样；尺寸用记录里的，不用等图片加载完才知道怎么摆 */}
-        {d && <ZoomImage key={d.id} src={src} size={d.width && d.height ? { w: d.width, h: d.height } : undefined} keys />}
+        {d && <ZoomImage key={d.id} src={src} size={d.width && d.height ? { w: d.width, h: d.height } : undefined} standIn={standIn} keys />}
       </div>
     </div>
   );

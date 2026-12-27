@@ -83,6 +83,9 @@ use crate::storage::Db;
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
 pub fn run() {
+    // 是自己叫起来备识字模型的子进程：做完就在里面退出，后面的都不走
+    #[cfg(target_os = "macos")]
+    platform::warm_ocr_if_asked();
     // `--mcp`：给 AI 工具用的命令行桥接，不启动界面（见 mcp::bridge）
     if std::env::args().any(|a| a == "--mcp") {
         mcp::bridge::run();
@@ -133,7 +136,8 @@ pub fn run() {
                     // `--demo=editor:图片路径`：拿一张图片文件打开编辑窗口（自动打码、上传按钮的自动化测试用）
                     #[cfg(debug_assertions)]
                     if let Some(path) = args.iter().find_map(|a| a.strip_prefix("--demo=editor:")) {
-                        if let Err(err) = imaging::load(std::path::Path::new(path)).and_then(|image| editor::open(app, image, None, 1.0)) {
+                        let source = editor::Source { own_scale: None, ..editor::Source::shot(None, 1.0) };
+                        if let Err(err) = imaging::load(std::path::Path::new(path)).and_then(|image| editor::open(app, image, source)) {
                             tracing::warn!("--demo=editor 失败：{err}");
                         }
                         return;
@@ -402,7 +406,10 @@ pub fn run() {
             commands::capture::capture_pin_color,
             commands::capture::editor_current,
             commands::capture::editor_finish,
-            commands::capture::editor_close,
+            commands::capture::editor_done,
+            commands::capture::editor_arranged,
+            commands::capture::editor_drawn,
+            commands::capture::editor_hand_over,
             commands::capture::editor_open_shot,
             commands::capture::capture_text_blocks,
             commands::capture::editor_text_blocks,
@@ -413,6 +420,7 @@ pub fn run() {
             commands::clipboard::clipboard_get,
             commands::clipboard::clipboard_stats,
             commands::clipboard::clipboard_gif_preview,
+            commands::clipboard::clipboard_large_preview,
             commands::clipboard::clipboard_icon_colors,
             commands::clipboard::clipboard_file_icon,
             commands::clipboard::clipboard_smart_suggest,
@@ -837,10 +845,13 @@ fn on_ready(app: &AppHandle) {
     watchdog::start(app, state(app).paths.logs());
     web_watch::start(app);
     webview_env::init(app);
+    editor::report_lost(app);
     #[cfg(debug_assertions)]
     watchdog::run_demo(app);
     let accurate = state(app).settings.read().capture.accurate_grab;
     std::thread::spawn(move || platform::warm_up_capture(accurate));
+    #[cfg(target_os = "macos")]
+    platform::warm_ocr(ocr_warm_stamp(app), app.package_info().version.to_string());
     maintenance::spawn(app);
     cleanup::spawn_schedule(app);
     wm::report_relocation(app);
@@ -856,6 +867,14 @@ fn on_ready(app: &AppHandle) {
     } else {
         wm::show_main(app, None);
     }
+}
+
+/// 记着识字模型给哪一版备过的小文件。放缓存目录：系统编译好的模型也在那儿，用户清缓存时一起没了，下次启动就会重新备。
+/// 测试实例放自己的数据目录，不改用户那份
+#[cfg(target_os = "macos")]
+fn ocr_warm_stamp(app: &AppHandle) -> std::path::PathBuf {
+    let cache = app.path().app_cache_dir().ok().filter(|_| std::env::var_os("CHENOCR_TEST_DATA_DIR").is_none());
+    cache.unwrap_or_else(|| state(app).paths.root().to_path_buf()).join("ocr-warm")
 }
 
 /// 品牌从 DATO COR 改名为 DATO OCR 之后要补的事（每次启动都检查，做过了就什么都不动）：
@@ -906,6 +925,8 @@ fn on_system_event(event: SystemEvent) {
                 otp::mail::kick();
                 // 局域网同步找主机的间隔可能已经退避到很长：醒来马上再找一次
                 sync::resume(app);
+                // 睡前、刚醒来网还没通时翻译失败过的源，不用等暂停到期
+                translate::forget_failures();
             }
             if event == SystemEvent::DisplayChanged {
                 schedule_overlay_prewarm(app);
@@ -1054,13 +1075,54 @@ fn recordings_saved(app: &AppHandle) -> bool {
         || webview_env::is_encoding())
 }
 
+/// 截图库最多等这么久：存一张大图一两秒。磁盘不动了也不能一直退不出去
+const LIBRARY_BEFORE_QUIT: Duration = Duration::from_secs(10);
+
+/// 等截图库过了这么久还没走，跟用户说一声在等什么
+const SAY_WAITING: Duration = Duration::from_secs(1);
+
+/// 用户要退出，现在该怎么办
+#[derive(Debug, PartialEq, Eq)]
+enum QuitStep {
+    Leave,
+    /// 有东西没存好，等它
+    Wait,
+    /// 已经在等了，这一下不用理
+    Ignore,
+}
+
+/// `recording`：录像没存好；`library`：截图库还在写；`waiting`：之前已经点过退出、正在等
+fn quit_step(recording: bool, library: bool, waiting: bool) -> QuitStep {
+    match (recording, library, waiting) {
+        (true, _, false) | (false, true, false) => QuitStep::Wait,
+        // 等录像时提示过「不想等就再点一次」。截图库只要一两秒，没提示过，连按两下 ⌘Q 不能算不想等
+        (false, true, true) => QuitStep::Ignore,
+        (true, _, true) | (false, false, _) => QuitStep::Leave,
+    }
+}
+
 /// 退出。哪个线程都能调。
 ///
 /// 录像要先存好：直接走的话，还在录、还在写的那一段就没了；已经录完的要等下次启动才搬到保存位置
-/// （见 `record_rescue`），剪过的也只剩原样。
-/// 等的时候界面照常能用（不在主线程上等）
+/// （见 `record_rescue`），剪过的也只剩原样。排好还没输出的拼图、刚截完还在往截图库里写的也要等。
+/// 等的时候界面照常能用（不在主线程上等）。拼图没存成就先不退，提醒过还点才走
 pub(crate) fn quit(app: &AppHandle) {
-    if !recordings_saved(app) && !QUITTING.swap(true, Ordering::SeqCst) {
+    let told = editor::told_before_quit();
+    // 刚提醒完，用户还没看到：这是连按两下的第二下
+    if told == editor::Told::JustNow {
+        return;
+    }
+    let anyway = told == editor::Told::Again;
+    // 已经在等的话不用再存：等的那边走之前会照最后的样子存
+    if !quitting() {
+        editor::keep_before_quit(app);
+    }
+    let recording = !recordings_saved(app);
+    let step = quit_step(recording, library::is_writing(), quitting());
+    if step == QuitStep::Ignore {
+        return;
+    }
+    if step == QuitStep::Wait && !QUITTING.swap(true, Ordering::SeqCst) {
         let ui = app.clone();
         let waiting = std::thread::Builder::new()
             .name("quit-save".into())
@@ -1071,13 +1133,40 @@ pub(crate) fn quit(app: &AppHandle) {
                     std::thread::sleep(Duration::from_millis(100));
                     saved = recordings_saved(&ui);
                 }
-                tracing::info!(saved, waited_ms = started.elapsed().as_millis() as u64, "录像存好了才退出");
+                // 等录像的这几分钟里可能又排了一张拼图，或者接着改了刚才那张
+                if recording {
+                    editor::keep_before_quit(&ui);
+                }
+                let library_from = Instant::now();
+                let mut said = recording;
+                while library::is_writing() && library_from.elapsed() < LIBRARY_BEFORE_QUIT {
+                    if !said && library_from.elapsed() > SAY_WAITING {
+                        said = true;
+                        wm::toast(&ui, "info", "正在存进截图库，存好就退出");
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !anyway && editor::hold_quit(&ui) {
+                    QUITTING.store(false, Ordering::SeqCst);
+                    return;
+                }
+                tracing::info!(
+                    saved,
+                    library = !library::is_writing(),
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "录像、截图库存好了才退出"
+                );
                 leave(&ui);
             });
         if waiting.is_ok() {
-            wm::toast(app, "info", "正在保存录制，存好就退出。不想等就再点一次退出");
+            if recording {
+                wm::toast(app, "info", "正在保存录制，存好就退出。不想等就再点一次退出");
+            }
             return;
         }
+    }
+    if !anyway && editor::hold_quit(app) {
+        return;
     }
     leave(app);
 }
@@ -1100,4 +1189,20 @@ fn shutdown(app: &AppHandle) {
     }
     code_hint::shutdown();
     tracing::info!("DATO OCR 退出");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{quit_step, QuitStep};
+
+    #[test]
+    fn quitting_waits_for_what_is_still_being_saved() {
+        assert_eq!(quit_step(false, false, false), QuitStep::Leave);
+        assert_eq!(quit_step(true, false, false), QuitStep::Wait);
+        assert_eq!(quit_step(false, true, false), QuitStep::Wait);
+        // 等录像时再点一次就是不想等；截图库只要一两秒，连按 ⌘Q 不能把它打断
+        assert_eq!(quit_step(true, true, true), QuitStep::Leave);
+        assert_eq!(quit_step(false, true, true), QuitStep::Ignore);
+        assert_eq!(quit_step(false, false, true), QuitStep::Leave);
+    }
 }

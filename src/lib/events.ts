@@ -130,7 +130,10 @@ export interface EventMap {
   'ai-context': AiContext;
   /** AI 对话历史变了（存了一轮、改名、删除、清理） */
   'ai-history-changed': null;
-  'editor-open': EditorDoc;
+  /** null：替用户存好、已经关了，把内容放掉 */
+  'editor-open': EditorDoc | null;
+  /** 后端要替用户存没输出过的拼图，来要合并以后画的标注：第几次问、哪一份 */
+  'editor-hand-over': { ask: number; docId: string };
   /** 剪辑窗口：又录完一段要剪（这段的 id） */
   'record-edit': number;
 }

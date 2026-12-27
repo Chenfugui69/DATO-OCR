@@ -6,6 +6,7 @@ import {
   activeFrame,
   addFrame,
   collageBox,
+  doneAction,
   frameAt,
   grow,
   inFrames,
@@ -206,5 +207,24 @@ describe('readAreas', () => {
     const areas = readAreas(list, 4);
     for (const [i, x] of areas.entries()) for (const y of areas.slice(i + 1)) expect(intersect(x, y)).toBeNull();
     for (const f of list) expect(areas.some((x) => { const hit = intersect(x, f.rect); return !!hit && area(hit) === area(f.rect); })).toBe(true);
+  });
+});
+
+describe('按「完成」做什么', () => {
+  it('普通、翻译：一块直接复制，好几块先排版', () => {
+    for (const intent of ['normal', 'translate'] as const) {
+      expect(doneAction(intent, 1)).toBe('copy');
+      expect(doneAction(intent, 3)).toBe('arrange');
+    }
+  });
+
+  it('按「截图识字」进来的，框几块都是识字', () => {
+    expect(doneAction('ocr', 1)).toBe('ocr');
+    expect(doneAction('ocr', 3)).toBe('ocr');
+  });
+
+  it('长截图只有一块才是长截图', () => {
+    expect(doneAction('longshot', 1)).toBe('longshot');
+    expect(doneAction('longshot', 2)).toBe('arrange');
   });
 });

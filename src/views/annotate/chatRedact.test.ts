@@ -22,7 +22,7 @@ const win = (appName: string, local: Rect): WindowInfo => ({
 });
 const full = { x: 0, y: 0, width: 480, height: 200 };
 const line = { text: '明天下午见', x: 90, y: 48, width: 100, height: 16 };
-const textLayout = (clients: Rect[]) => ({ clients, headers: [], avatars: [], nicknames: [], previews: [], messages: [], patches: [], hint: true });
+const textLayout = (clients: Rect[]) => ({ scale: 1, rows: [], panels: [], clients, headers: [], avatars: [], nicknames: [], previews: [], messages: [], patches: [], hint: true });
 
 // 只画模拟的左右气泡和头像，像素顺序与冻结屏幕读回的 0xffBBGGRR 一致。
 function picture(scale: number, dark: boolean, avatars: boolean | 'text', custom?: { side: number; gap: number; offset: number }) {
@@ -550,6 +550,14 @@ describe('自动打码异步流程', () => {
     expect(notify.info).toHaveBeenCalledWith('redact.chatPartial');
     expect(notify.success).not.toHaveBeenCalled();
     expect(redactBusy()).toBe(false);
+  });
+
+  it('像素没读成时，靠识字盖住了一部分也要提示检查', async () => {
+    const src = { ...full, pixels: () => { throw new Error('read failed'); } };
+    const session = { monitor, windows: [win('Weixin', full)] };
+    const count = await runRedact({ ...params(), chat: () => chatLayout(src, [full], 1, session), fetch: async () => [line] });
+    expect(count).toBe(1);
+    expect(notify.info).toHaveBeenLastCalledWith('redact.chatPartial');
   });
 
   it('换选区和取消后都不会往新画面盖旧内容，迟到的错误也不弹出', async () => {

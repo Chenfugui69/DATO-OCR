@@ -14,7 +14,10 @@ export type RedactKind = TextKind | 'avatar' | 'nickname' | 'preview' | 'message
 /** 设置里的顺序，也是默认全开的那一份 */
 export const REDACT_KINDS: RedactKind[] = ['avatar', 'nickname', 'preview', 'phone', 'email', 'idCard', 'bankCard', 'ipv4', 'secret', 'url', 'message'];
 
-/** 识字出来的一块字：整行的外接框；有逐字框时 `chars[i]` 对应 `text` 的第 i 个 UTF-16 码元 */
+/**
+ * 识字出来的一块字：整行的外接框。有逐字框时 `chars[i]` 对应 `text` 的第 i 个 UTF-16 码元；
+ * macOS 只给字母、数字，一段连着的几个字共用一个框，汉字和标点是 null
+ */
 export interface TextBlock {
   text: string;
   x: number;
@@ -57,15 +60,15 @@ const isAlnum = (c: string | undefined) => !!c && /[0-9A-Za-z]/.test(c);
 const digitsOf = (s: string) => s.replace(/\D/g, '');
 
 /**
- * 数字串两头的边界：紧挨着数字、字母、下划线的不算；小数点 / 千分位后面跟数字的（金额、版本号）也不算；
- * 前面是货币符号的是金额
+ * 数字串两头的边界：紧挨着数字、字母、下划线的不算；小数点后面跟数字的（金额、版本号）也不算；
+ * 前面是货币符号的是金额。逗号不管：要找的号码都有十几位，不会是千分位里的一段，「两个号码，」和 CSV 却到处都是
  */
 function numericBoundary(text: string, start: number, end: number): boolean {
   const before = text[start - 1];
   const after = text[end];
   if (isAlnum(before) || before === '_' || isAlnum(after) || after === '_') return false;
-  if ((before === '.' || before === ',') && isDigit(text[start - 2])) return false;
-  if ((after === '.' || after === ',') && isDigit(text[end + 1])) return false;
+  if (before === '.' && isDigit(text[start - 2])) return false;
+  if (after === '.' && isDigit(text[end + 1])) return false;
   if (before && /[¥$￥€£]/.test(before)) return false;
   return true;
 }
@@ -134,6 +137,9 @@ function validCard(digits: string): boolean {
   return cardPrefix(digits) && luhn(digits);
 }
 
+/** 前面明说了是卡号的：识字把几个 1 认成 7，校验位就对不上了，可这一串还是要盖 */
+const CARD_LABEL = /(?:卡号|卡號|银行卡|銀行卡|信用卡|储蓄卡|card\s*(?:no|number|num)?\.?)\s*[:：]?\s*$/i;
+
 function validIpv4(ip: string): boolean {
   const parts = ip.split('.');
   return parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255 && (p.length === 1 || p[0] !== '0'));
@@ -162,7 +168,8 @@ function scan(text: string, re: RegExp, kind: TextKind, accept: (m: RegExpExecAr
 
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}/g;
 const findEmail: Finder = (text) =>
-  scan(text, EMAIL, 'email', (_m, start, end) => {
+  // 没有 @ 的长串，从每个字起都要扫到头才知道不是，先看一眼
+  !text.includes('@') ? [] : scan(text, EMAIL, 'email', (_m, start, end) => {
     // 用户名两头的点、连字符不算进去（"联系：.abc@x.com"）
     let s = start;
     while (s < end && /[._%+-]/.test(text[s]!)) s += 1;
@@ -200,9 +207,9 @@ const INTL_PHONE = /\+[1-9]\d{0,2}[- ]?(?:\(\d{1,4}\)[- ]?)?\d{1,4}(?:[- ]?\d{2,
 
 const findPhone: Finder = (text) => {
   const cn = scan(text, CN_PHONE, 'phone', (m, start, end) => {
-    // 分段时只认 3-4-4：13800 138000 这种分法不是手机号
+    // 分段时只认 3-4-4：13800 138000 这种分法不是手机号。识字常吃掉其中一个空格（138 22219140），少一处也算
     const body = m[0].replace(/^(?:\+|00)?86[- ]?|^\(\+?86\)[- ]?/, '');
-    if (/[- ]/.test(body) && !/^\d{3}([- ])\d{4}\1\d{4}$/.test(body)) return null;
+    if (new Set(body.replace(/\d/g, '')).size > 1 || !/^\d{3}[- ]?\d{4}[- ]?\d{4}$/.test(body)) return null;
     if (!numericBoundary(text, start, end)) return null;
     // +86 前面也不能再是加号 / 数字
     if (text[start] !== '+' && text[start - 1] === '+') return null;
@@ -227,17 +234,53 @@ const findIdCard: Finder = (text) =>
     return validIdCard(m[0].replace(/ /g, '')) ? [start, end] : null;
   });
 
-// 连着写的 13–19 位，或者按 4 位一组（最后一组 1–4 位）、美运 4-6-5 / 大来 4-6-4 分开写的
-const CARD = /\d{4}(?:[- ]\d{4}){2,3}(?:[- ]\d{1,4})?|\d{4}[- ]\d{6}[- ]\d{4,5}|\d{13,19}/g;
-const findBankCard: Finder = (text) =>
-  scan(text, CARD, 'bankCard', (m, start, end) => {
+const saysCard = (text: string, start: number) => CARD_LABEL.test(text.slice(Math.max(0, start - 16), start));
+
+/**
+ * 一排四位数的表格（销量、库存、时刻表）：每四个都单独试一次，总有凑巧过校验的。同一种分隔符连着六组以上、
+ * 前面又没写「卡号」的，只有从头起每四组都过校验才算卡号。`start`：试出来的卡号从哪开始
+ */
+function amongColumns(text: string, start: number, sep: string): boolean {
+  if (saysCard(text, start)) return false;
+  const before = text.slice(0, start).match(new RegExp(`(?:^|\\D)((?:\\d{4}${sep}?)*)$`))?.[1] ?? '';
+  const after = text.slice(start).match(new RegExp(`^\\d{4}(?:${sep}?\\d{4})*(?!\\d)`))?.[0] ?? '';
+  // 前面是「138 」：头两组是手机号的后两截
+  const phone = /(?:^|\D)1[3-9]\d[- ]$/.test(text.slice(0, start - before.length)) ? 8 : 0;
+  const digits = digitsOf(before + after).slice(phone), at = digitsOf(before).length - phone;
+  if (digits.length <= 20) return false;
+  if (at % 16) return true;
+  for (let i = 0; i + 16 <= digits.length; i += 16) if (!validCard(digits.slice(i, i + 16))) return true;
+  return false;
+}
+
+// 连着写的 13–19 位；4 位一组，正好四组的、最后还有一组 1–4 位的；美运 4-6-5 / 大来 4-6-4 分开写的。
+// 每种写法各找一遍，重叠的后面会并起来：卡号后面常跟着有效期、安全码、金额、手机号，混在一起找会被它们带偏
+const CARDS = [/\d{13,19}(?!\d)/g, /\d{4}(?:[- ]?\d{4}){3}/g, /\d{4}(?:[- ]?\d{4}){2,3}(?:[- ]?\d{1,4})?/g, /\d{4}[- ]\d{6}[- ]\d{4,5}/g];
+// 识字会吃掉卡号后面的空格，和日期、有效期、金额连成一串：…11112026-12-26、…111112/28、…4444200元
+const CARD_GLUED = /\d{14,26}(?=[-/.年]| ?元)/g;
+const AFTER_CARD = /^(?:20\d{2}[-/.年](?:0?[1-9]|1[0-2])(?!\d)|(?:0[1-9]|1[0-2])\/\d{2}(?!\d)|[1-9]\d{0,6}(?:\.\d{1,2})? ?元)/;
+const findGluedCard: Finder = (text) =>
+  scan(text, CARD_GLUED, 'bankCard', (m, start, end) => {
+    if (!numericBoundary(text.slice(0, end), start, end) || labeledAsNumber(text, start)) return null;
+    const length = [16, 19, 18, 17, 15, 14, 13].find((n) => validCard(m[0].slice(0, n)) && m[0].length > n && AFTER_CARD.test(text.slice(start + n)));
+    return length ? [start, start + length] : null;
+  });
+
+const findBankCard: Finder = (text) => [
+  ...findGluedCard(text),
+  ...CARDS.flatMap((re) => scan(text, re, 'bankCard', (m, start, end) => {
     if (!numericBoundary(text, start, end)) return null;
     // 分组用的分隔符要一致（"6222 0212-3456 7890" 多半是两样东西挨在一起）
-    const seps = new Set(m[0].replace(/\d/g, ''));
-    if (seps.size > 1) return null;
+    const seps = m[0].replace(/\d/g, '');
+    if (new Set(seps).size > 1) return null;
+    // 识字会吃掉一个空格（6222 0282 48604621）。少了两个以上的多半是挨着的两列数字，不是一张卡
+    if (seps && !/^\d{4}[- ]\d{6}[- ]\d{4,5}$/.test(m[0]) && seps.length < Math.ceil(digitsOf(m[0]).length / 4) - 2) return null;
     if (labeledAsNumber(text, start)) return null;
-    return validCard(digitsOf(m[0])) ? [start, end] : null;
-  });
+    const digits = digitsOf(m[0]);
+    const said = digits.length >= 15 && digits.length <= 19 && !/^(\d)\1+$/.test(digits) && saysCard(text, start);
+    return said || (validCard(digits) && !(seps && amongColumns(text, start, seps[0]!))) ? [start, end] : null;
+  })),
+];
 
 const IPV4 = /\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5}|\/\d{1,2})?/g;
 const findIpv4: Finder = (text) =>
@@ -254,8 +297,11 @@ const findIpv4: Finder = (text) =>
   });
 
 // 常见服务的密钥 / 令牌前缀（OpenAI / Anthropic、GitHub、AWS、Slack、Google、GitLab、Stripe），以及 JWT
+// 前缀按原样大小写认；只有 sk- 例外，识字常把打头的 s 认成大写
 const SECRET_PREFIXED =
-  /(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g;
+  /(?:[Ss][Kk]-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g;
+/** 密钥开头长什么样：折行时第一截可能还不够长，只看开头 */
+const SECRET_START = /(?:[Ss][Kk]-|gh[pousr]_|github_pat_|AKIA|ASIA|xox[abposr]-|AIza|glpat-|[rs]k_(?:live|test)_|eyJ)/;
 // 没有前缀的长串：32 位以上的十六进制（要有字母也有数字），或 32 位以上的 base64（大小写和数字都有）
 const SECRET_LONG = /[A-Za-z0-9+/_-]{32,}={0,2}/g;
 
@@ -271,8 +317,8 @@ function meanRun(s: string): number {
 }
 
 const findSecret: Finder = (text) => {
-  // 前缀后面要有数字：sk-learn-is-a-library 这种普通词不算
-  const prefixed = scan(text, SECRET_PREFIXED, 'secret', (m, start, end) => (isAlnum(text[start - 1]) || !/\d/.test(m[0]) ? null : [start, end]));
+  // 前缀后面要有数字：sk-learn-is-a-library 这种普通词不算。全大写的 SK- 也常是货号，后面大小写、数字都有才算
+  const prefixed = scan(text, SECRET_PREFIXED, 'secret', (m, start, end) => (isAlnum(text[start - 1]) || !/\d/.test(m[0]) || (m[0].startsWith('SK') && !mixed(m[0].slice(3))) ? null : [start, end]));
   const long = scan(text, SECRET_LONG, 'secret', (m, start, end) => {
     if (isAlnum(text[start - 1]) || isAlnum(text[end])) return null;
     const s = m[0].replace(/=+$/, '');
@@ -294,19 +340,37 @@ const FINDERS: Record<TextKind, Finder> = {
   ipv4: findIpv4,
 };
 
-/** 重叠时谁优先（同样长时）：邮箱里的数字不单独算手机号，身份证号不当银行卡号 */
+/** 范围一样时谁优先：邮箱里的数字不单独算手机号，身份证号不当银行卡号 */
 const PRIORITY: TextKind[] = ['email', 'url', 'secret', 'idCard', 'bankCard', 'phone', 'ipv4'];
 
-/** 一行字里的敏感内容，按位置排好，互不重叠（重叠的留长的，一样长按 PRIORITY） */
-export function findSensitive(text: string, kinds: readonly RedactKind[] = REDACT_KINDS): SensitiveMatch[] {
+/** 每一类各找各的，可能重叠；范围一样的按 PRIORITY 排 */
+function matches(text: string, kinds: readonly RedactKind[]): SensitiveMatch[] {
   const norm = toHalfWidth(text);
-  const all: SensitiveMatch[] = [];
-  for (const kind of PRIORITY) if (kinds.includes(kind)) all.push(...FINDERS[kind](norm));
-  all.sort((a, b) => b.end - b.start - (a.end - a.start) || PRIORITY.indexOf(a.kind) - PRIORITY.indexOf(b.kind) || a.start - b.start);
-  const kept: SensitiveMatch[] = [];
-  for (const m of all) if (!kept.some((k) => m.start < k.end && k.start < m.end)) kept.push(m);
+  return PRIORITY.filter((kind) => kinds.includes(kind)).flatMap((kind) => FINDERS[kind](norm));
+}
+
+/** 一行字里的敏感内容，按位置排好，互不重叠（见 mergeSpans） */
+export function findSensitive(text: string, kinds: readonly RedactKind[] = REDACT_KINDS): SensitiveMatch[] {
   // 返回原文里的那一段（全角的还是全角）
-  return kept.sort((a, b) => a.start - b.start).map((m) => ({ ...m, text: text.slice(m.start, m.end) }));
+  return mergeSpans(matches(text, kinds)).map((m) => ({ ...m, text: text.slice(m.start, m.end) }));
+}
+
+/**
+ * 重叠的几段并成一段，听长的那段的类别。同一个地方只盖一层，谁也不会因为和别人沾一点边就被丢掉：
+ * 「卡号 6222 0212 3456 7890 138 0013 8000」里，中间的 138 两边都算得上
+ */
+function mergeSpans(list: readonly { kind: TextKind; start: number; end: number }[]) {
+  const out: { kind: TextKind; start: number; end: number }[] = [];
+  for (const { kind, start, end } of [...list].sort((a, b) => a.start - b.start || b.end - a.end)) {
+    const last = out.at(-1);
+    if (!last || start >= last.end) {
+      out.push({ kind, start, end });
+      continue;
+    }
+    if (end - start > last.end - last.start) last.kind = kind;
+    last.end = Math.max(last.end, end);
+  }
+  return out;
 }
 
 // ───────────────────────── 算位置 ─────────────────────────
@@ -339,6 +403,32 @@ export interface RectOptions {
   padY?: number;
   /** 至少扩多少像素 */
   minPad?: number;
+}
+
+/** 首尾没有框的字（网址末尾的斜杠、密钥开头的横线）按字宽往外补：只取有框的那几个会露出半个符号 */
+function boxedRange(block: TextBlock, start: number, end: number, pad: number): Rect | null {
+  const has = (i: number) => {
+    const r = block.chars?.[i];
+    return r && r.width >= 0 && r.height >= 0 ? r : null;
+  };
+  let first = start, last = end - 1;
+  while (first < end && !has(first)) first++;
+  while (last > first && !has(last)) last--;
+  if (first >= end) return null;
+  let x0 = Infinity, y0 = block.y, x1 = -Infinity, y1 = block.y + block.height;
+  for (let i = first; i <= last; i++) {
+    const r = has(i);
+    if (!r) continue;
+    x0 = Math.min(x0, r.x);
+    y0 = Math.min(y0, r.y);
+    x1 = Math.max(x1, r.x + r.width);
+    y1 = Math.max(y1, r.y + r.height);
+  }
+  const missing = (a: number, b: number) => Array.from(block.text.slice(a, b)).reduce((sum, ch) => sum + charWeight(ch), 0) * block.height;
+  x0 = Math.max(Math.min(x0, block.x), x0 - missing(start, first));
+  x1 = Math.min(Math.max(x1, block.x + block.width), x1 + missing(last + 1, end));
+  const p = Math.max(pad, (y1 - y0) * 0.12);
+  return { x: x0 - p, y: y0 - p, width: x1 - x0 + p * 2, height: y1 - y0 + p * 2 };
 }
 
 /**
@@ -395,15 +485,8 @@ export function matchRect(block: TextBlock, start: number, end: number, opts: Re
   const h = block.height;
   const padX = Math.max(opts.minPad ?? 2, h * (opts.padX ?? 0.4));
   const padY = Math.max(opts.minPad ?? 2, h * (opts.padY ?? 0.1));
-  const boxes = block.chars?.slice(start, end).filter((r): r is Rect => !!r && r.width >= 0 && r.height >= 0);
-  if (block.chars && boxes && boxes.length) {
-    const x0 = Math.min(...boxes.map((r) => r.x));
-    const y0 = Math.min(...boxes.map((r) => r.y));
-    const x1 = Math.max(...boxes.map((r) => r.x + r.width));
-    const y1 = Math.max(...boxes.map((r) => r.y + r.height));
-    const p = Math.max(opts.minPad ?? 2, (y1 - y0) * 0.12);
-    return { x: x0 - p, y: y0 - p, width: x1 - x0 + p * 2, height: y1 - y0 + p * 2 };
-  }
+  const boxed = boxedRange(block, start, end, opts.minPad ?? 2);
+  if (boxed) return boxed;
   const weights = Array.from({ length: block.text.length }, (_, i) => charWeight(block.text[i]!));
   const total = weights.reduce((s, w) => s + w, 0) || 1;
   const before = weights.slice(0, start).reduce((s, w) => s + w, 0);
@@ -427,12 +510,167 @@ function clipRect(r: Rect, clip: Rect | null | undefined): Rect | null {
   return right - x >= 1 && bottom - y >= 1 ? { x, y, width: right - x, height: bottom - y } : null;
 }
 
-/** 识字结果 → 要打码的矩形（整数像素、裁在 `clip` 里） */
-export function redactRegions(blocks: readonly TextBlock[], kinds: readonly RedactKind[] = REDACT_KINDS, opts: RectOptions & { clip?: Rect | null } = {}): RedactRegion[] {
+// 网址、密钥、邮箱里会出现的字：接缝两头都得是它们，才可能是一样东西被断成两截
+const TOKEN = /[\w./~%?&=+#:@-]/;
+/** 最多接几行：一个长令牌在窄气泡里能折成四五行 */
+const MAX_JOIN = 6;
+const NUMBERS: RedactKind[] = ['phone', 'idCard', 'bankCard', 'ipv4'];
+
+interface Piece {
+  block: TextBlock;
+  /** 这一块在拼好的整段里从哪开始，前面去掉了几个空格，一共多少个字 */
+  from: number;
+  skip: number;
+  length: number;
+  /** 和上一块是左右并排（识字把一行认成了两块），不是折行 */
+  beside: boolean;
+}
+
+/** `b` 可能是 `a` 的后半截：右边紧挨着的一块，或者上一行写满了、左边对齐的下一行 */
+function follows(a: TextBlock, b: TextBlock): 'beside' | 'below' | null {
+  const low = Math.min(a.height, b.height), high = Math.max(a.height, b.height);
+  // 全是小写字母的一行，识字给的框只有别的行一半高
+  if (low <= 0 || high > low * 2.6) return null;
+  if (!TOKEN.test(a.text.trimEnd().at(-1) ?? '') || !TOKEN.test(b.text.trimStart()[0] ?? '')) return null;
+  // 又是一条网址打头：一列网址，各算各的
+  if (/^\s*(?:https?:\/\/|www\.)/i.test(b.text)) return null;
+  const dy = b.y + b.height / 2 - a.y - a.height / 2;
+  const gap = b.x - a.x - a.width;
+  if (Math.abs(dy) < low * 0.5) return gap > -low * 0.5 && gap < low ? 'beside' : null;
+  if (dy <= high * 0.55 || dy >= high * 2 || Math.abs(a.x - b.x) >= high * 0.8) return null;
+  return a.x + a.width >= b.x + b.width - high * 1.5 ? 'below' : null;
+}
+
+/** 「名字=值」「名字: 值」打头。base64 末尾补的等号后面什么都没有，不算 */
+const ASSIGNMENT = /^\s*(?:[A-Z][A-Z0-9_]*|[A-Za-z]+(?:[_.-][A-Za-z]+)*)\s*(?:=(?!=|\s*$)|:)/;
+
+/** 上一行已经是完整的一条（`sofar`），下一行又另起了别的，不是它的后半截 */
+function startsAnew(kind: TextKind, sofar: string, line: string): boolean {
+  if (!FINDERS[kind](toHalfWidth(sofar)).some((m) => m.start === 0 && m.end === sofar.length)) return false;
+  // 另一句英文：第一个词后面还跟着词
+  if (/^\s*[A-Za-z]+[,.;:!?]?\s+[A-Za-z]/.test(line)) return true;
+  // 停在连接的符号上，明摆着没写完
+  if (/[-/_.?&=%+#]$/.test(sofar)) return false;
+  // 编号、日期打头
+  if (/^\s*(?:\d{1,2}[.)]\s|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d))/.test(line)) return true;
+  // 网址的参数也写成「名字=值」，问号后面的不算
+  if (ASSIGNMENT.test(line) && !(kind === 'url' && sofar.includes('?'))) return true;
+  // 整行就一个普通单词。网址里小写的单词很常见，只看大写开头的
+  return (kind === 'url' ? /^\s*[A-Z](?:[a-z]{4,}|[A-Z]{4,})\s*$/ : /^\s*(?:[A-Z]?[a-z]{4,}|[A-Z]{5,})\s*$/).test(line);
+}
+
+/**
+ * 断开的一段从头数起，几块能信：有明确开头的（网址的 https://、密钥的前缀、第一截里就有 @ 的邮箱）在哪都行，
+ * 到另起一样东西的那一行为止；纯数字、没有开头的长串只在同一个气泡里才接——表格里上下两行 8 位数字接起来
+ * 就能凑出一个卡号，日志里两行十六进制接起来就像密钥
+ */
+function trusted(kind: TextKind, text: string, start: number, pieces: Piece[], bubbles: readonly Rect[]): number {
+  const inside = (r: Rect, b: TextBlock) => b.x + b.width / 2 >= r.x && b.x + b.width / 2 < r.x + r.width && b.y + b.height / 2 >= r.y && b.y + b.height / 2 < r.y + r.height;
+  const until = (stop: (p: Piece) => boolean) => {
+    const i = pieces.findIndex(stop);
+    return i < 0 ? pieces.length : i;
+  };
+  const together = Math.max(0, ...bubbles.map((r) => until((p) => !inside(r, p.block))));
+  const head = text.slice(start, pieces[0]!.length);
+  const clear = kind === 'url' ? /^(?:https?:\/\/|www\.)/i.test(head) : kind === 'email' ? head.includes('@') : kind === 'secret' && new RegExp('^' + SECRET_START.source).test(head);
+  return Math.max(together, until((p) => p.from > 0 && !p.beside && (!clear || startsAnew(kind, text.slice(start, p.from), p.block.text))));
+}
+
+/** 折成几行、认成左右两块的号码和网址：接起来再找一遍，只收跨过接缝的。每一块各出一个矩形 */
+function joinedMatches(blocks: readonly TextBlock[], kinds: readonly RedactKind[], bubbles: readonly Rect[]) {
+  const out: { kind: TextKind; parts: { block: TextBlock; start: number; end: number }[] }[] = [];
+  const sorted = blocks.filter((b) => b.text.trim() && b.width > 0 && b.height > 0).sort((a, b) => a.y - b.y);
+  const next = sorted.map((a, i) => {
+    let below: TextBlock | null = null, beside: TextBlock | null = null;
+    // 并排的一块可能略高一点点，从前面几块开始看
+    for (let j = Math.max(0, i - 8); j < sorted.length; j++) {
+      const b = sorted[j]!;
+      if (b.y > a.y + a.height * 5.2) break;
+      if (b === a) continue;
+      const kind = follows(a, b);
+      if (kind === 'beside' && (!beside || b.x < beside.x)) beside = b;
+      if (kind === 'below' && (!below || b.y < below.y)) below = b;
+    }
+    return { below, beside };
+  });
+  const index = new Map(sorted.map((b, i) => [b, i]));
+  const before = new Map(sorted.flatMap((b, i) => (next[i]!.beside ? [[next[i]!.beside!, b] as const] : [])));
+  /** 和 `first` 左右挨着的一整排接起来，以及 `first` 从哪开始：一格一块的表格要看整排才知道是不是一列列数字 */
+  const wholeRow = (first: TextBlock) => {
+    const row = [first];
+    for (let b = before.get(first); b && !row.includes(b); b = before.get(b)) row.unshift(b);
+    for (let b = next[index.get(first)!]!.beside; b && !row.includes(b); b = next[index.get(b)!]!.beside) row.push(b);
+    return { text: row.map((b) => b.text.trim()).join(' '), at: row.slice(0, row.indexOf(first)).reduce((n, b) => n + b.text.trim().length + 1, 0) };
+  };
+  // 整行都在一段中间的，从它开头接出来的还是同一样东西，不用再找
+  const middle = new Set<TextBlock>();
+  // 接满了还没完的：最后那一行 → 这样东西的头两截（令牌的第一个点常在第二行）。后面几行拿它打头接着认
+  const unfinished = new Map<TextBlock, Piece[]>();
+  for (const first of sorted) {
+    if (middle.has(first)) continue;
+    let text = '';
+    const pieces: Piece[] = [];
+    const add = (block: TextBlock, beside: boolean, start = block.text.length - block.text.trimStart().length) => {
+      const body = block.text.slice(start).trimEnd();
+      pieces.push({ block, from: text.length, skip: start, length: body.length, beside });
+      text += body;
+    };
+    for (const p of unfinished.get(first) ?? []) add(p.block, p.beside, p.skip);
+    add(first, false);
+    for (let at = first; pieces.length < MAX_JOIN;) {
+      const { beside, below } = next[index.get(at)!]!;
+      const b = beside ?? below;
+      if (!b || pieces.some((p) => p.block === b)) break;
+      // 并排的两块之间真有一个空格那么宽就补上：「4111 1111」「1111 1111」接起来还是四位一组
+      if (beside && b.x - at.x - at.width > at.height * 0.25) text += ' ';
+      add(b, !!beside);
+      at = b;
+    }
+    if (pieces.length < 2) continue;
+    const seam = pieces[0]!.length;
+    const search = (count: number, only: readonly RedactKind[]) => {
+      const last = pieces[count - 1]!;
+      for (const m of matches(text.slice(0, last.from + last.length), only)) {
+        // 从第一块里开始、跨过接缝的才算新的；从后面几块开始的，轮到那一块当头时再说
+        if (m.start >= seam || m.end <= pieces[1]!.from) continue;
+        const used = pieces.filter((p) => p.from < m.end);
+        if (m.kind === 'bankCard' && used.every((p) => p === pieces[0] || p.beside)) {
+          const row = wholeRow(first);
+          if (amongColumns(toHalfWidth(row.text), row.at + m.start, m.text.match(/[- ]/)?.[0] ?? ' ')) continue;
+        }
+        const sure = trusted(m.kind, text, m.start, used, bubbles);
+        if (sure < used.length) {
+          // 前两行是一个密钥，第三行是另一句话：丢掉第三行再认一遍，不能整段都不要
+          if (sure > 1) search(sure, [m.kind]);
+          continue;
+        }
+        for (const p of used.slice(1, -1)) middle.add(p.block);
+        if (used.length === MAX_JOIN && m.end === text.length) unfinished.set(used.at(-1)!.block, [{ ...pieces[0]!, skip: pieces[0]!.skip + m.start }, pieces[1]!]);
+        out.push({
+          kind: m.kind,
+          parts: used.map((p) => ({ block: p.block, start: p.skip + Math.max(0, m.start - p.from), end: p.skip + Math.min(p.length, m.end - p.from) })),
+        });
+      }
+    };
+    search(pieces.length, kinds);
+    // 号码长度是定死的，接过头就认不出了：「138」「0013」「8000」三块后面又接上了下一行的「8000」。短一点的也各找一遍
+    const numbers = kinds.filter((k) => NUMBERS.includes(k));
+    for (let count = 2; count < pieces.length; count++) search(count, numbers);
+  }
+  return out;
+}
+
+/** 识字结果 → 要打码的矩形（整数像素、裁在 `clip` 里）。`bubbles`：已经找到的聊天气泡，判断折行用 */
+export function redactRegions(blocks: readonly TextBlock[], kinds: readonly RedactKind[] = REDACT_KINDS, opts: RectOptions & { clip?: Rect | null; bubbles?: readonly Rect[] } = {}): RedactRegion[] {
   const out: RedactRegion[] = [];
+  const joined = new Map<TextBlock, { kind: TextKind; start: number; end: number }[]>();
+  for (const { kind, parts } of joinedMatches(blocks, kinds, opts.bubbles ?? [])) {
+    for (const p of parts) joined.set(p.block, [...(joined.get(p.block) ?? []), { kind, start: p.start, end: p.end }]);
+  }
   for (const b of blocks) {
     if (!b.text || b.width <= 0 || b.height <= 0) continue;
-    for (const m of findSensitive(b.text, kinds)) {
+    for (const span of mergeSpans([...(joined.get(b) ?? []), ...matches(b.text, kinds)])) {
+      const m = { ...span, text: b.text.slice(span.start, span.end) };
       const box = matchRect(b, m.start, m.end, opts);
       const r = clipRect(m.kind === 'url' ? inlineUrlRect(b, m, opts, box) : box, opts.clip);
       if (!r) continue;

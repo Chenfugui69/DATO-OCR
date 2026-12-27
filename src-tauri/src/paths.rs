@@ -394,6 +394,12 @@ impl AppPaths {
         Ok(format!("{dir}/{}.{ext}", uuid::Uuid::new_v4().simple()))
     }
 
+    /// 测试用：数据放在这个目录里
+    #[cfg(test)]
+    pub fn for_test(root: PathBuf) -> Self {
+        Self { default_root: root.clone(), root, resources: None, migrated_from: None, relocated: None }
+    }
+
     /// 相对路径 → 绝对路径。拒绝跳出数据目录的路径。
     pub fn abs(&self, rel: &str) -> PathBuf {
         let clean: PathBuf = Path::new(rel)

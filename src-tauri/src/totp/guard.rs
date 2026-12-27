@@ -108,7 +108,7 @@ fn rect_of(code: &ScannedCode, dx: i32, dy: i32) -> PhysicalRect {
 }
 
 /// 认同一张图用。只在内存里用一下，不需要密码学强度，要快：4K 的图几毫秒
-fn fingerprint(image: &RgbaImage) -> u64 {
+pub(crate) fn fingerprint(image: &RgbaImage) -> u64 {
     const K: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut hash = (u64::from(image.width()) << 32 | u64::from(image.height())).wrapping_mul(K);
     for chunk in image.as_raw().chunks_exact(8) {

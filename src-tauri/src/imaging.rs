@@ -378,14 +378,18 @@ pub fn composite_png(base: &mut RgbaImage, png: &[u8], x: i64, y: i64) -> AppRes
 pub const CARD_THUMB_SHORT: u32 = 400;
 pub const CARD_THUMB_LONG: u32 = 1600;
 
-/// 按短边缩（至少 `min_short`），长边超过 `max_long` 再按长边缩。原图本来就小就不放大。
+/// 按短边缩（至少 `min_short`），长边超过 `max_long` 再按长边缩：缩到原来的几倍。原图本来就小就不放大（1）
+pub fn card_scale((w, h): (u32, u32), min_short: u32, max_long: u32) -> f64 {
+    let (short, long) = (w.min(h).max(1), w.max(h).max(1));
+    let by_short = f64::from(min_short) / f64::from(short);
+    let by_long = f64::from(max_long) / f64::from(long);
+    by_short.min(by_long).min(1.0)
+}
+
+/// 缩小的图，大小见 [`card_scale`]
 pub fn card_thumbnail(img: &RgbaImage, min_short: u32, max_long: u32) -> RgbaImage {
     let (w, h) = img.dimensions();
-    let (short, long) = (w.min(h).max(1), w.max(h).max(1));
-    let mut scale = f64::from(min_short) / f64::from(short);
-    if f64::from(long) * scale > f64::from(max_long) {
-        scale = f64::from(max_long) / f64::from(long);
-    }
+    let scale = card_scale((w, h), min_short, max_long);
     if scale >= 1.0 {
         return img.clone();
     }
@@ -418,7 +422,7 @@ pub fn flatten_white(img: &mut RgbaImage) {
 }
 
 /// 透明处垫白底后存 JPEG。
-fn write_jpeg_flat(mut thumb: RgbaImage, path: &Path, quality: u8) -> AppResult<()> {
+pub(crate) fn write_jpeg_flat(mut thumb: RgbaImage, path: &Path, quality: u8) -> AppResult<()> {
     flatten_white(&mut thumb);
     std::fs::write(path, encode_jpeg(&thumb, quality)?)?;
     Ok(())

@@ -19,7 +19,9 @@ export function isFilePicture(item: FileItem): boolean {
 export function needsFilePicture(item: FileItem): boolean {
   if (item.type !== 'files' || item.concealed || item.remote || item.thumbPath || item.files.length !== 1) return false;
   const path = item.files[0]!;
-  if (!/^(?:[a-z]:[\\/]|\/(?![\\/]))/i.test(path) || /[\\/]\.\.[\\/]|:.*:/.test(path)) return false;
+  // 盘符后面还有冒号的是 Windows 的数据流。macOS 上文件名里的斜杠存成冒号（「2026/12/10 活动」），不能一起挡掉
+  const drive = /^[a-z]:[\\/]/i.test(path);
+  if (!(drive || /^\/(?![\\/])/.test(path)) || /[\\/]\.\.[\\/]/.test(path) || (drive && /:.*:/.test(path))) return false;
   if (pictureExtension.test(path)) return true;
   const name = path.split(/[\\/]/).pop();
   if (!name || !/^[^.]+$|\.(?:tmp|temp|dat|cache|bin|wxgf)?$/i.test(name)) return false;

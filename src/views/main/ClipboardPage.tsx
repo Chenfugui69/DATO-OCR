@@ -86,8 +86,8 @@ export function ClipboardPage() {
 
   // 多选（按住 Ctrl 点选 / 框选）和拖出去粘贴，和剪贴板面板一样（见 cardGestures）
   const { picked, toggle: togglePick, clear: clearPicks } = useMultiPick(listRef, true);
-  const ctrlHeld = useKeyHeld('Control');
-  const pickMode = ctrlHeld || picked.size > 0;
+  const pickHeld = useKeyHeld('Pick');
+  const pickMode = pickHeld || picked.size > 0;
   useEffect(() => clearPicks(), [filter, group, debounced, snippetView, clearPicks]);
   const pickRanks = useMemo(() => pickOrder(picked, items), [picked, items]);
   const pickedInOrder = () => [...pickRanks.keys()];

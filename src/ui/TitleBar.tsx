@@ -41,13 +41,17 @@ function CloseGlyph() {
 export function TitleBar({
   leading,
   title,
+  detail,
   extra,
   maximizable = true,
   onClose,
 }: {
   /** 标题左边的按钮（macOS 上在红黄绿灯右边） */
   leading?: ReactNode;
+  /** 这个窗口是做什么的。子窗口的标题栏统一写 DATO OCR，这句只在鼠标停住时提示；主窗口照着写 */
   title?: ReactNode;
+  /** 标题右边的灰色小字：图片尺寸、对话的名字。放不下就省略 */
+  detail?: ReactNode;
   extra?: ReactNode;
   maximizable?: boolean;
   onClose?: () => void;
@@ -78,7 +82,8 @@ export function TitleBar({
   }, []);
 
   const win = getCurrentWindow();
-  const brand = !isMac && win.label !== 'main';
+  // 两个平台一样：子窗口统一写软件名。系统层面的窗口标题（调度中心、任务栏里看到的）另有一份，各写各的功能，好分清是哪一个
+  const brand = win.label !== 'main';
   return (
     <header className="cn-titlebar" data-tauri-drag-region>
       {leading && <div className="cn-titlebar__leading">{leading}</div>}
@@ -91,6 +96,11 @@ export function TitleBar({
           {title}
         </div>
       ) : null}
+      {detail && (
+        <div className="cn-titlebar__detail" data-tauri-drag-region title={typeof detail === 'string' ? detail : undefined}>
+          {detail}
+        </div>
+      )}
       <div className="cn-titlebar__spacer" data-tauri-drag-region />
       {extra && <div className="cn-titlebar__extra">{extra}</div>}
       {!isMac && (

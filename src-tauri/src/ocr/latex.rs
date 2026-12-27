@@ -81,6 +81,9 @@ pub(super) enum Runtime {
         url: &'static str,
         size: u64,
         sha256: &'static str,
+        /// 解出来的 dylib
+        lib_size: u64,
+        lib_sha256: &'static str,
     },
     ZipMember {
         url: &'static str,
@@ -96,7 +99,30 @@ const MAC_RUNTIME: Runtime = Runtime::TarGz {
     url: "https://github.com/microsoft/onnxruntime/releases/download/v1.28.3/onnxruntime-osx-arm64-1.28.3.tgz",
     size: 33_057_743,
     sha256: "c436bd9f47dbce6f6311ccc21de97f829b3c862c09d24aa321958cb72f0a1d32",
+    lib_size: 39_350_024,
+    lib_sha256: "0c8707e83b3389849d03a3264308e905169b94b546f84df6bf662649bd89c3bb",
 };
+
+impl Runtime {
+    /// 装好的动态库该是多大、SHA-256 是多少
+    fn lib(&self) -> (u64, &'static str) {
+        match self {
+            Self::TarGz { lib_size, lib_sha256, .. } => (*lib_size, lib_sha256),
+            Self::ZipMember { size, sha256, .. } => (*size, sha256),
+        }
+    }
+
+    /// 核对 `path` 是不是我们下载的那个动态库，一个字节都不能差
+    pub(super) fn verify_lib(&self, path: &Path) -> AppResult<()> {
+        let (size, sha256) = self.lib();
+        verify(path, size, sha256)
+    }
+}
+
+/// 上面这份 Mac 的动态库是按 macOS 14 编的，更旧的系统缺它要的系统库符号，下载了也加载不了
+fn mac_new_enough(major: isize) -> bool {
+    major >= 14
+}
 
 const WINDOWS_RUNTIME: Runtime = Runtime::ZipMember {
     url: "https://github.com/microsoft/onnxruntime/releases/download/v1.28.3/onnxruntime-win-x64-1.28.3.zip",
@@ -111,14 +137,14 @@ pub(super) const LIB: &str = "libonnxruntime.dylib";
 #[cfg(not(target_os = "macos"))]
 pub(super) const LIB: &str = "onnxruntime.dll";
 
-/// 这台电脑能不能用（有对应的 ONNX Runtime）：Apple 芯片的 Mac、64 位 Windows
+/// 这台电脑能不能用（有对应的 ONNX Runtime）：macOS 14 起的 Apple 芯片 Mac、64 位 Windows
 pub fn supported() -> bool {
     runtime().is_some()
 }
 
 pub(super) fn runtime() -> Option<&'static Runtime> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some(&MAC_RUNTIME)
+        mac_new_enough(crate::platform::os_major()).then_some(&MAC_RUNTIME)
     } else if cfg!(all(windows, target_arch = "x86_64")) {
         Some(&WINDOWS_RUNTIME)
     } else {
@@ -177,7 +203,7 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
     let _work = crate::webview_env::working(crate::webview_env::Work::Download);
     let Some(rt) = runtime() else {
         return Err(AppError::msg(
-            "本地公式识别暂时只支持 Apple 芯片的 Mac 和 64 位 Windows",
+            "本地公式识别只支持 macOS 14 起的 Apple 芯片 Mac 和 64 位 Windows",
         ));
     };
     {
@@ -200,12 +226,7 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
         }
         Err(err) => {
             tracing::warn!("本地公式识别模型安装失败：{err}");
-            set(app, |s| {
-                *s = DownloadStatus {
-                    error: Some(crate::i18n::text(err)),
-                    ..Default::default()
-                }
-            });
+            set(app, |s| *s = DownloadStatus::stopped(err));
         }
     }
     result
@@ -256,7 +277,7 @@ async fn install_inner(app: &AppHandle, rt: &Runtime) -> AppResult<()> {
             verify(&path, asset.size, asset.sha256)?;
         }
         match rt {
-            Runtime::TarGz { url, size, sha256 } => {
+            Runtime::TarGz { url, size, sha256, .. } => {
                 let archive = staging.join("runtime.tgz");
                 net::while_online(app, fetch_ranges(&client, url, *size, &archive, &progress)).await?;
                 verify(&archive, *size, sha256)?;
@@ -272,16 +293,17 @@ async fn install_inner(app: &AppHandle, rt: &Runtime) -> AppResult<()> {
                 })
                 .await
                 .map_err(|e| AppError::msg(format!("解压失败：{e}")))??;
+                rt.verify_lib(&staging.join(LIB))?;
             }
             Runtime::ZipMember {
                 url,
                 member,
                 size,
-                sha256,
+                ..
             } => {
                 let out = staging.join(LIB);
                 net::while_online(app, fetch_zip_member(&client, url, member, *size, &out, &progress)).await?;
-                verify(&out, *size, sha256)?;
+                rt.verify_lib(&out)?;
             }
         }
         let target = base.join("latex");
@@ -729,15 +751,12 @@ pub(super) fn ensure_runtime(dir: &Path) -> AppResult<()> {
     let mut ready = RUNTIME_READY.lock();
     if !*ready {
         // 加载前重算一遍动态库的 SHA-256（每个进程只算一次）：安装时核对过，但数据目录普通权限就能改，
-        // 被换掉的库一加载就是任意代码。Windows 的 dll 有写死的哈希；Mac 只有整个 tgz 的哈希、
-        // 没有 dylib 单独的哈希，这里核对不了
-        if let Some(Runtime::ZipMember { size, sha256, .. }) = runtime() {
-            verify(&dir.join(LIB), *size, sha256).map_err(|_| {
-                AppError::msg(
-                    "ONNX Runtime 动态库和安装时的不一致（可能被改动过），请在设置里删除后重新下载本地公式识别模型",
-                )
-            })?;
-        }
+        // 被换掉的库一加载就是任意代码。Mac 上它还会带着本程序的屏幕录制、辅助功能权限跑
+        let rt = runtime().ok_or_else(|| AppError::msg("这台电脑加载不了 ONNX Runtime"))?;
+        rt.verify_lib(&dir.join(LIB)).map_err(|_| {
+            // 公式识别和 PaddleOCR 都用它，不点名说是哪一个
+            AppError::msg("ONNX Runtime 动态库和安装时的不一致（可能被改动过），请在设置里删除后重新下载")
+        })?;
         let _ = ort::init_from(dir.join(LIB))
             .map_err(|e| AppError::msg(format!("ONNX Runtime 加载失败：{e}")))?
             .with_name("dato-ocr")
@@ -1130,6 +1149,36 @@ mod tests {
     }
 
     #[test]
+    fn needs_macos_14() {
+        assert!(!mac_new_enough(13) && mac_new_enough(14) && mac_new_enough(26));
+        // 用旧 SDK 编的程序在 macOS 26 上问到的是 16
+        assert!(mac_new_enough(16));
+    }
+
+    /// 动态库被人换过、少一个字节、改一个字节，都不加载
+    #[test]
+    fn a_changed_library_is_never_loaded() {
+        let dir = std::env::temp_dir().join(format!("chenocr-latex-lib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = dir.join(LIB);
+        let ours = Runtime::TarGz {
+            url: "",
+            size: 0,
+            sha256: "",
+            lib_size: 5,
+            // hello
+            lib_sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        };
+        for (bytes, ok) in [("hello", true), ("hellp", false), ("hell", false)] {
+            std::fs::write(&lib, bytes).unwrap();
+            assert_eq!(ours.verify_lib(&lib).is_ok(), ok, "{bytes}");
+        }
+        let err = ensure_runtime(&dir).unwrap_err().to_string();
+        assert!(err.contains("不一致") || runtime().is_none(), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn finds_a_member_in_the_zip_directory() {
         // 一个只有目录的小 zip：两个条目，第二个是要找的
         let mut cd = Vec::new();
@@ -1179,6 +1228,7 @@ mod smoke {
         let archive = std::path::PathBuf::from(std::env::var("CHENOCR_LATEX_TGZ").unwrap());
         let out = std::path::PathBuf::from(std::env::var("CHENOCR_LATEX_OUT").unwrap());
         super::extract_dylib(&archive, &out).unwrap();
+        super::MAC_RUNTIME.verify_lib(&out).unwrap();
         println!("解出 {} 字节", std::fs::metadata(&out).unwrap().len());
     }
 

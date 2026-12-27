@@ -1,9 +1,13 @@
 //! 系统外观信息：深浅色、透明效果开关、低电量模式、减少动态效果（规格 06 §3.3）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSProcessInfo, NSString, NSUserDefaults};
+use objc2_foundation::{
+    NSNumber, NSProcessInfo, NSString, NSURLVolumeAvailableCapacityForImportantUsageKey,
+    NSURLVolumeAvailableCapacityKey, NSUserDefaults, NSURL,
+};
 
 use crate::platform::SystemVisuals;
 
@@ -35,6 +39,26 @@ pub fn device_kind() -> &'static str {
     } else {
         "mac"
     }
+}
+
+/// `dir` 所在的盘还能写多少字节。缓存、快照占着、要用时系统会自己腾出来的也算：不算的话，盘看着快满、
+/// 其实写得下的 Mac 不少。这个数有的盘（exFAT、网络盘）给不出来，那就按现在空着的算
+pub fn free_space(dir: &Path) -> Option<u64> {
+    autoreleasepool(|_| {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
+        // SAFETY: 常量是 Foundation 导出的；这两项的值都是数字
+        unsafe {
+            [NSURLVolumeAvailableCapacityKey, NSURLVolumeAvailableCapacityForImportantUsageKey]
+                .into_iter()
+                .filter_map(|key| {
+                    let mut value = None;
+                    url.getResourceValue_forKey_error(&mut value, key).ok()?;
+                    let bytes = value?.downcast::<NSNumber>().ok()?.as_i64();
+                    u64::try_from(bytes).ok()
+                })
+                .max()
+        }
+    })
 }
 
 pub fn pictures_dir() -> Option<PathBuf> {

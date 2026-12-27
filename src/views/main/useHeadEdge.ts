@@ -11,12 +11,10 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
 
 import { isMac } from '@/lib/platform';
+import { wheelTicks } from '@/lib/wheel';
 
 /** 滚过这么多才算离开最顶上：列表顶上本来就留着 6px 空，刚动一点时玻璃底下还没有东西 */
 const SCROLLED_AT = 5;
-/** Windows 上头一下就这么多的是鼠标滚轮（一格 100），要自己补上平滑；触控板是从小步开始的。
-    macOS 不用补：滚轮在 Rust 里已经换成连续的小增量了（platform/macos/wheel.rs） */
-const NOTCH = 60;
 /** 隔这么久（毫秒）没动静，下一下算新的一次 */
 const PAUSE_MS = 200;
 
@@ -120,7 +118,9 @@ function attachHead(page: HTMLElement, head: HTMLElement, scroller: HTMLElement,
     // 平不平滑只看头一下，一次里不换：触控板划得快时中间也有上百的大步，半路换成平滑再换回来，没走完的那截就丢了
     const fresh = e.timeStamp - last >= PAUSE_MS;
     last = e.timeStamp;
-    if (fresh) smooth = !isMac && Math.abs(e.deltaY) >= NOTCH && document.documentElement.dataset.reducedMotion !== 'true';
+    // Windows 上头一下就是一整格的是鼠标滚轮，要自己补上平滑；触控板是从小步开始的。看拨了几格，不看多少像素：
+    // 显示缩放 175% 时一格只有 57 像素。macOS 不用补：滚轮在 Rust 里已经换成连续的小增量了（platform/macos/wheel.rs）
+    if (fresh) smooth = !isMac && wheelTicks(e) !== 0 && document.documentElement.dataset.reducedMotion !== 'true';
     if (!smooth) {
       scroller.scrollTop += e.deltaY;
       return;

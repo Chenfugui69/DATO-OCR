@@ -128,6 +128,9 @@ pub fn capture_monitor(id: MonitorId) -> AppResult<RgbaImage> {
 pub use sys::capture::ScreenRecorder;
 /// 录视频（MP4）的写入器：`create` → `start`（第 0 毫秒）→ 每帧 `push` → `finish`。只在一个线程上用
 pub use sys::VideoWriter;
+/// 测试里核对录好的视频
+#[cfg(all(test, target_os = "macos"))]
+pub use sys::probe_video;
 /// 朗读一段文字（`lang` 是翻译用的语言代码，`auto` 按文字猜）。平台没做时返回错误 "unsupported"
 pub fn speak(text: &str, lang: &str, options: &SpeakOptions) -> AppResult<()> {
     sys::speak(text, lang, options)
@@ -192,6 +195,19 @@ pub fn export_video(
     mix: bool,
 ) -> AppResult<()> {
     sys::export_video(src, dst, edit, encoding, mix)
+}
+
+/// 拿着它，电脑就不会自己休眠；丢掉就恢复，哪个线程丢都行
+pub use sys::power::KeepAwake;
+
+/// 录制、导出时别让电脑自己休眠，`screen` = true 时屏幕也不熄。系统没答应的话返回 None，活照干
+pub fn keep_awake(screen: bool) -> Option<KeepAwake> {
+    KeepAwake::new(screen)
+}
+
+/// `dir` 所在的盘还能写多少字节，问不出来返回 None
+pub fn free_space(dir: &Path) -> Option<u64> {
+    sys::system_info::free_space(dir)
 }
 
 /// 麦克风 / 摄像头的授权状态
@@ -269,6 +285,31 @@ pub fn own_app_active() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+/// 用户把整个 DATO OCR 藏起来了（⌘H）：窗口都报"不可见"，但它们还开着，点一下程序坞就全回来。
+/// Windows 没有这回事，给 false
+pub fn own_app_hidden() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        sys::window_enum::own_app_hidden()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// macOS 的主版本号，只拿来比「够不够新」：用旧 SDK 编出来的程序在 macOS 26 上问到的是 16。其他平台给 0
+pub fn os_major() -> isize {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion().majorVersion
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
     }
 }
 
@@ -886,13 +927,96 @@ pub fn clipboard_read_picture() -> Option<Picture> {
     sys::clipboard::read_picture()
 }
 
-/// 只允许从本地磁盘读取剪贴板文件的预览，避免自动访问共享路径。
-pub fn local_preview_path(path: &Path) -> bool {
+/// 为什么要读剪贴板里的这个文件。macOS 上桌面、下载、别的 App 的容器这些位置，没授权过去读会弹授权框，
+/// 所以能不能读要看是谁要的
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadFor {
+    /// 用户刚复制的：可以读，弹一次授权框说得过去
+    Copied,
+    /// 用户点开了这一条看大图：这次运行里读成功过的位置也行，不会再弹
+    Viewing,
+    /// 翻历史时顺手补预览，用户没要：绝不能弹，只有已经给了「完全磁盘访问」才读受保护的位置
+    History,
+}
+
+/// 这个剪贴板文件能不能去读。网络盘、没下载到本机的云端文件一律不读：断开的网络盘会卡很久，
+/// 云端文件一读就开始下载。会查文件属性，别在主线程上调
+pub fn may_read_file(path: &Path, why: ReadFor) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = why;
+        sys::clipboard::local_preview_path(path)
+    }
+    #[cfg(target_os = "macos")]
+    sys::file_access::may_read(path, why)
+}
+
+/// 这个文件读成功了：它所在的位置用户已经授权过（见 [`ReadFor::Viewing`]）
+pub fn file_read_ok(path: &Path) {
+    #[cfg(target_os = "macos")]
+    sys::file_access::read_ok(path);
+    #[cfg(windows)]
+    let _ = path;
+}
+
+/// 这里面读文件，碰到没下载到本机的云端文件直接报错，不去下载（Windows 在 [`may_read_file`] 里已经挡掉了）
+pub fn without_download<T>(read: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    return sys::file_access::without_download(read);
+    #[cfg(windows)]
+    read()
+}
+
+/// 能不能按这个路径去问系统要图标。macOS 只看它在不在本机的盘上（问图标不读内容，云端的也行）
+pub fn may_ask_icon(path: &Path) -> bool {
     #[cfg(windows)]
     return sys::clipboard::local_preview_path(path);
     #[cfg(target_os = "macos")]
+    sys::file_access::on_local_disk(path)
+}
+
+/// 某种扩展名的文件图标，不碰文件：网络盘上的、已经删掉的也有正确的图标。Windows 上没有这条路，返回 None
+pub fn extension_icon(ext: &str) -> Option<RgbaImage> {
+    #[cfg(target_os = "macos")]
+    return sys::app_icon::of_extension(ext);
+    #[cfg(windows)]
     {
-        path.is_absolute() && !path.starts_with("/Network") && !path.starts_with("/Volumes")
+        let _ = ext;
+        None
+    }
+}
+
+/// 是不是系统、别的程序临时落在缓存目录里的一张图：那是「复制了一张图」，不是复制了一个文件（只有 macOS 有这种）
+pub fn is_temp_image(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    return sys::clipboard::is_temp_image(path);
+    #[cfg(windows)]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// 读出 [`is_temp_image`] 那种文件里的图。可能会弹授权框、一直等到用户回答，别在监听和入库线程上调
+pub fn read_temp_image(path: &Path) -> Option<ClipboardSnapshot> {
+    #[cfg(target_os = "macos")]
+    return sys::clipboard::read_temp_image(path);
+    #[cfg(windows)]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// 直接出一张缩小的图（短边 `short`、长边不超过 `long`，方向摆正），不把整张解开。第二个值是原图的宽高。
+/// 4800 万像素的照片整张解开要占近 600MB，这样只要二十来 MB。Windows 上返回 None，由调用的人解开再缩
+pub(crate) fn shrink_picture(bytes: &[u8], short: u32, long: u32) -> Option<(RgbaImage, (u32, u32))> {
+    #[cfg(target_os = "macos")]
+    return sys::clipboard::shrink_picture(bytes, short, long);
+    #[cfg(windows)]
+    {
+        let _ = (bytes, short, long);
+        None
     }
 }
 
@@ -1116,6 +1240,10 @@ pub fn system_ocr_name() -> &'static str {
 pub fn system_ocr(image: &RgbaImage) -> AppResult<Vec<SysOcrLine>> {
     sys::ocr::recognize(image)
 }
+
+/// 换了新的一版以后，在后台提前把系统识字的模型备好（只有 macOS 要，见 `macos/ocr_warm.rs`）
+#[cfg(target_os = "macos")]
+pub use sys::ocr_warm::{run_if_asked as warm_ocr_if_asked, start as warm_ocr};
 
 /// 打开的 PDF（批量识字用；macOS 是 CoreGraphics，Windows 是 Windows.Data.Pdf）。只在一个线程里用
 pub use sys::pdf::PdfDocument;

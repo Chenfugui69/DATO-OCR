@@ -191,6 +191,7 @@ const koKR: Dict = {
     mosaicAutoBusy: '찾는 중…',
     mosaicAutoHint: '선택한 단계로 가립니다. 이미 적용한 모자이크는 실행 취소할 수 있습니다.',
     mosaicChatHint: '모자이크 · 채팅 내용이 있을 수 있습니다. 「자동 모자이크」로 가릴 수 있습니다',
+    markers: '주석 더 보기',
     maskFrost: '흐림',
     maskFrostTip: '불투명 유리 너머처럼 보입니다. 아래 글자는 가짜로 바꿔 놓았습니다',
     maskSoft: '은은하게',
@@ -295,6 +296,8 @@ const koKR: Dict = {
   },
   capture: {
     levelKeys: '휠로 바깥쪽 / 안쪽 요소',
+    providerSwitched: '{{wanted}} 번역에 실패해 이번에는 {{used}}을(를) 썼습니다',
+    providerReplaced: '지정한 번역 엔진이 실패해 이번에는 {{used}}을(를) 썼습니다',
     codeBadge: 'QR 코드: 마우스를 올리면 내용 표시',
     colorKeys: 'C 복사 · ⇧C 형식 · P 고정',
     structured: {
@@ -573,6 +576,8 @@ const koKR: Dict = {
   sync: {
     title: '기기 간 동기화',
     intro: 'PC, Mac, 휴대폰 사이에서 클립보드를 동기화합니다. 한 기기에서 복사하고 다른 기기에서 바로 붙여넣으세요. 두 방식을 함께 쓸 수 있습니다: 같은 네트워크에서는 기기 코드로 직접 연결하고, 떨어져 있을 때는 WebDAV 클라우드를 거칩니다.',
+    offline: '완전 오프라인 모드가 켜져 있습니다',
+    offlineDesc: '동기화가 멈췄습니다. 연결된 기기와 클라우드 계정은 그대로입니다',
     copy: '복사',
     copied: '복사했습니다',
     online: '온라인',
@@ -1159,8 +1164,9 @@ const koKR: Dict = {
   settings: {
     redact: {
       title: '자동 모자이크',
-      note: '각 단계는 따로 저장됩니다. 도구 모음에서 단계를 바꾸면 현재 이미지에만 적용됩니다. 대화 내용을 끄면 일반 메시지는 남기고 선택한 민감 정보만 가립니다. 공유 전에 확인하세요.',
+      note: '공유하기 전에 빠진 곳이 없는지 확인하세요',
       level: '모자이크 단계',
+      levelHint: '각 단계는 따로 저장됩니다. 도구 모음에서 단계를 바꾸면 현재 이미지에만 적용됩니다. 「대화 내용」을 끄면 일반 메시지는 남기고 선택한 민감 정보만 가립니다.',
       low: '낮음',
       medium: '중간',
       high: '높음',
@@ -1278,7 +1284,8 @@ const koKR: Dict = {
       listComma: ', ',
       basic: '기본',
       // 일반
-      offlineShort: '온라인 번역, AI, 동기화, 메일, 업로드, 다운로드 및 업데이트를 중지합니다. 로컬 OCR은 계속 사용할 수 있습니다.',
+      offlineShort: '인터넷 기능을 모두 멈춥니다. 텍스트 인식은 계속 됩니다',
+      offlineHint: '번역, AI, 동기화, 메일 인증 코드, 업로드, 엔진 내려받기, 업데이트 확인이 모두 멈춥니다. 이 컴퓨터에서 도는 모델과 서비스도 마찬가지입니다. 계정, 키, 연결된 기기는 그대로 남고, 끄면 다시 이어집니다.',
       screenShort: '캡처와 텍스트 인식에 필요',
       accessibilityShort: '선택 번역과 자동 붙여넣기에 필요',
       permissionRestart: '스위치를 켠 뒤 DATO OCR을 다시 시작해야 적용됩니다',
@@ -1603,6 +1610,7 @@ const koKR: Dict = {
       paddleDownloading: '내려받는 중 {{percent}}%',
       paddleExtracting: '압축을 푸는 중…',
       paddleFailed: '내려받지 못했습니다: {{error}}',
+      downloadOffline: '오프라인 모드에서는 내려받을 수 없음',
       latex: '로컬 수식 인식',
       latexDesc: '약 {{size}}MB 다운로드. 설치하면 AI 없이 인쇄된 수식을 보통 1초 안에 인식합니다. 손글씨나 긴 수식은 AI로 다시 인식할 수 있습니다',
       latexInstalled: '설치됨. 수식 인식에 먼저 사용합니다',
@@ -1630,9 +1638,9 @@ const koKR: Dict = {
       moveUp: '위로',
       moveDown: '아래로',
       bing: 'Bing 번역',
-      bingDesc: '무료 웹 번역입니다. 403은 Bing이 요청을 거부했다는 뜻입니다. 다른 번역 서비스를 사용해 보세요.',
+      bingDesc: '무료, 중국 본토에서도 바로 사용 가능',
       transmart: 'Tencent TranSmart',
-      transmartDesc: 'TranSmart 연결에 실패하면 Tencent 번역을 직접 열 수 있습니다. 원문은 사이트로 자동 전송되지 않습니다.',
+      transmartDesc: '서비스가 종료되어 대부분 연결되지 않습니다',
       youdao: 'Youdao 번역',
       youdaoDesc: '중국어, 일본어, 한국어, 영어 등을 지원하는 무료 웹 번역입니다.',
       google: 'Google 번역',
@@ -1796,6 +1804,8 @@ const koKR: Dict = {
       state: {
         off: '꺼짐',
         agyChecking: '확인 중…',
+        agyOffline: '오프라인이라 확인 안 함',
+        agyFailed: '확인하지 못했습니다',
         agyMissing: '설치되지 않음',
         agySignedOut: '로그인 필요',
         agyReady: '로컬 · 준비됨',
@@ -1812,6 +1822,7 @@ const koKR: Dict = {
       kindOpenai: 'OpenAI 호환',
       agy: {
         checking: '확인 중…',
+        offline: '오프라인 모드에서는 확인하지 않습니다. 끄고 다시 시도하세요',
         missing: 'agy를 찾을 수 없습니다. 터미널에서 아래 공식 설치 명령을 실행하고 agy login으로 로그인한 뒤 「다시 확인」을 클릭하세요',
         signedOut: '설치되었지만 로그인하지 않았습니다. 터미널에서 아래 명령을 실행한 뒤 「다시 확인」을 클릭하세요',
         ready: '준비 완료({{version}}). 질문에는 본인 Antigravity 계정의 사용량이 쓰입니다',

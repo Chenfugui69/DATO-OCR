@@ -24,6 +24,10 @@ export function OcrPage({ settings, set }: SettingsPageProps) {
   const unavailable = ` (${t('settings.ocr.unavailable')})`;
   // Windows 上没有 RapidOCR 是装坏了，要直接写出来；macOS 本来就不带它，那段话只是介绍
   const rapidMissing = engines?.rapid === false;
+  // 默认引擎两个平台存的都是 rapid（设置能导到另一个平台上去，不能按平台改着存）。macOS 没有它，实际用的是
+  // 系统自带的，照实显示；写成「RapidOCR（不可用）」像是坏了
+  const rapidListed = !isMac || !!engines?.rapid;
+  const engine = settings.ocr.engine === 'rapid' && !rapidListed ? 'system' : settings.ocr.engine;
   return (
     <>
       <Group id="ocr" title={t('settings.page.recognize')}>
@@ -33,9 +37,9 @@ export function OcrPage({ settings, set }: SettingsPageProps) {
           hint={t(rapidMissing && isMac ? 'settings.ocr.rapidMissing' : 'settings.ocr.note')}
         >
           <Select
-            value={settings.ocr.engine}
+            value={engine}
             options={[
-              { value: 'rapid', label: `RapidOCR${rapidMissing ? unavailable : ''}` },
+              ...(rapidListed ? [{ value: 'rapid' as const, label: `RapidOCR${rapidMissing ? unavailable : ''}` }] : []),
               ...(engines?.paddle || settings.ocr.engine === 'paddle' ? [{ value: 'paddle' as const, label: 'PaddleOCR' }] : []),
               { value: 'system', label: `${t('settings.ocr.system')}${engines?.system === false ? unavailable : ''}` },
             ]}
@@ -179,7 +183,7 @@ function EngineRow({
   if (unsupported) desc = unsupported;
   else if (now?.stage === 'downloading') desc = t('settings.ocr.paddleDownloading', { percent: Math.round((now.progress ?? 0) * 100) });
   else if (now?.stage === 'extracting') desc = t('settings.ocr.paddleExtracting');
-  else if (offline && !installed) desc = t('settings.general.offline');
+  else if (offline && !installed) desc = brief ? `${brief} · ${t('settings.ocr.downloadOffline')}` : t('settings.ocr.downloadOffline');
   else if (now?.error) desc = <span className="set-row__error">{t('settings.ocr.paddleFailed', { error: now.error })}</span>;
   else if (installed) desc = installedText;
   return (

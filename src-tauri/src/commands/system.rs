@@ -53,6 +53,13 @@ pub async fn settings_set(app: AppHandle, mut settings: Settings) -> AppResult<S
         }
         (before, next)
     };
+    if next.general.offline_mode && !before.general.offline_mode {
+        // 同步的几条长连接不归 `net::while_online` 管。下面的 `reconfigure` 要另起线程，还可能排在上一次后面
+        crate::sync::pause(&app);
+    }
+    if before.network != next.network || (before.general.offline_mode && !next.general.offline_mode) {
+        translate::forget_failures();
+    }
 
     crate::i18n::set_language(&next.general.language);
     if before.general.language != next.general.language {

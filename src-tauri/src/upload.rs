@@ -258,6 +258,9 @@ async fn read_limited(mut resp: reqwest::Response) -> AppResult<String> {
 
 /// 用当前设置上传一个文件，返回链接。`file_name` 要带扩展名
 pub async fn upload(app: &AppHandle, data: Vec<u8>, file_name: &str, mime: &str) -> AppResult<String> {
+    if state(app).settings.read().general.offline_mode {
+        return Err(AppError::Offline("已开启离线模式，不能上传（本机的图床也一样）"));
+    }
     net::while_online(app, upload_online(app, data, file_name, mime)).await
 }
 
@@ -265,13 +268,7 @@ async fn upload_online(app: &AppHandle, data: Vec<u8>, file_name: &str, mime: &s
     // 上传中：界面出问题要自动重启时等它传完（见 `webview_env`）
     let _work = crate::webview_env::working(crate::webview_env::Work::Upload);
     let st = state(app);
-    let (cfg, offline) = {
-        let s = st.settings.read();
-        (s.capture.upload.clone(), s.general.offline_mode)
-    };
-    if offline {
-        return Err(AppError::msg("已开启离线模式，不能上传"));
-    }
+    let cfg = st.settings.read().capture.upload.clone();
     let url = check_endpoint(&cfg.endpoint)?;
     if data.len() > MAX_FILE {
         return Err(AppError::msg(format!("文件太大，超过 {} MB", MAX_FILE / 1024 / 1024)));
@@ -304,17 +301,15 @@ async fn upload_online(app: &AppHandle, data: Vec<u8>, file_name: &str, mime: &s
     );
     drop(data);
 
-    let resp = net::client(app, Purpose::Upload)
+    let request = net::client(app, Purpose::Upload)
         .post(url)
         .headers(headers)
         .header(
             reqwest::header::CONTENT_TYPE,
             format!("multipart/form-data; boundary={boundary}"),
         )
-        .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
-        .body(body)
-        .send()
-        .await?;
+        .header(reqwest::header::ACCEPT, "application/json, text/plain, */*");
+    let resp = net::send(request, body).await?;
     let status = resp.status();
     let text = read_limited(resp).await?;
     if !status.is_success() {

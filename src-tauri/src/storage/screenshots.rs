@@ -101,6 +101,37 @@ pub fn insert(conn: &Connection, shot: &NewShot) -> AppResult<i64> {
     Ok(id)
 }
 
+/// 换掉一条的图，编号、收藏、备注、时间都不动。返回换下来的文件；这一条已经没了返回 None。
+/// 认出来的字清掉：图变了，留着的话打码盖住的字还搜得到
+pub fn replace_image(conn: &Connection, id: i64, shot: &NewShot) -> AppResult<Option<Vec<String>>> {
+    let old: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT file_path, thumb_path FROM screenshots WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((file, thumb)) = old else {
+        return Ok(None);
+    };
+    conn.execute(
+        "UPDATE screenshots SET file_path = ?1, thumb_path = ?2, width = ?3, height = ?4, size_bytes = ?5,
+            has_annotations = ?6, ocr_text = NULL
+         WHERE id = ?7",
+        params![
+            shot.file_path,
+            shot.thumb_path,
+            shot.width,
+            shot.height,
+            shot.size_bytes as i64,
+            shot.has_annotations,
+            id
+        ],
+    )?;
+    reindex(conn, id)?;
+    Ok(Some(std::iter::once(file).chain(thumb).collect()))
+}
+
 pub fn get(conn: &Connection, id: i64) -> AppResult<Shot> {
     conn.query_row(
         &format!("SELECT {COLUMNS} FROM screenshots WHERE id = ?1"),
@@ -255,4 +286,56 @@ pub fn referenced_files(conn: &Connection) -> AppResult<Vec<String>> {
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Db;
+
+    fn shot(name: &str, annotated: bool) -> NewShot {
+        NewShot {
+            file_path: format!("screenshots/{name}.png"),
+            thumb_path: Some(format!("screenshots/{name}.thumb.jpg")),
+            width: 30,
+            height: 20,
+            size_bytes: 99,
+            kind: "normal".into(),
+            source_app: Some("备忘录".into()),
+            has_annotations: annotated,
+        }
+    }
+
+    /// 拼图挪过再输出：更新原来那条。收藏、备注是用户的，不动；图变了，原来认出来的字不能再搜得到
+    #[test]
+    fn replacing_the_image_keeps_what_the_user_wrote() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let id = insert(c, &shot("a", false))?;
+            set_favorite(c, id, true)?;
+            set_note(c, id, Some("报销"))?;
+            set_ocr_text(c, id, "13800000000")?;
+            let find = |c: &Connection, what: &str| {
+                query(c, &ShotQuery { keyword: Some(what.into()), ..Default::default() }).map(|p| p.items.len())
+            };
+            assert_eq!(find(c, "13800000000")?, 1);
+            let before = get(c, id)?;
+
+            let next = NewShot { width: 55, ..shot("b", true) };
+            let old = replace_image(c, id, &next)?.unwrap();
+            assert_eq!(old, ["screenshots/a.png", "screenshots/a.thumb.jpg"]);
+            let after = get(c, id)?;
+            assert_eq!((after.file_path.as_str(), after.width), ("screenshots/b.png", 55));
+            assert!(after.has_annotations && after.favorite);
+            assert_eq!((after.note.as_deref(), after.created_at), (Some("报销"), before.created_at));
+            assert!(after.ocr_text.is_none());
+            assert_eq!((find(c, "13800000000")?, find(c, "报销")?), (0, 1));
+
+            delete(c, id)?;
+            assert!(replace_image(c, id, &next)?.is_none());
+            assert_eq!(query(c, &ShotQuery::default())?.total, 0);
+            Ok(())
+        })
+        .unwrap();
+    }
 }

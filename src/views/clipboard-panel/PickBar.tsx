@@ -43,8 +43,8 @@ export function PickBar({
   );
 }
 
-/** 主窗口列表项左上角的勾选框（按着 Ctrl 或者已经勾了几项时出现） */
-export function PickCheck({ checked, onToggle }: { checked: boolean; onToggle: () => void }) {
+/** 主窗口列表项左上角的勾选框（按着 Ctrl 或者已经勾了几项时出现）。`index`：第几个勾的，复制、拖出去按这个顺序 */
+export function PickCheck({ checked, index, onToggle }: { checked: boolean; index?: number; onToggle: () => void }) {
   const { t } = useTranslation();
   return (
     <button
@@ -60,7 +60,7 @@ export function PickCheck({ checked, onToggle }: { checked: boolean; onToggle: (
         onToggle();
       }}
     >
-      {checked && <Check size={11} strokeWidth={3} />}
+      {checked && (index ? <span className="clip-order-number">{index}</span> : <Check size={11} strokeWidth={3} />)}
     </button>
   );
 }

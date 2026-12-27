@@ -4,7 +4,7 @@
 //!
 //! | id | 说明 |
 //! |---|---|
-//! | bing | 必应翻译网页版接口，网页能打开也可能拒绝翻译请求 |
+//! | bing | 必应翻译网页版接口，国内国外都能用。不收冒充浏览器的请求，一次最多 1000 字 |
 //! | transmart | 腾讯交互翻译，旧用户仍可检测或使用 |
 //! | youdao | 有道翻译网页版接口（先取一次密钥，返回内容是加密的） |
 //! | google | Chrome 划词扩展用的 clients5 接口；不行再退到 gtx 客户端。国内直连不通 |
@@ -13,6 +13,7 @@
 
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -64,8 +65,39 @@ pub(super) async fn own_ok(resp: reqwest::Response) -> AppResult<reqwest::Respon
 // 先 GET 翻译页拿 IG / IID / key / token（页面里的 params_AbusePreventionHelper，
 // 有效期约 1 小时），再 POST ttranslatev3。原来 Edge 内置翻译用的
 // edge.microsoft.com/translate/auth 已经下线（404）。
+//
+// 三件事不照做就用不了（都是 2026-12 实测）：
+// - 报自己的名字（`BING_AGENT`）。请求头写成 Edge 浏览器的样子，必应回 403，令牌对不对它都不看；
+// - 国内直连时，翻译页会跳到 cn.bing.com，译文也要向那边要。还往 www 提交的话被弹走一次，
+//   POST 变成 GET，拿回来一个空的 200；
+// - 一次最多 1000 个字符（UTF-16），多一个就回 400，所以长的要分段。
 
-struct BingToken {
+/// 给必应的两个请求用的名字。只有必应用：别家用全局那个一直好好的，有道还靠 Referer 和 cookie 认人，不去动它
+const BING_AGENT: &str = concat!("DATO-OCR/", env!("CARGO_PKG_VERSION"));
+/// 一段最多多长。必应收得下 1000，但它是现写译文的，1000 个汉字要 10 秒；切短一点、几段一起发，6 秒就好
+const BING_PART: usize = 500;
+/// 同时发几段。再多就像在刷接口了
+const BING_AT_ONCE: usize = 3;
+/// 一共最多翻多长，再长就请用户分段
+pub(super) const BING_MAX: usize = 5000;
+/// 次数用完了（见 `bing_post`）
+pub(super) const BING_USED_UP: &str = "必应翻译的次数用完了，过一会儿再试";
+/// 令牌不认了，或者页面换了地方：重新取一次页面
+pub(super) const BING_STALE: &str = "必应翻译页面已失效";
+
+/// 必应的两个站点。翻译页先开 `home`，最后落在哪个，译文就向哪个要
+struct BingSites<'a> {
+    home: &'a str,
+    china: &'a str,
+}
+
+const BING_SITES: BingSites = BingSites { home: "https://www.bing.com", china: "https://cn.bing.com" };
+
+/// 翻译页上取下来的东西
+#[derive(Clone)]
+struct BingPage {
+    /// 页面最后落在哪个站点。国内直连和走代理不一样，中途开关代理也会变
+    origin: String,
     ig: String,
     iid: String,
     key: String,
@@ -74,7 +106,9 @@ struct BingToken {
     ttl: Duration,
 }
 
-static BING: Mutex<Option<BingToken>> = Mutex::new(None);
+type BingCache = Mutex<Option<BingPage>>;
+
+static BING: BingCache = Mutex::new(None);
 
 fn bing_lang(code: &str) -> &str {
     match code {
@@ -90,21 +124,27 @@ fn between<'a>(html: &'a str, start: &str, end: &str) -> Option<&'a str> {
     Some(&html[i..j])
 }
 
-async fn bing_token(
-    client: &reqwest::Client,
-    force: bool,
-) -> AppResult<(String, String, String, String)> {
+async fn bing_page(client: &reqwest::Client, sites: &BingSites<'_>, cache: &BingCache, force: bool) -> AppResult<BingPage> {
     if !force {
-        if let Some(t) = BING.lock().as_ref() {
-            if t.fetched.elapsed() < t.ttl {
-                return Ok((t.ig.clone(), t.iid.clone(), t.key.clone(), t.token.clone()));
-            }
+        if let Some(page) = cache.lock().as_ref().filter(|p| p.fetched.elapsed() < p.ttl) {
+            return Ok(page.clone());
         }
     }
-    let html = free_ok(client.get("https://www.bing.com/translator").send().await?)?
-        .text()
+    let resp = client
+        .get(format!("{}/translator", sites.home))
+        .header(reqwest::header::USER_AGENT, BING_AGENT)
+        .send()
         .await?;
+    let resp = free_ok(resp)?;
     let bad = || AppError::Network("必应翻译页面格式已变化".into());
+    let url = resp.url().clone();
+    let origin = url.origin().ascii_serialization();
+    // 只认必应自己的站点：酒店 Wi-Fi 的登录页之类会把请求带到别处，原文不能往那儿发
+    let bing = url.scheme() == "https" && url.host_str().is_some_and(|h| h.ends_with(".bing.com"));
+    if !bing && origin != sites.home && origin != sites.china {
+        return Err(bad());
+    }
+    let html = resp.text().await?;
     let ig = between(&html, "IG:\"", "\"").ok_or_else(bad)?.to_string();
     let iid = between(&html, "data-iid=\"", "\"")
         .unwrap_or("translator.5028")
@@ -122,44 +162,172 @@ async fn bing_token(
         .next()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(3_600_000);
-    *BING.lock() = Some(BingToken {
-        ig: ig.clone(),
-        iid: iid.clone(),
-        key: key.clone(),
-        token: token.clone(),
+    let page = BingPage {
+        origin,
+        ig,
+        iid,
+        key,
+        token,
         fetched: Instant::now(),
         // 提前 5 分钟换新
         ttl: Duration::from_millis(ttl_ms.saturating_sub(300_000)),
-    });
-    Ok((ig, iid, key, token))
+    };
+    *cache.lock() = Some(page.clone());
+    Ok(page)
 }
 
 pub async fn bing(ctx: &Ctx<'_>) -> AppResult<Output> {
-    for attempt in 0..2 {
-        let (ig, iid, key, token) = bing_token(ctx.client, attempt > 0).await?;
-        let resp = ctx
-            .client
-            .post(format!(
-                "https://www.bing.com/ttranslatev3?isVertical=1&IG={ig}&IID={iid}"
-            ))
-            .form(&[
-                ("fromLang", ctx.from.map(bing_lang).unwrap_or("auto-detect")),
-                ("to", bing_lang(ctx.to)),
-                ("text", ctx.text),
-                ("token", token.as_str()),
-                ("key", key.as_str()),
-            ])
-            .send()
-            .await?;
-        // HTTP 拒绝、限流、格式不对都直接报告。以前无条件重发，请求翻倍，最终还常被总超时掩盖。
-        let body: Value = free_ok(resp)?.json().await?;
-        match bing_output(&body)? {
-            Some(output) => return Ok(output),
-            None if attempt == 0 => continue,
-            None => return Err(AppError::Network("必应翻译页面已失效".into())),
+    bing_at(ctx, &BING_SITES, &BING).await
+}
+
+async fn bing_at(ctx: &Ctx<'_>, sites: &BingSites<'_>, cache: &BingCache) -> AppResult<Output> {
+    if ctx.text.encode_utf16().count() > BING_MAX {
+        return Err(free_status(413));
+    }
+    let parts = split_long(ctx.text, BING_PART);
+    // 令牌不认了、页面换了站点：重新取一次页面再发。只重来这一次，别的拒绝、限流都直接报告 ——
+    // 以前不管什么错都重发，请求翻倍，最终还常被总超时掩盖
+    for fresh in [false, true] {
+        let page = bing_page(ctx.client, sites, cache, fresh).await?;
+        if let Some(output) = bing_parts(ctx, sites, &page, &parts).await? {
+            return Ok(output);
         }
     }
-    Err(AppError::Network("必应翻译不可用".into()))
+    Err(AppError::Network(BING_STALE.into()))
+}
+
+/// 各段一起发（最多同时 `BING_AT_ONCE` 段），按原来的顺序接回去。None = 要重新取页面
+async fn bing_parts(ctx: &Ctx<'_>, sites: &BingSites<'_>, page: &BingPage, parts: &[Part<'_>]) -> AppResult<Option<Output>> {
+    let mut requests = Vec::with_capacity(parts.len());
+    for part in parts {
+        requests.push(bing_post(ctx, sites, page, part.text));
+    }
+    let mut replies = futures_util::stream::iter(requests).buffered(BING_AT_ONCE);
+    let mut whole = Output { text: String::new(), detected: None };
+    for part in parts {
+        let Some(reply) = replies.next().await else { break };
+        let Some(reply) = reply? else { return Ok(None) };
+        if parts.len() == 1 {
+            return Ok(Some(reply));
+        }
+        whole.text.push_str(reply.text.trim());
+        whole.text.push_str(match part.then {
+            Joint::As(gap) => gap,
+            // 中文、日文、泰文的句子之间不空格
+            Joint::Sentence if matches!(ctx.to, "zh" | "zh-TW" | "ja" | "th") => "",
+            Joint::Sentence => " ",
+        });
+        whole.detected = whole.detected.or(reply.detected);
+    }
+    Ok(Some(whole))
+}
+
+/// 提交一段。None = 令牌过期或者页面换了站点，要重新取页面
+async fn bing_post(ctx: &Ctx<'_>, sites: &BingSites<'_>, page: &BingPage, text: &str) -> AppResult<Option<Output>> {
+    // cn 站会把表单多解码一遍：加号没了，%41 变成 A（C++ 译成 C）。先替它多编码一层
+    let text = if page.origin == sites.china {
+        text.replace('%', "%25").replace('+', "%2B")
+    } else {
+        text.to_string()
+    };
+    let resp = ctx
+        .client
+        .post(format!("{}/ttranslatev3?isVertical=1&IG={}&IID={}", page.origin, page.ig, page.iid))
+        .header(reqwest::header::USER_AGENT, BING_AGENT)
+        .form(&[
+            ("fromLang", ctx.from.map(bing_lang).unwrap_or("auto-detect")),
+            ("to", bing_lang(ctx.to)),
+            ("text", text.as_str()),
+            ("token", page.token.as_str()),
+            ("key", page.key.as_str()),
+        ])
+        .send()
+        .await?;
+    // 必应的 401 不是要登录：它自己的页面脚本把这个记成「超出翻译次数」
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(AppError::Network(BING_USED_UP.into()));
+    }
+    let resp = free_ok(resp)?;
+    // 取页面之后开关过代理，这个站点就不收了，把我们弹到另一个站点，拿回来的不是译文
+    if resp.url().origin().ascii_serialization() != page.origin {
+        return Ok(None);
+    }
+    match serde_json::from_str(&resp.text().await?) {
+        Ok(body) => bing_output(&body),
+        Err(_) => Ok(None),
+    }
+}
+
+/// 切下来的一段，和它后面接什么
+#[derive(Debug, PartialEq)]
+struct Part<'a> {
+    text: &'a str,
+    then: Joint<'a>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Joint<'a> {
+    /// 原样接上：换行、空行、下一行的缩进。截图翻译按行放回原位，一行都不能多、不能少
+    As(&'a str),
+    /// 同一行里两句话的交界
+    Sentence,
+}
+
+/// 把长的原文切成每段不超过 `limit`（按 UTF-16 数，必应就是这么数的）。
+/// 先找换行，再找句末，再找逗号和空格，都没有才硬切；怎么切都不会切开一个字、一个表情的代码。
+/// `%` 和 `+` 按三个算：向 cn 站提交时要多编码一层
+fn split_long(text: &str, limit: usize) -> Vec<Part<'_>> {
+    let mut parts = Vec::new();
+    // 每次都从有字的地方开头（原文进来之前也去过头尾的空白），切出来的就不会是空的
+    let mut rest = text.trim_start();
+    loop {
+        let mut used = 0;
+        let fits = rest.char_indices().find(|(_, c)| {
+            used += if matches!(c, '%' | '+') { 3 } else { c.len_utf16() };
+            used > limit
+        });
+        let Some((end, over)) = fits else {
+            parts.push(Part { text: rest, then: Joint::As("") });
+            return parts;
+        };
+        // 超出去的那个字正好是换行：这一行刚好装满
+        let line = if over == '\n' { Some(end) } else { rest[..end].rfind('\n') };
+        let cut = line.or_else(|| sentence_end(rest, end)).or_else(|| soft_break(&rest[..end]));
+        let at = cut.unwrap_or(end);
+        let head = rest[..at].trim_end();
+        let tail = rest[at..].trim_start();
+        let gap = &rest[head.len()..rest.len() - tail.len()];
+        let then = if gap.contains('\n') || cut.is_none() { Joint::As(gap) } else { Joint::Sentence };
+        parts.push(Part { text: head, then });
+        if tail.is_empty() {
+            return parts;
+        }
+        rest = tail;
+    }
+}
+
+/// `text[..end]` 里最后一句话完在哪
+fn sentence_end(text: &str, end: usize) -> Option<usize> {
+    let mut found = None;
+    let mut chars = text[..end].char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let after = at + c.len_utf8();
+        match c {
+            '。' | '！' | '？' | '；' | '…' => found = Some(after),
+            // 西文的句号后面要空一格才算，不然会切开 3.14、网址
+            '.' | '!' | '?' | ';' if text[after..].starts_with(char::is_whitespace) => found = Some(after),
+            // 引号、括号跟着前面那句走
+            '”' | '’' | '」' | '』' | '）' | '"' | ')' if found == Some(at) => found = Some(after),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// 最后一个逗号、顿号后面，或者空格那里
+fn soft_break(text: &str) -> Option<usize> {
+    let (at, c) = text.char_indices().rfind(|(_, c)| matches!(c, '，' | '、' | '：' | ',') || c.is_whitespace())?;
+    Some(at + c.len_utf8())
 }
 
 /// 必应有时把错误写在成功响应里。仅 205 代表需要重新加载页面。
@@ -170,6 +338,7 @@ fn bing_output(body: &Value) -> AppResult<Option<Output>> {
     {
         match status {
             205 => return Ok(None),
+            401 => return Err(AppError::Network(BING_USED_UP.into())),
             400..=599 => return Err(free_status(status as u16)),
             _ => {}
         }
@@ -448,20 +617,25 @@ fn google_lang(code: &str) -> &str {
 // 这个接口同一出口仍正常。它不行再退回 gtx。
 
 pub async fn google(ctx: &Ctx<'_>) -> AppResult<Output> {
-    match google_dict(ctx).await {
+    google_at(ctx, "https://clients5.google.com", "https://translate.googleapis.com").await
+}
+
+/// 前一个被限流也要试后一个：两边各算各的次数，常常一个不行另一个还能用
+async fn google_at(ctx: &Ctx<'_>, dict: &str, gtx: &str) -> AppResult<Output> {
+    match google_dict(ctx, dict).await {
         Ok(out) if !out.text.trim().is_empty() => Ok(out),
-        Ok(_) => google_gtx(ctx).await,
-        Err(err @ AppError::Api { status: 401 | 403 | 429, .. }) => Err(err),
-        Err(err) => {
-            tracing::debug!("谷歌 clients5 接口失败，改用 gtx：{err}");
-            google_gtx(ctx).await
+        Ok(_) => google_gtx(ctx, gtx).await,
+        Err(first) => {
+            tracing::debug!("谷歌 clients5 接口失败，改用 gtx：{first}");
+            // 两个都不行，说头一个的原因：后一个本来就常年限流，它的状态码说明不了什么
+            google_gtx(ctx, gtx).await.map_err(|_| first)
         }
     }
 }
 
-async fn google_dict(ctx: &Ctx<'_>) -> AppResult<Output> {
+async fn google_dict(ctx: &Ctx<'_>, base: &str) -> AppResult<Output> {
     let url = format!(
-        "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={}&tl={}",
+        "{base}/translate_a/t?client=dict-chrome-ex&sl={}&tl={}",
         ctx.from.map(google_lang).unwrap_or("auto"),
         google_lang(ctx.to)
     );
@@ -483,9 +657,9 @@ async fn google_dict(ctx: &Ctx<'_>) -> AppResult<Output> {
     })
 }
 
-async fn google_gtx(ctx: &Ctx<'_>) -> AppResult<Output> {
+async fn google_gtx(ctx: &Ctx<'_>, base: &str) -> AppResult<Output> {
     let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl={}&tl={}",
+        "{base}/translate_a/single?client=gtx&dt=t&sl={}&tl={}",
         ctx.from.map(google_lang).unwrap_or("auto"),
         google_lang(ctx.to)
     );
@@ -645,6 +819,201 @@ pub(super) fn normalize_detected(code: &str) -> String {
 mod tests {
     use super::*;
 
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::{IntoResponse, Response};
+
+    /// 照着真的必应做的假服务器：同一个端口，127.0.0.1 当 www，localhost 当 cn。译文就是原文
+    #[derive(Default)]
+    struct FakeBing {
+        port: AtomicU16,
+        /// 国内直连：www 的什么请求都弹到 cn
+        china: AtomicBool,
+        /// 令牌过期
+        expired: AtomicBool,
+        pages: AtomicUsize,
+        posts: AtomicUsize,
+        running: AtomicUsize,
+        most: AtomicUsize,
+        agents: Mutex<Vec<String>>,
+        longest: AtomicUsize,
+    }
+
+    async fn fake_bing(State(site): State<Arc<FakeBing>>, headers: HeaderMap, uri: axum::http::Uri, body: Bytes) -> Response {
+        let get = |name| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        site.agents.lock().push(get("user-agent"));
+        if get("user-agent").contains("Edg/") {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let port = site.port.load(SeqCst);
+        let on_china = get("host").starts_with("localhost");
+        if site.china.load(SeqCst) && !on_china {
+            return (StatusCode::FOUND, [(header::LOCATION, format!("http://localhost:{port}{uri}"))]).into_response();
+        }
+        if uri.path() == "/translator" {
+            site.pages.fetch_add(1, SeqCst);
+            site.expired.store(false, SeqCst);
+            return r#"IG:"abc", data-iid="translator.1" params_AbusePreventionHelper = [17,"tok",3600000]"#.into_response();
+        }
+        // 弹过来的 POST 已经变成 GET：空的 200
+        if body.is_empty() {
+            return StatusCode::OK.into_response();
+        }
+        site.posts.fetch_add(1, SeqCst);
+        if site.expired.load(SeqCst) {
+            return r#"{"statusCode":205}"#.into_response();
+        }
+        let form = |bytes: &[u8]| url::form_urlencoded::parse(bytes).into_owned().find(|(k, _)| k == "text").unwrap().1;
+        let mut text = form(&body);
+        if on_china {
+            // 真的 cn 站就是这样：解码两遍
+            text = form(format!("text={text}").as_bytes());
+        }
+        let units = text.encode_utf16().count();
+        if units > 1000 {
+            return r#"{"statusCode":400}"#.into_response();
+        }
+        site.longest.fetch_max(units, SeqCst);
+        site.most.fetch_max(site.running.fetch_add(1, SeqCst) + 1, SeqCst);
+        // 后面的段先回来，顺序也不能乱
+        tokio::time::sleep(Duration::from_millis(60_u64.saturating_sub(site.posts.load(SeqCst) as u64 * 10))).await;
+        site.running.fetch_sub(1, SeqCst);
+        json!([{"translations":[{"text":text}],"detectedLanguage":{"language":"en"}}]).to_string().into_response()
+    }
+
+    fn ask<'a>(client: &'a reqwest::Client, text: &'a str) -> Ctx<'a> {
+        Ctx { client, text, from: None, to: "en" }
+    }
+
+    async fn serve_bing() -> (Arc<FakeBing>, reqwest::Client, String, String) {
+        let site = Arc::new(FakeBing::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        site.port.store(port, SeqCst);
+        let app = axum::Router::new().fallback(fake_bing).with_state(site.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        // 和应用里一样，带着全局那个冒充 Edge 的名字：必应的请求要自己换掉它
+        let client = reqwest::Client::builder().no_proxy().user_agent(crate::net::USER_AGENT).build().unwrap();
+        (site, client, format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"))
+    }
+
+    #[tokio::test]
+    async fn bing_gives_its_own_name_and_renews_an_expired_page_once() {
+        let (site, client, home, china) = serve_bing().await;
+        let (sites, cache) = (BingSites { home: &home, china: &china }, BingCache::default());
+        // www 站的加号、百分号原样到
+        assert_eq!(bing_at(&ask(&client, "C++ 100% %41 &="), &sites, &cache).await.unwrap().text, "C++ 100% %41 &=");
+        assert_eq!(bing_at(&ask(&client, "again"), &sites, &cache).await.unwrap().detected.as_deref(), Some("en"));
+        assert_eq!((site.pages.load(SeqCst), site.posts.load(SeqCst)), (1, 2));
+        site.expired.store(true, SeqCst);
+        assert_eq!(bing_at(&ask(&client, "later"), &sites, &cache).await.unwrap().text, "later");
+        assert_eq!((site.pages.load(SeqCst), site.posts.load(SeqCst)), (2, 4));
+        assert!(site.agents.lock().iter().all(|a| a.starts_with("DATO-OCR/")), "{:?}", site.agents.lock());
+    }
+
+    #[tokio::test]
+    async fn bing_asks_the_site_its_page_came_from() {
+        let (site, client, home, china) = serve_bing().await;
+        let (sites, cache) = (BingSites { home: &home, china: &china }, BingCache::default());
+        assert_eq!(bing_at(&ask(&client, "before"), &sites, &cache).await.unwrap().text, "before");
+        assert_eq!(cache.lock().as_ref().unwrap().origin, home);
+        // 关掉代理：www 开始把人弹到 cn，手上的页面作废，换成 cn 的；加号、百分号、表情都不走样
+        site.china.store(true, SeqCst);
+        let tricky = "I love C++ and 1+1=2, value %41, 100% 😀";
+        assert_eq!(bing_at(&ask(&client, tricky), &sites, &cache).await.unwrap().text, tricky);
+        assert_eq!(cache.lock().as_ref().unwrap().origin, china);
+        assert_eq!(site.pages.load(SeqCst), 2);
+        // 被带到别人的网页上去了（公共 Wi-Fi 的登录页）：原文不发过去
+        let lost = BingSites { home: &home, china: "http://127.0.0.1:1" };
+        let posts = site.posts.load(SeqCst);
+        let err = bing_at(&ask(&client, "hello"), &lost, &BingCache::default()).await.err().unwrap();
+        assert!(matches!(err, AppError::Network(m) if m == "必应翻译页面格式已变化"));
+        assert_eq!(site.posts.load(SeqCst), posts);
+    }
+
+    #[tokio::test]
+    async fn bing_sends_long_texts_in_parts_and_keeps_every_line() {
+        let (site, client, home, china) = serve_bing().await;
+        let (sites, cache) = (BingSites { home: &home, china: &china }, BingCache::default());
+        let lines: Vec<String> = (1..=110).map(|i| format!("{}Line {i} is short and simple.{}", if i % 7 == 0 { "  " } else { "" }, if i % 10 == 0 { "\n" } else { "" })).collect();
+        let text = lines.join("\n");
+        let text = text.trim();
+        assert!((1500..BING_MAX).contains(&text.encode_utf16().count()));
+        assert_eq!(bing_at(&ask(&client, text), &sites, &cache).await.unwrap().text, text);
+        assert!(site.posts.load(SeqCst) >= 6);
+        assert!(site.longest.load(SeqCst) <= BING_PART);
+        assert_eq!(site.most.load(SeqCst), BING_AT_ONCE);
+        // 太长：一个请求都不发，直接说
+        let posts = site.posts.load(SeqCst);
+        let long = "字".repeat(BING_MAX + 1);
+        assert!(matches!(bing_at(&ask(&client, &long), &sites, &cache).await, Err(AppError::Api { status: 413, .. })));
+        assert_eq!(site.posts.load(SeqCst), posts);
+    }
+
+    #[test]
+    fn long_texts_split_at_natural_places() {
+        let back = |parts: &[Part<'_>]| -> String {
+            parts.iter().map(|p| format!("{}{}", p.text, match p.then { Joint::As(gap) => gap, Joint::Sentence => "" })).collect()
+        };
+        let text = |parts: &[Part<'_>]| parts.iter().map(|p| p.text.to_string()).collect::<Vec<_>>();
+        // 不长的原样一段
+        assert_eq!(split_long("第一行\n\n第二行", 500), [Part { text: "第一行\n\n第二行", then: Joint::As("") }]);
+        // 换行优先，空行和缩进跟着换行走；正好装满一行也切在换行上
+        let parts = split_long("aaaa. bb\n\n  cccc dd\r\neeeeeeee", 8);
+        assert_eq!(text(&parts), ["aaaa. bb", "cccc dd", "eeeeeeee"]);
+        assert_eq!((&parts[0].then, &parts[1].then), (&Joint::As("\n\n  "), &Joint::As("\r\n")));
+        // 句末：小数点、网址不算；引号跟着前一句
+        assert_eq!(text(&split_long("Pi is 3.14. Next one.", 15)), ["Pi is 3.14.", "Next one."]);
+        assert_eq!(text(&split_long("他说“好。”然后走了，再没回来", 8)), ["他说“好。”", "然后走了，", "再没回来"]);
+        // 一个能切的地方都没有：硬切，但不切开表情，也不多出空格
+        for (raw, limit) in [("😀".repeat(40), 7), ("字".repeat(40), 9), ("https://".to_string() + &"a%b".repeat(30), 11)] {
+            let parts = split_long(&raw, limit);
+            assert!(parts.len() > 3 && back(&parts) == raw);
+            assert!(parts.iter().all(|p| p.text.encode_utf16().count() <= limit));
+        }
+        // 加号、百分号按三个算：cn 站要多编码一层
+        assert_eq!(split_long("%%%%", 6).len(), 2);
+        // 行数怎么切都不变
+        let many = (0..300).map(|i| if i % 5 == 0 { String::new() } else { format!("第 {i} 行，内容不长。") }).collect::<Vec<_>>().join("\n");
+        for limit in [20, 33, 100, 500] {
+            assert_eq!(back(&split_long(&many, limit)), many.trim_start());
+        }
+    }
+
+    #[test]
+    fn bing_401_means_the_quota_is_gone() {
+        for body in [json!({"statusCode":401}), json!({"statusCode":"401"})] {
+            assert!(matches!(bing_output(&body), Err(AppError::Network(m)) if m == BING_USED_UP));
+        }
+    }
+
+    /// 谷歌头一个接口被限流、拒绝时还有第二个；两个都不行才报，报的是头一个的状态码
+    #[tokio::test]
+    async fn google_falls_back_when_the_first_endpoint_refuses() {
+        async fn reply(State(second): State<Arc<AtomicU16>>, uri: axum::http::Uri) -> Response {
+            if uri.path().ends_with("/t") {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let code = StatusCode::from_u16(second.load(SeqCst)).unwrap();
+            (code, json!([[["你好", "hello"]], null, "en"]).to_string()).into_response()
+        }
+        let second = Arc::new(AtomicU16::new(200));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(reply).with_state(second.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ctx = Ctx { client: &client, text: "hello", from: None, to: "zh" };
+        let out = google_at(&ctx, &base, &base).await.unwrap();
+        assert_eq!((out.text.as_str(), out.detected.as_deref()), ("你好", Some("en")));
+        second.store(429, SeqCst);
+        assert!(matches!(google_at(&ctx, &base, &base).await, Err(AppError::Api { status: 403, .. })));
+    }
+
     #[test]
     fn bing_reports_refusal_instead_of_retrying_every_error() {
         let translated = json!([{
@@ -684,7 +1053,8 @@ mod tests {
         }
     }
 
-    /// 只提交固定样例，不读本机设置、密钥或翻译记录。默认测试不联网。
+    /// 真的联网，把免费源挨个试一遍：`cargo test --lib --locked free_providers_live -- --ignored --nocapture`。
+    /// 只提交固定样例，不读本机设置、密钥或翻译记录。腾讯交互翻译的服务器早就连不上了，不算在里面。
     #[tokio::test]
     #[ignore]
     async fn free_providers_live() {
@@ -693,41 +1063,56 @@ mod tests {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        let ctx = Ctx {
-            client: &client,
-            text: "Hello, world.",
-            from: Some("en"),
-            to: "zh",
-        };
+        let cjk = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
+        let kana = |c: char| ('\u{3040}'..='\u{30ff}').contains(&c);
+        let numbered = |n: usize| (1..=n).map(|i| format!("Line {i} is short and simple.")).collect::<Vec<_>>().join("\n");
+        // 名字、原文、从哪种、到哪种、译文该有的样子（行数另外比）
+        type Check<'a> = &'a dyn Fn(&str) -> bool;
+        let zh: Check = &|t| t.chars().any(cjk);
+        let en: Check = &|t| t.chars().any(|c| c.is_ascii_alphabetic()) && !t.chars().any(cjk);
+        let ja: Check = &|t| t.chars().any(kana);
+        // 有道会把 C++ 写成小写，那是它的译法；这里看的是加号、百分号、表情有没有在路上丢
+        let marks: Check = &|t| ["c++", "%41", "100%", "😀"].iter().all(|m| t.to_lowercase().contains(m));
+        let cases: [(&str, String, Option<&str>, &str, Check); 10] = [
+            ("英译中", "Hello, world.".into(), Some("en"), "zh", zh),
+            ("中译英", "今天天气不错".into(), Some("zh"), "en", en),
+            ("日译中", "今日は良い天気ですね。".into(), Some("ja"), "zh", zh),
+            ("中译日", "今天天气不错，我们去散步吧。".into(), Some("zh"), "ja", ja),
+            ("英译日", "Good morning, everyone.".into(), None, "ja", ja),
+            ("日译英", "今日は良い天気ですね。".into(), None, "en", en),
+            ("多行", "Hello world\n\nGood morning\nHow are you?".into(), None, "zh", zh),
+            ("特殊字符", "I love C++ and 1+1=2, value %41, 100% sure 😀".into(), None, "zh", marks),
+            ("一千多字", numbered(40), None, "zh", zh),
+            ("四千多字", numbered(150), None, "zh", zh),
+        ];
         let mut failed = vec![];
-        for name in ["bing", "youdao", "google", "transmart"] {
-            let start = Instant::now();
-            let request = async {
-                match name {
+        for name in ["bing", "youdao", "google"] {
+            for (case, text, from, to, right) in &cases {
+                let ctx = Ctx { client: &client, text, from: *from, to };
+                let start = Instant::now();
+                let result = match name {
                     "bing" => bing(&ctx).await,
                     "youdao" => youdao(&ctx).await,
-                    "google" => google(&ctx).await,
-                    "transmart" => transmart(&ctx, "en").await,
-                    _ => unreachable!(),
+                    _ => google(&ctx).await,
+                };
+                let elapsed = start.elapsed();
+                let lines = |t: &str| t.trim().split('\n').count();
+                let verdict = match result {
+                    Ok(out) if !right(&out.text) => format!("译得不对：{:?}", out.text.chars().take(60).collect::<String>()),
+                    Ok(out) if lines(&out.text) != lines(text) => format!("行数不对：{} 变成 {}", lines(text), lines(&out.text)),
+                    Ok(_) => "ok".into(),
+                    Err(err) => err.for_log(),
+                };
+                println!("{name} {case}（{} 字）{elapsed:?} {verdict}", text.encode_utf16().count());
+                if verdict != "ok" {
+                    failed.push(format!("{name} {case}"));
                 }
-            };
-            let result = tokio::time::timeout(Duration::from_secs(12), request).await;
-            let elapsed = start.elapsed();
-            match result {
-                Ok(Ok(out)) if out.text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) => {
-                    println!("{name} {elapsed:?} ok");
-                }
-                other => {
-                    failed.push(name);
-                    let reason = match other {
-                        Ok(Ok(_)) => "no Chinese translation".to_string(),
-                        Ok(Err(err)) => err.for_log(),
-                        Err(_) => "timeout".to_string(),
-                    };
-                    println!("{name} {elapsed:?} {reason}");
-                }
+                tokio::time::sleep(Duration::from_millis(1300)).await;
             }
         }
+        let long = "字".repeat(BING_MAX + 1);
+        let too_long = bing(&Ctx { client: &client, text: &long, from: None, to: "en" }).await;
+        assert!(matches!(too_long, Err(AppError::Api { status: 413, .. })));
         assert!(failed.is_empty(), "{failed:?}");
     }
 

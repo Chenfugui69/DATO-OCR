@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify};
 
 use crate::error::{AppError, AppResult};
+use crate::net;
 use crate::storage::now_ms;
 use crate::sync::crypto::{self, KdfParams, SecretKey};
 use crate::sync::record::SyncRecord;
@@ -218,12 +219,7 @@ impl Dav {
         // 整个请求默认 90 秒就算超时；大图片（最大 50 MB）在慢的上行网络上传不完，每次都超时、每次都重传。
         // 按大小多给时间：每 50 KB 多 1 秒
         let timeout = Duration::from_secs(90 + body.len() as u64 / 50_000);
-        let res = self
-            .req(Method::PUT, path)
-            .timeout(timeout)
-            .body(body)
-            .send()
-            .await?;
+        let res = net::send(self.req(Method::PUT, path).timeout(timeout), body).await?;
         Ok(res.status())
     }
 
@@ -549,7 +545,8 @@ pub struct WebdavStatus {
 }
 
 /// 收到的记录交给应用：`live` = 这是刚复制的，可以直接放进剪贴板。
-pub type OnRecord = Arc<dyn Fn(SyncRecord, bool) + Send + Sync>;
+/// 返回 false = 这次没收（正好切到离线了）：不能记成处理过，不然联网以后再也收不到
+pub type OnRecord = Arc<dyn Fn(SyncRecord, bool) -> bool + Send + Sync>;
 /// 已处理文件名的读写（存在数据库 kv 里，重启后不重复处理）
 pub type SeenStore = Arc<dyn Fn(Option<&HashSet<String>>) -> Option<HashSet<String>> + Send + Sync>;
 
@@ -732,6 +729,10 @@ impl Worker {
         let known = p.seen.clone().unwrap_or_default();
         let plan = plan(&names, &known, &self.config.my_id, now, first);
         let mut next: HashSet<String> = known;
+        if first {
+            // 新设备只收最近几条，别的一开始就算处理过：不然下一轮不算「第一次」了，会把一周的历史全倒进来
+            next.extend(names.iter().filter(|n| !plan.fetch.contains(n)).cloned());
+        }
         let last = plan.fetch.last().cloned();
         let mut fetch_err = None;
         for name in &plan.fetch {
@@ -754,7 +755,6 @@ impl Worker {
                     continue;
                 }
             };
-            next.insert(name.clone());
             p.fetch_fail.remove(name);
             let record = match crypto::open(&self.config.key, &bytes, AAD_RECORD)
                 .and_then(|b| SyncRecord::decode(&b))
@@ -762,13 +762,31 @@ impl Worker {
                 Ok(r) => r,
                 Err(err) => {
                     tracing::warn!(name, "网盘上的记录解不开：{err}");
+                    next.insert(name.clone());
                     continue;
                 }
             };
             let live =
                 !first && Some(name) == last.as_ref() && (now - record.sent_at).abs() <= FRESH_MS;
-            let cb = self.on_record.clone();
-            let _ = tokio::task::spawn_blocking(move || cb(record, live)).await;
+            let mut done = next.clone();
+            done.insert(name.clone());
+            let (cb, store) = (self.on_record.clone(), self.seen_store.clone());
+            // 收一条记一条，和收放在同一步里做：这一轮随时可能因为离线、退出被掐断，等到最后才记的话，
+            // 收过的下次又收一遍，旧记录跳到历史最前面
+            let taken = tokio::task::spawn_blocking(move || {
+                let taken = cb(record, live);
+                if taken {
+                    store(Some(&done));
+                }
+                taken
+            })
+            .await;
+            // 处理到一半崩了的也算处理过：留着的话每一轮都要崩一次
+            if !taken.unwrap_or(true) {
+                return Ok(());
+            }
+            next.insert(name.clone());
+            p.seen = Some(next.clone());
         }
         for name in &plan.delete {
             if let Err(err) = self.dav.delete(&format!("items/{name}")).await {
@@ -811,7 +829,10 @@ impl Worker {
             match sent {
                 // 发出去了
                 Ok(None) => {
-                    p.seen.get_or_insert_with(HashSet::new).insert(name);
+                    // 还没同步过的不记：记了就不算第一次同步，网盘上一周的历史会全倒进来。自己发的本来就不会再下
+                    if let Some(seen) = &mut p.seen {
+                        seen.insert(name);
+                    }
                     p.send_fail = None;
                     self.pop_front(&record.id);
                 }

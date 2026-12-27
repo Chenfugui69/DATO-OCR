@@ -38,7 +38,12 @@ pub enum AppError {
     /// 还没发请求就做不下去、要用户去设置里处理的：没有可用的 AI 模型、读不到密钥、本机的命令行工具没装或没登录
     #[error("{0}")]
     Setup(String),
+    /// 开着完全离线模式：没有发请求，或者正在传的被断开了。单独一类，用户自己停下来的不能记成一次失败
+    #[error("{0}")]
+    Offline(&'static str),
 }
+
+const NO_SPACE: &str = "磁盘空间不够";
 
 fn api_status(status: &u16) -> String {
     match status {
@@ -64,6 +69,17 @@ impl AppError {
         Self::Setup(text.into())
     }
 
+    /// 盘写满了，或者剩下的写不下
+    pub fn no_space() -> Self {
+        Self::msg(NO_SPACE)
+    }
+
+    /// 只有 macOS 的导出要问：它失败了会换个办法再写一遍
+    #[cfg(target_os = "macos")]
+    pub fn is_no_space(&self) -> bool {
+        matches!(self, Self::Msg(text) if text == NO_SPACE)
+    }
+
     /// 写日志用：不带服务给的原文。有的服务会把密钥的一截、用户发过去的内容原样写在报错里，
     /// 那些只给用户在界面上看，不能进日志
     pub fn for_log(&self) -> String {
@@ -85,6 +101,7 @@ impl AppError {
             Self::Network(_) => "network",
             Self::NotFound(_) => "not_found",
             Self::Setup(_) => "setup",
+            Self::Offline(_) => "offline",
             Self::Api { status, .. } => match status {
                 401 | 403 => "auth",
                 404 => "not_found",
@@ -104,10 +121,11 @@ impl From<xcap::XCapError> for AppError {
 
 impl From<reqwest::Error> for AppError {
     fn from(err: reqwest::Error) -> Self {
-        if err.is_timeout() {
-            Self::Network("请求超时".into())
-        } else if err.is_connect() {
+        // 先看是不是还没连上：连的时候等到头，两个判断都是真的，先问超时的话会把「连不上」说成「服务慢」
+        if err.is_connect() {
             Self::Network("无法连接服务器".into())
+        } else if err.is_timeout() {
+            Self::Network("请求超时".into())
         } else {
             // 不带地址：有的接口把密钥、要翻译的原文放在查询参数里，错误信息会进日志和界面
             Self::Network(err.without_url().to_string())
@@ -174,5 +192,28 @@ mod tests {
             "密钥无效或没有权限（401）"
         );
         assert_eq!(AppError::msg("识字超时").for_log(), "识字超时");
+    }
+
+    /// 连的时候等到头算「连不上」，连上了只是不回才算「超时」：这两种要用户去查的东西不一样
+    #[tokio::test]
+    async fn a_timeout_while_connecting_is_not_a_slow_server() {
+        use std::time::Duration;
+        // 只占着端口、什么都不回：https 停在握手上（还算在连），http 停在等回应上
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(300))
+            .timeout(Duration::from_millis(600))
+            .build()
+            .unwrap();
+        let get = |scheme: &str| client.get(format!("{scheme}://127.0.0.1:{port}/")).send();
+        let why = |err: reqwest::Error| match AppError::from(err) {
+            AppError::Network(text) => text,
+            other => other.to_string(),
+        };
+        assert_eq!(why(get("https").await.unwrap_err()), "无法连接服务器");
+        assert_eq!(why(get("http").await.unwrap_err()), "请求超时");
+        assert_eq!(AppError::Offline("离线").code(), "offline");
     }
 }

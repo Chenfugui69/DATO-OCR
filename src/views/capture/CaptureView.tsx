@@ -17,7 +17,7 @@ import { broadcast, on } from '@/lib/events';
 import { glassOf } from './toolbarGlass';
 import { formatColor, readableOn } from '@/lib/format';
 import { CONTENT_INTERVAL, useElementSize, useThrottled } from '@/lib/hooks';
-import { capture, gif, redact as redactIpc, reportError, system } from '@/lib/ipc';
+import { capture, gif, redact as redactIpc, reportError, system, translate } from '@/lib/ipc';
 import { useSettings, useSettingsStore } from '@/lib/settings';
 import { accelLabel, isMac, shotUrl, windowLabel } from '@/lib/platform';
 import { createStepper, wheelPx } from '@/lib/wheel';
@@ -67,12 +67,13 @@ import { CodeBadges, CodeResults } from './CodeResults';
 import { recordGlitch } from './glitch';
 import { candidatesAt, ElementCache, rectKey, tableMagnet, thresholds, withTable, type ElementLevel, type UiElement } from './elements';
 import { aiTableLayout, FormulasInPlace, mergeAiTable, TablesInPlace } from './InPlaceResult';
-import { activate, activeFrame, addFrame, frameAt, inFrames, MAX_FRAMES, MIN_FRAME, pushStep, readAreas, removeFrame, startMulti, thinOutline, undoesFrames, unionOf, withActive, type MultiFrames } from './multiFrames';
+import { activate, activeFrame, addFrame, doneAction, frameAt, inFrames, MAX_FRAMES, MIN_FRAME, pushStep, readAreas, removeFrame, startMulti, thinOutline, undoesFrames, unionOf, withActive, type MultiFrames } from './multiFrames';
 import { CollageBar, MultiMask } from './CollageUI';
 import { cameraForRecord, recordKey, rightClickAction } from './recordGuard';
 import { EffectsPreview, LiveCapturable, LiveDrawRegion } from './RecordPreview';
 import { CameraFrame, Countdown, KeyHud, MoveHandle, PrepEdges, RecordHints, RecordToolbar, recordWrites, resetRegions, sendGlyphs, setRegion } from './RecordUI';
 import { rememberSelection, SelectionPanel } from './SelectionPanel';
+import { switchedProvider } from './switchedProvider';
 import { saveTemplate } from '@/views/annotate/templates';
 import { GifUI } from './GifUI';
 import { LongshotUI } from './LongshotUI';
@@ -469,7 +470,7 @@ async function loadPixels(sessionId: number, imageId: string) {
     engine.setBackdrop({ pixels, bitmap });
     set({ bitmapReady: true });
     if (get().session?.settings.toolbarStyle === 'frosted') {
-      const url = await glassOf(bmp);
+      const url = await glassOf(bmp, scale());
       if (get().session?.sessionId === sessionId) set({ glass: url });
       else URL.revokeObjectURL(url);
     }
@@ -710,10 +711,6 @@ function clearSelection() {
   if (s) void broadcast('capture-active-monitor', { sessionId: s.sessionId, monitorId: null });
 }
 
-function intentAction(intent: CaptureIntent): FinishAction {
-  return intent === 'normal' ? 'copy' : intent;
-}
-
 async function finish(action: FinishAction | 'cancel'): Promise<boolean> {
   const { session, selection, shape, busy, multi } = get();
   if (!session) return false;
@@ -766,7 +763,7 @@ function onAction(id: ActionId) {
   if (!s) return;
   if (id === 'done') {
     const multi = get().multi;
-    void finish(multi && multi.frames.length > 1 ? 'arrange' : s.intent === 'translate' ? 'copy' : intentAction(s.intent));
+    void finish(doneAction(s.intent, multi?.frames.length ?? 1));
   }
   else if (id === 'translate') void translateInPlace();
   else if (id === 'qr') void scanCodes();
@@ -784,7 +781,7 @@ const imageInUse = (s: ReturnType<typeof get>) => s.busy || s.translating || s.s
  * 自动打码（「马赛克」的二级菜单里）：识选区里的字，手机号、邮箱、身份证号这些原地盖上打码块（和框选的是同一种标注，
  * 能单独删、拖、改，整批算一步撤销）。正在识的时候再点一下取消
  */
-async function autoRedact(kinds: readonly string[], chat?: () => ChatLayout) {
+async function autoRedact(kinds: readonly string[], chat?: () => Promise<ChatLayout>) {
   const { session, selection, multi } = get();
   if (!session || !selection || imageInUse(get())) return;
   const sel = multi ? unionOf(multi.frames) : { ...selection };
@@ -1155,6 +1152,7 @@ async function translateInPlace() {
     return now.session?.sessionId !== session.sessionId || !!now.multi || now.recordPrep || now.phase !== 'editing';
   };
   try {
+    const wanted = useSettingsStore.getState().settings?.translate.regionProvider;
     // 打过码的地方不识、不送去翻译：不然号码会跟着译文重新写出来，位置一变，盖在上面的码也遮不住
     const request = { sessionId: session.sessionId, monitorId: MONITOR_ID, rect: selection, masks: engine.maskedAreas(selection) };
     const r = await capture.translateRegion(request, (rows) => {
@@ -1174,6 +1172,7 @@ async function translateInPlace() {
     // 原图对照默认开着，用户在翻译条上关掉过就按记住的来
     const compare = useSettingsStore.getState().settings?.translate.regionCompare !== false;
     set({ showOriginal: false, compare, moveLabels: false, translatedBlocks: r.blocks, translatedText: r.blocks.map((b) => b.text).join('\n') });
+    if (switchedProvider(wanted, r.provider, [])) void saySwitched(wanted, r.provider);
   } catch (err) {
     if (!moot()) notify.error(err);
   } finally {
@@ -1181,6 +1180,13 @@ async function translateInPlace() {
     const cur = get().trLoading;
     set({ translating: false, trLoading: cur ? { ...cur, done: true } : null });
   }
+}
+
+/** 指定的翻译源没翻出来、后端换了别的：提示一句换成了谁。名字问不到就用编号，这句不能省 */
+async function saySwitched(wanted: string | undefined, used: string) {
+  const by = switchedProvider(wanted, used, await translate.providers().catch(() => []));
+  if (!by) return;
+  notify.info(by.wanted ? i18n.t('capture.providerSwitched', { wanted: by.wanted, used: by.used }) : i18n.t('capture.providerReplaced', { used: by.used }));
 }
 
 /** 把鼠标下的颜色贴到屏幕上（一张小卡片，能看 HEX / RGB / HSL、复制），截图随之结束 */
@@ -1570,7 +1576,7 @@ function onDoubleClick(e: React.MouseEvent) {
     return;
   }
   // 拼图时要用回车或「完成」：轮着点几个框很容易点成双击，一下就完成了
-  if (!st.tool && !hit && !st.multi && contains(st.selection, toPx(e))) void finish(st.session.intent === 'translate' ? 'copy' : intentAction(st.session.intent));
+  if (!st.tool && !hit && !st.multi && contains(st.selection, toPx(e))) void finish(doneAction(st.session.intent, 1));
 }
 
 function onContextMenu(e: React.MouseEvent) {
@@ -2865,7 +2871,7 @@ export default function CaptureView() {
 
   return (
     <div
-      className={clsx('cap-root', (cfg?.toolbarStyle ?? 'flat') === 'flat' && 'an-flat')}
+      className="cap-root"
       // 自动化测试读预选框用（几何，物理像素）
       data-hover={(phase === 'detect' || phase === 'pressing') && hover ? `${hover.x},${hover.y},${hover.width},${hover.height}` : undefined}
       data-phase={phase}

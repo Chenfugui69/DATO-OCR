@@ -50,7 +50,7 @@ export function RedactGroup({ settings, set }: SettingsPageProps) {
         </Button>
       }
     >
-      <Row title={t('settings.redact.level')} desc={t('settings.redact.default', { level: t(`settings.redact.${c.redactLevel}`) })}>
+      <Row title={t('settings.redact.level')} desc={t('settings.redact.default', { level: t(`settings.redact.${c.redactLevel}`) })} hint={t('settings.redact.levelHint')}>
         <Segmented value={level} options={REDACT_LEVELS.map((key) => ({ value: key, label: t(`settings.redact.${key}`) }))} onChange={edit} />
         <Button size="sm" variant="ghost" disabled={isDefault} icon={isDefault ? Check : undefined} onClick={() => set((d) => void (d.capture.redactLevel = level))}>
           {isDefault ? t('settings.redact.current') : t('settings.redact.makeDefault')}

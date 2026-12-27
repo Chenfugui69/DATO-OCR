@@ -1525,10 +1525,6 @@ html:not([data-platform='mac']) .clip-card__appicon {
   letter-spacing: 0.04em;
   pointer-events: none;
 }
-.clip-card__gif-fallback {
-  width: 28px;
-  height: 28px;
-}
 .clip-card__color {
   height: 100%;
   display: grid;

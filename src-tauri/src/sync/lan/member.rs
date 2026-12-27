@@ -17,6 +17,7 @@ use tokio::sync::{watch, Notify};
 use super::discovery;
 use super::host::{auth_header, AAD_MEMBER_KEY, AAD_RECORD};
 use crate::error::{AppError, AppResult};
+use crate::net;
 use crate::sync::crypto::{self, Handshake, SecretKey};
 use crate::sync::record::SyncRecord;
 
@@ -437,12 +438,10 @@ impl Ctx {
 
     async fn send(&self, addr: SocketAddr, record: &SyncRecord) -> AppResult<()> {
         let body = crypto::seal(&self.creds.key, &record.encode(), AAD_RECORD);
-        let res = self
+        let request = self
             .auth(self.client.post(format!("http://{addr}/api/m/push")))
-            .timeout(Duration::from_secs(30))
-            .body(body)
-            .send()
-            .await?;
+            .timeout(Duration::from_secs(30));
+        let res = net::send(request, body).await?;
         if !res.status().is_success() {
             return Err(AppError::Network(format!("主机返回 {}", res.status())));
         }

@@ -26,7 +26,7 @@ DATO OCR makes those four steps one tool: press a key to start, and the result i
 - **Annotate**: rectangle, ellipse, arrow, pen, highlighter, numbered markers, mosaic, text, measure, watermark, plus spotlight and magnifier. Everything can be moved and resized afterwards, and favorite combinations can be saved as templates.
 - **Instant capture**: grabs the whole desktop the moment you press the key, including menus and popups that vanish on touch.
 - **Scrolling capture**: scroll the page and it stitches one long image.
-- **Collage**: select several areas in one capture (click Collage on the toolbar or press B; clicking a window adds it too) and they are joined into one image, placed as they were on screen. The gaps between them can be transparent or filled with a color, with an optional margin.
+- **Collage**: select several areas in one capture (click Collage on the toolbar or press B; clicking a window adds it too), click Done, drag the pieces into place, and they are joined into one image. The gaps between them can be transparent or filled with a color, with an optional margin.
 - **Tables and formulas**: a recognized table is laid back over the original, looking almost the same, and you can select, edit and copy cells like in Excel or export to Excel; formulas appear in place with editable LaTeX. Several tables, or tables mixed with formulas, are recognized separately. Download the local formula model to read formulas in under a second without AI.
 - **Screen recording**: record MP4, GIF or APNG with system audio, microphone and camera, showing mouse clicks and key presses; trim before saving.
 - **QR codes and colors**: scan QR codes and barcodes while capturing; press P while picking a color to pin it on the desktop.
@@ -41,7 +41,7 @@ DATO OCR makes those four steps one tool: press a key to start, and the result i
 
 - **Text recognition**: select an area and get the text, copied automatically. Fully offline; images are never uploaded.
 - **Selection translate**: select text, press the shortcut or click the floating button, and several services answer side by side.
-- **Free services built in**: Youdao, Bing, Google and Tencent work out of the box. If one is rate-limited or times out, the others go first for the next few minutes.
+- **Free services built in**: Youdao, Bing and Google work out of the box. Tencent's free service has been discontinued and will most likely fail, so it is off by default. If one is rate-limited or times out, the others go first for the next few minutes.
 - **More services**: DeepL, Baidu, Caiyun, Niutrans, Microsoft Azure, Tencent Cloud and Volcengine with your own key — or add your own AI model, DeepLX, or any web API. Drag to reorder.
 - **Ask AI**: the input box sits under the translation. Ask about the selected text, the recognized text, or the screenshot, and drop or paste in images. Answers stream in as they are written.
 - **Bring your own AI service**: in Settings → AI, click "Add service", pick a provider (OpenAI, Anthropic, DeepSeek, Qwen, Kimi, Zhipu, OpenRouter, a local Ollama and more, or any compatible API), paste your key, test it and tick the models you want. New to this? There is a guide to getting one for free.

@@ -308,6 +308,19 @@ struct Pending {
     rest: Option<(Vec<DragCard>, DragEvents)>,
 }
 
+/// 交给系统的每一条：哪张卡片的第几个文件、画哪张卡片的截图。`counts` 是每张卡片有几条，按勾选的顺序。
+///
+/// 对方按这个顺序收，所以内容严格照勾选顺序。系统叠成一摞时第一条画在最上面，手上那张要在最上面（Paste 也是），
+/// 就只把截图换一换：第一条画手上那张，其余的往后挪。每张卡片只有第一条带图，剩下几个文件不画（系统角标里还算数）
+fn plan(counts: &[usize], grabbed: usize) -> Vec<(usize, usize, Option<usize>)> {
+    let full = || (0..counts.len()).filter(|&i| counts[i] > 0);
+    let mut faces = full().filter(|&i| i == grabbed).chain(full().filter(|&i| i != grabbed));
+    full()
+        .flat_map(|i| (0..counts[i]).map(move |k| (i, k)))
+        .map(|(i, k)| (i, k, if k == 0 { faces.next() } else { None }))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn begin(
     mtm: MainThreadMarker,
@@ -333,21 +346,20 @@ fn begin(
     let frame = NSRect::new(NSPoint::new(mouse.x - size.width * fx, origin_y), size);
     let multi = cards.len() > 1;
 
-    // 手上那张排在最前：系统叠成一摞时第一条在最上面（Paste 也是手上那张在上面）。放下时也是这个顺序
-    let order: Vec<usize> = std::iter::once(grabbed).chain((0..cards.len()).filter(|&i| i != grabbed)).collect();
-    let mut items: Vec<Retained<NSDraggingItem>> = Vec::new();
-    for &i in &order {
-        for (k, entry) in cards[i].entries.iter().enumerate() {
-            let pb = pasteboard_item(entry);
+    let counts: Vec<usize> = cards.iter().map(|c| c.entries.len()).collect();
+    let items: Vec<Retained<NSDraggingItem>> = plan(&counts, grabbed)
+        .into_iter()
+        .map(|(i, k, face)| {
+            let pb = pasteboard_item(&cards[i].entries[k]);
             let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), ProtocolObject::from_ref(&*pb));
-            // 每张卡片的第一条带它自己的截图；"文件"卡片里其余几个文件、没截到图的不画（系统角标里还算数）
-            let image = if k == 0 { images.get(i).and_then(|im| im.as_deref()) } else { None };
+            // 没截到图的（滚出视野了）不画
+            let image = face.and_then(|f| images.get(f)?.as_deref());
             let contents: Option<&AnyObject> = image.map(|im| im.as_ref());
             // SAFETY: contents 是 NSImage 或空
             unsafe { item.setDraggingFrame_contents(frame, contents) };
-            items.push(item);
-        }
-    }
+            item
+        })
+        .collect();
     let items = NSArray::from_retained_slice(&items);
     // 开会话要一个鼠标事件：当前事件是左键按下 / 拖动就用它，否则按现在的位置造一个拖动事件
     let app = NSApplication::sharedApplication(mtm);
@@ -396,4 +408,25 @@ fn begin(
     }
     (source.ivars().events.began)();
     ACTIVE.with(|a| *a.borrow_mut() = Some(source));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan;
+
+    #[test]
+    fn dropped_in_picked_order_with_the_grabbed_card_on_top() {
+        // 勾了 2、3、1（下标 0、1、2），按住最后一张：交出去还是 0、1、2，最上面画的是手上那张
+        assert_eq!(plan(&[1, 1, 1], 2), [(0, 0, Some(2)), (1, 0, Some(0)), (2, 0, Some(1))]);
+        assert_eq!(plan(&[1, 1], 0), [(0, 0, Some(0)), (1, 0, Some(1))]);
+        assert_eq!(plan(&[1], 0), [(0, 0, Some(0))]);
+        // 一张「文件」卡片带着三个文件：展开以后每张卡片还是只画一次
+        assert_eq!(
+            plan(&[3, 1], 1),
+            [(0, 0, Some(1)), (0, 1, None), (0, 2, None), (1, 0, Some(0))]
+        );
+        // 图片文件丢了、没东西可交的卡片：跳过，别的照旧
+        assert_eq!(plan(&[0, 1, 1], 2), [(1, 0, Some(2)), (2, 0, Some(1))]);
+        assert_eq!(plan(&[0, 1], 0), [(1, 0, Some(1))]);
+    }
 }
