@@ -73,6 +73,24 @@ pub fn host_matches(host: &str, site: &str) -> bool {
             .is_some_and(|head| head.ends_with('.') && site.parse::<std::net::Ipv4Addr>().is_err())
 }
 
+/// 同一家的登录页和账号设置页不在一个网址上的：左边是记下的登录页，右边是开两步验证的那一页。
+/// 刚扫完二维码，网站马上就要填一次验证码，那时人在设置页上。
+/// 只写到具体的子域名，不放宽成整个 `google.com`：它下面有别人能放网页的地方
+const SETUP_PAGES: &[(&str, &[&str])] = &[
+    ("accounts.google.com", &["myaccount.google.com"]),
+    ("login.microsoftonline.com", &["mysignins.microsoft.com"]),
+    ("login.live.com", &["account.live.com", "account.microsoft.com"]),
+    ("auth.openai.com", &["chatgpt.com"]),
+    ("signin.aws.amazon.com", &["console.aws.amazon.com"]),
+];
+
+/// 记着 `site` 的那一条，在 `host` 上能不能用：对得上，或者是同一家开两步验证的那一页。
+/// 比的时候才看，不写进记录：以前存的也管用
+pub fn usable_on(host: &str, site: &str) -> bool {
+    host_matches(host, site)
+        || SETUP_PAGES.iter().any(|(login, pages)| *login == site && pages.iter().any(|page| host_matches(host, page)))
+}
+
 /// 常见的服务在哪个网站登录。只写肯定没错的：猜错了，提示就会出现在不该出现的地方
 const KNOWN: &[(&str, &[&str])] = &[
     ("github", &["github.com"]),
@@ -170,6 +188,33 @@ mod tests {
         // 长得像的中文域名 / 西里尔字母：换成 punycode 之后就不一样了
         let fake = normalize_host("githуb.com").unwrap();
         assert!(!host_matches(&fake, "github.com"));
+    }
+
+    /// 扫完二维码那一页就要填一次，那一页的网址和登录页不一样
+    #[test]
+    fn the_page_that_shows_the_qr_code_counts_too() {
+        for (issuer, page) in [
+            ("Google", "myaccount.google.com"),
+            ("Microsoft", "mysignins.microsoft.com"),
+            ("Microsoft", "account.live.com"),
+            ("OpenAI", "chatgpt.com"),
+            ("Amazon Web Services", "us-east-1.console.aws.amazon.com"),
+            ("Google", "accounts.google.com"),
+        ] {
+            assert!(suggest(issuer).iter().any(|site| usable_on(page, site)), "{issuer} {page}");
+        }
+        for fake in ["google.com", "sites.google.com", "myaccount.google.com.evil.com", "evilmyaccount.google.com", "myaccount-google.com"] {
+            assert!(!usable_on(fake, "accounts.google.com"), "{fake}");
+        }
+        // 只认记了登录页的那一家
+        assert!(!usable_on("myaccount.google.com", "github.com"));
+        // 登录页都是表里会猜出来的，两边的写法都整理过
+        for (login, pages) in SETUP_PAGES {
+            assert!(KNOWN.iter().any(|(_, hosts)| hosts.contains(login)), "{login}");
+            for host in pages.iter().chain([login]) {
+                assert_eq!(normalize_host(host).as_deref(), Some(*host));
+            }
+        }
     }
 
     #[test]
