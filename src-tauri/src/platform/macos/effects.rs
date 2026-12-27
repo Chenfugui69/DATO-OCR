@@ -13,10 +13,10 @@ use block2::RcBlock;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Imp, Sel};
-use objc2::{sel, ClassType, MainThreadMarker};
+use objc2::{msg_send, sel, ClassType, MainThreadMarker};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSColor,
+    NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSColor,
     NSEvent, NSImage, NSImageResizingMode, NSPanel,
     NSUserInterfaceItemIdentification, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSGlassEffectView, NSGlassEffectViewStyle, NSVisualEffectState, NSVisualEffectView, NSWindow,
@@ -78,6 +78,12 @@ fn panel_class() -> Option<&'static AnyClass> {
                 sel!(canBecomeMainWindow),
                 never as extern "C-unwind" fn(_, _) -> _,
             );
+            // SAFETY: 签名是 `- (instancetype)initWithContentRect:(NSRect) styleMask:(NSWindowStyleMask)
+            // backing:(NSBackingStoreType) defer:(BOOL)`，和下面的函数一致。
+            builder.add_method(
+                sel!(initWithContentRect:styleMask:backing:defer:),
+                init_panel as extern "C-unwind" fn(_, _, _, _, _, _) -> _,
+            );
             // SAFETY: 签名是 `- (NSRect)constrainFrameRect:(NSRect)rect toScreen:(NSScreen *)screen`。
             builder.add_method(
                 sel!(constrainFrameRect:toScreen:),
@@ -118,6 +124,27 @@ extern "C-unwind" fn never(_: &AnyObject, _: Sel) -> Bool {
 thread_local! {
     /// 本线程（主线程）下一次分配 tao 窗口时改成分配面板
     static PANEL_NEXT: Cell<bool> = const { Cell::new(false) };
+    /// 下一个面板一生成就带「不激活」样式（见 `init_panel`）
+    static QUIET_NEXT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 「不激活」样式必须在初始化时就给。建好之后再用 `setStyleMask` 补，AppKit 这边认了，窗口服务器那边不认
+/// （它只在初始化时登记一次）：别的程序在前台时点一下这个面板，系统照样把我们切到最前面，
+/// 开着的主窗口跟着冒出来 —— 点验证码小条、右键菜单、贴图都会这样。
+/// 登记上没有可以查：窗口标记的第 16 位。
+extern "C-unwind" fn init_panel(
+    this: *mut AnyObject,
+    _: Sel,
+    rect: CGRect,
+    style: NSWindowStyleMask,
+    backing: NSBackingStoreType,
+    defer: Bool,
+) -> *mut AnyObject {
+    let style = if QUIET_NEXT.take() { style | NSWindowStyleMask::NonactivatingPanel } else { style };
+    // SAFETY: 参数原样转给父类同名的初始化方法，`this` 是刚分配、还没初始化的对象。
+    unsafe {
+        msg_send![super(this, NSPanel::class()), initWithContentRect: rect, styleMask: style, backing: backing, defer: defer]
+    }
 }
 
 type AllocFn = unsafe extern "C-unwind" fn(&AnyClass, Sel) -> *mut AnyObject;
@@ -200,9 +227,12 @@ pub fn build_floating(
     // 建窗在主线程上是同步完成的，标记只对紧接着的这一次分配有效
     let armed = MainThreadMarker::new().is_some() && alloc_hook_installed();
     PANEL_NEXT.set(armed);
+    // 截图遮罩不在内：截图时主窗口本来就先让开了，鼠标样式、收尾时还焦点都是按「点了会到前台」做的
+    QUIET_NEXT.set(armed && !matches!(kind, FloatingKind::Overlay));
     // 浮层不是焦点窗口时点它，第一下就算数（系统默认把第一下拿去激活窗口，不交给页面）
     let built = builder.accept_first_mouse(true).build();
     PANEL_NEXT.set(false);
+    QUIET_NEXT.set(false);
     let window = built?;
 
     let label = window.label().to_string();
