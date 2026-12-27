@@ -8,6 +8,12 @@
   padding: var(--cn-space-5);
 }
 
+/* 窗口小时选图几乎铺满整个窗口。macOS 的红黄绿灯画在页面上面，会压住标题：从标题栏（44）下面开始，底下照旧留 16 */
+[data-platform='mac'] .cn-dialog.ed-picker {
+  top: calc(50% + (44px - var(--cn-space-4)) / 2);
+  height: min(640px, calc(100vh - 44px - var(--cn-space-4)));
+}
+
 .ed-picker .cn-dialog__title {
   margin-bottom: var(--cn-space-1);
 }
