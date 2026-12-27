@@ -8,6 +8,11 @@
 .ed-root > .cn-titlebar {
   background: var(--cn-bg-base);
 }
+.ed-root[data-paused] {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+}
 .ed-scroll {
   position: relative;
   flex: 1;
@@ -46,18 +51,50 @@
     0 0 0 0.8px rgba(0, 0, 0, 0.55),
     inset 0 0 0 0.8px rgba(0, 0, 0, 0.55);
 }
-/* 放大到百分之几：平时是一小行灰字，鼠标到了才看出是按钮 */
-.ed-zoom {
-  min-width: 52px;
-  height: 28px;
-  padding: 0 10px;
+/* 百分比和窗口按钮位置固定。悬停、键盘聚焦时露出两侧按钮，直接移过去点即可。 */
+.ed-zoom-controls {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
   border-radius: var(--cn-radius-full);
-  font: 500 12px/28px var(--cn-font-sans);
   color: var(--cn-label-secondary);
 }
-.ed-zoom:hover {
+.ed-zoom-controls:is(:hover, :has(:focus-visible)) {
   background: var(--cn-control);
   color: var(--cn-label);
+}
+.ed-zoom-step {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms;
+}
+.ed-zoom-controls:is(:hover, :has(:focus-visible)) .ed-zoom-step {
+  opacity: 1;
+  pointer-events: auto;
+}
+.ed-zoom-controls:is(:hover, :has(:focus-visible)) .ed-zoom-step:disabled {
+  opacity: 0.35;
+}
+@media (hover: none) {
+  .ed-zoom-step { opacity: 1; pointer-events: auto; }
+  .ed-zoom-step:disabled { opacity: 0.35; }
+}
+.ed-zoom {
+  width: 56px;
+  height: 28px;
+  border-radius: var(--cn-radius-full);
+  font: 500 12px/28px var(--cn-font-sans);
+}
+.ed-zoom-step:enabled:hover,
+.ed-zoom:hover {
+  background: var(--cn-bg-base);
+  color: var(--cn-accent);
 }
 .ed-stage {
   position: absolute;

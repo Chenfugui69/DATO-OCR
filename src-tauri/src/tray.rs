@@ -45,8 +45,8 @@ impl Mood {
 
     /// 图标，和它是不是单色的（单色的由系统按菜单栏深浅上色）。彩色的那两款是实底色块，深色浅色的菜单栏、
     /// 任务栏上都看得清；只把线条染色的话在深色壁纸的菜单栏上不够醒目。
-    /// 穿透的蓝色块只给菜单栏用：任务栏里平常摆的就是彩色的软件图标，整块换成哪种颜色都会和其中一款撞上
-    /// （默认的海蓝就是蓝底白线），所以留着用户选的那款，只在角上加一个圆点
+    /// 穿透的蓝色块只给菜单栏用：任务栏里平常摆的就是彩色的软件图标，整块换成哪种颜色都会和其中一款撞上，
+    /// 所以留着用户选的那款，只在角上加一个圆点
     fn icon(self, app: &AppHandle) -> Option<(Image<'_>, bool)> {
         match self {
             Self::Normal => normal_icon(app),
@@ -68,20 +68,20 @@ impl Mood {
     }
 }
 
-/// 平常的图标：菜单栏里用单色的，任务栏里用软件图标（用户选的那款配色）
+/// 托盘仅显示点线图形。取不到配色资源时也不把窗口的底板带进来。
 fn normal_icon(app: &AppHandle) -> Option<(Image<'_>, bool)> {
     if platform::tray_icon_is_template() {
         return Some((tauri::include_image!("icons/tray.png"), true));
     }
     platform::brand_icon::tray(crate::brand_icon::chosen(app))
-        .or_else(|| app.default_window_icon().cloned())
+        .or_else(|| Some(tauri::include_image!("icons/tray.png")))
         .map(|icon| (icon, false))
 }
 
-/// 角上圆点的颜色。比「鲜橙」那款的底黄一点、比「明黄」那款红一点，也不会看成录制的红
+/// 角上圆点的颜色。比「鲜橙」那款的底黄一点，和录制的红色区分开
 const DOT: [u8; 3] = [0xff, 0x8a, 0x00];
 
-/// 右下角盖一个橙色圆点，外面一圈白边：没有白边的话，图标自己是橙色、黄色时看不出来
+/// 右下角盖一个橙色圆点，外面一圈白边，让它在相近配色上也看得清
 fn with_dot(icon: &Image<'_>) -> Image<'static> {
     let (width, height) = (icon.width(), icon.height());
     let side = width.min(height) as f32;

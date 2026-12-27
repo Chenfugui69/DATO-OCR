@@ -1,15 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <!-- 由 scripts/make-icons.mjs 按 variants/variants.json 生成，不要手改 -->
   <defs>
-    <linearGradient id="b" x1="0.33" y1="0" x2="0.62" y2="1"><stop offset="0" stop-color="#3C9BFF"/><stop offset="0.5" stop-color="#0B5CFF"/><stop offset="1" stop-color="#1238EE"/></linearGradient>
-    <radialGradient id="g" gradientUnits="userSpaceOnUse" cx="300" cy="32" r="932"><stop offset="0" stop-color="#38D6FF" stop-opacity="0.7"/><stop offset="1" stop-color="#38D6FF" stop-opacity="0"/></radialGradient>
-    <linearGradient id="d" gradientUnits="userSpaceOnUse" x1="0" y1="314" x2="0" y2="710"><stop offset="0" stop-color="#8FF3FF"/><stop offset="1" stop-color="#35D0FF"/></linearGradient>
+    <radialGradient id="b" cx="0.3" cy="0.15" r="1.1"><stop offset="0" stop-color="#363B47"/><stop offset="0.5" stop-color="#1D2028"/><stop offset="1" stop-color="#090A0E"/></radialGradient>
+    <linearGradient id="d" gradientUnits="userSpaceOnUse" x1="232" y1="0" x2="800" y2="0"><stop offset="0" stop-color="#BFD8F2"/><stop offset="1" stop-color="#FFFFFF"/></linearGradient>
   </defs>
   <g transform="scale(1)">
-    <rect x="32" y="32" width="960" height="960" rx="216" fill="url(#b)"/><rect x="32" y="32" width="960" height="960" rx="216" fill="url(#g)"/>
-    <g transform="translate(512 512) scale(1.12) translate(-516 -512)">
-      <g fill="url(#d)"><circle cx="272" cy="352" r="38"/><circle cx="272" cy="512" r="38"/><circle cx="376" cy="512" r="38"/><circle cx="480" cy="512" r="38"/><circle cx="272" cy="672" r="38"/><circle cx="376" cy="672" r="38"/></g>
-      <g stroke="#FFFFFF" stroke-width="76" stroke-linecap="round" fill="none"><path d="M 376 352 H 760"/><path d="M 584 512 H 664"/><path d="M 480 672 H 728"/></g>
+    <rect x="32" y="32" width="960" height="960" rx="216" fill="url(#b)"/><rect x="38" y="38" width="948" height="948" rx="210" fill="none" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="12"/>
+    <g transform="scale(1)">
+      <g fill="url(#d)"><circle cx="272" cy="352" r="38" opacity="0.38"/><circle cx="272" cy="512" r="38" opacity="0.38"/><circle cx="376" cy="512" r="38" opacity="0.58"/><circle cx="480" cy="512" r="38" opacity="0.78"/><circle cx="272" cy="672" r="38" opacity="0.38"/><circle cx="376" cy="672" r="38" opacity="0.58"/></g>
+      <g stroke="url(#d)" stroke-width="76" stroke-linecap="round" fill="none"><path d="M 376 352 H 760"/><path d="M 584 512 H 664"/><path d="M 480 672 H 728"/></g>
     </g>
   </g>
 </svg>

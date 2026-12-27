@@ -769,13 +769,15 @@ fn write_objects(pb: &NSPasteboard, objects: &[&AnyObject]) -> bool {
 }
 
 /// 写剪贴板。`secret`：里面有密钥或两步验证码，要标上「别记」，也不经通用剪贴板传到别的苹果设备
-pub fn write(payload: &ClipboardPayload, secret: bool) -> AppResult<()> {
-    with_pasteboard(|pb| write_to(pb, payload, secret))
+pub fn write(payload: &ClipboardPayload, secret: bool) -> AppResult<u32> {
+    with_pasteboard(|pb| {
+        write_to(pb, payload, secret)?;
+        Ok(pb.changeCount() as u32)
+    })
 }
 
-pub fn clear() -> AppResult<()> {
-    with_pasteboard(|pb| pb.clearContents());
-    Ok(())
+pub fn mark_secret_if_unchanged(payload: &ClipboardPayload, expected: u32) -> AppResult<bool> {
+    with_pasteboard(|pb| write_checked(pb, payload, true, Some(expected)))
 }
 
 /// 清空，准备写新的。标记要在内容之前写上：别的剪贴板工具也在盯着，不能让它先看到没有标记的内容
@@ -791,8 +793,21 @@ fn begin(pb: &NSPasteboard, secret: bool) {
 }
 
 fn write_to(pb: &NSPasteboard, payload: &ClipboardPayload, secret: bool) -> AppResult<()> {
+    write_checked(pb, payload, secret, None).map(|_| ())
+}
+
+fn write_checked(
+    pb: &NSPasteboard,
+    payload: &ClipboardPayload,
+    secret: bool,
+    expected: Option<u32>,
+) -> AppResult<bool> {
+    let changed = || expected.is_some_and(|n| pb.changeCount() as u32 != n);
     let ok = match payload {
         ClipboardPayload::Text { text, html, rtf } => {
+            if changed() {
+                return Ok(false);
+            }
             begin(pb, secret);
             let mut ok = pb.setString_forType(&ns(text), &ns(TYPE_TEXT));
             if let Some(html) = html {
@@ -806,6 +821,9 @@ fn write_to(pb: &NSPasteboard, payload: &ClipboardPayload, secret: bool) -> AppR
         ClipboardPayload::Image { image, png, scale } => {
             // 编码在清空剪贴板之前做完
             let tiff = encode_tiff(image, *scale)?;
+            if changed() {
+                return Ok(false);
+            }
             begin(pb, secret);
             let mut ok = true;
             if let Some(png) = png {
@@ -819,12 +837,15 @@ fn write_to(pb: &NSPasteboard, payload: &ClipboardPayload, secret: bool) -> AppR
                 .map(|f| NSURL::fileURLWithPath(&ns(&f.to_string_lossy())))
                 .collect();
             let refs: Vec<&AnyObject> = urls.iter().map(|u| -> &AnyObject { u }).collect();
+            if changed() {
+                return Ok(false);
+            }
             begin(pb, secret);
             write_objects(pb, &refs)
         }
     };
     if ok {
-        Ok(())
+        Ok(true)
     } else {
         Err(AppError::msg("写入剪贴板失败"))
     }
@@ -861,19 +882,18 @@ fn backup_of(pb: &NSPasteboard) -> Option<Backup> {
     })
 }
 
-pub fn restore(backup: Backup) {
-    with_pasteboard(|pb| restore_to(pb, &backup));
+pub fn restore_if_unchanged(backup: Backup, expected: u32) -> bool {
+    with_pasteboard(|pb| restore_checked(pb, &backup, expected))
 }
 
+#[cfg(test)]
 fn restore_to(pb: &NSPasteboard, backup: &Backup) {
+    assert!(restore_checked(pb, backup, pb.changeCount() as u32));
+}
+
+fn restore_checked(pb: &NSPasteboard, backup: &Backup, expected: u32) -> bool {
     autoreleasepool(|_| {
-        // 原来那份是带密钥的（刚复制的两步验证码，接着又划词翻译）：放回去时也只留在这台电脑上，
-        // 不然这一放就经通用剪贴板传到别的苹果设备了。标记本身在备份里，会一起放回去
-        if backup.iter().flatten().any(|(kind, _)| kind == TYPE_OWN_SECRET) {
-            pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-        } else {
-            pb.clearContents();
-        }
+        let secret = backup.iter().flatten().any(|(kind, _)| kind == TYPE_OWN_SECRET);
         let items: Vec<Retained<NSPasteboardItem>> = backup
             .iter()
             .filter(|entries| !entries.is_empty())
@@ -885,14 +905,26 @@ fn restore_to(pb: &NSPasteboard, backup: &Backup) {
                 item
             })
             .collect();
+        // 制作备份项可能要拷贝大图，清空前再看一次，避免覆盖刚复制的截图。
+        if pb.changeCount() as u32 != expected {
+            return false;
+        }
+        // 原来那份是带密钥的，放回去时也只留在这台电脑上。
+        if secret {
+            pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+        } else {
+            pb.clearContents();
+        }
         if items.is_empty() {
-            return;
+            return true;
         }
         let refs: Vec<&AnyObject> = items.iter().map(|i| -> &AnyObject { i }).collect();
         if !write_objects(pb, &refs) {
             tracing::debug!("恢复剪贴板失败");
+            return false;
         }
-    });
+        true
+    })
 }
 
 #[cfg(test)]
@@ -1541,6 +1573,30 @@ mod tests {
         assert!(!snap.own_secret && !snap.privacy_flagged);
         assert_eq!(snap.text.as_deref(), Some("287082"));
         // SAFETY: 这块临时剪贴板是上面自己建的，用完还给系统。
+        let _: () = unsafe { msg_send![&pb, releaseGlobally] };
+    }
+
+    #[test]
+    fn stale_clipboard_actions_leave_a_new_screenshot_pasteable() {
+        let _turn = LOCK.lock();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let text = ClipboardPayload::Text { text: "旧内容".into(), html: None, rtf: None };
+        write_to(&pb, &text, false).unwrap();
+        let backup = backup_of(&pb).unwrap();
+        let before = pb.changeCount() as u32;
+        let image = RgbaImage::from_pixel(5, 4, image::Rgba([200, 30, 40, 255]));
+        write_to(&pb, &ClipboardPayload::Image { image, png: None, scale: 1.0 }, false).unwrap();
+        let shot = pb.changeCount() as u32;
+
+        assert!(!restore_checked(&pb, &backup, before));
+        assert!(!restore_checked(&pb, &Backup::default(), before));
+        assert!(!write_checked(&pb, &text, true, Some(before)).unwrap());
+        assert_eq!(pb.changeCount() as u32, shot);
+        let Some(Picture::Image(got)) = picture_of(&pb) else { panic!("新截图被覆盖") };
+        assert_eq!(got.dimensions(), (5, 4));
+        assert!(restore_checked(&pb, &backup, shot));
+        assert_eq!(pb.stringForType(&ns(TYPE_TEXT)).unwrap().to_string(), "旧内容");
+        // SAFETY: 只释放本测试创建的临时剪贴板。
         let _: () = unsafe { msg_send![&pb, releaseGlobally] };
     }
 

@@ -201,10 +201,10 @@ pub fn has_alpha(img: &RgbaImage) -> bool {
     img.as_raw().chunks_exact(4).any(|p| p[3] != 255)
 }
 
-/// 复制图片时另外带的那份 PNG：图里有透明的地方（自由选区、拼图的空处）才要，粘贴到认透明的程序里还是那个形状。
-/// 不透明的返回 None，不白编一遍
-pub fn alpha_png(img: &RgbaImage, scale: f64) -> AppResult<Option<Vec<u8>>> {
-    has_alpha(img).then(|| encode_png_scaled(img, scale)).transpose()
+/// Windows 同时给接收方无损 PNG 和传统位图，普通矩形截图也一样。编码在打开
+/// 剪贴板前完成。macOS 仍然只为自由选区、拼图等含透明像素的图片另备 PNG。
+pub fn clipboard_png(img: &RgbaImage, scale: f64) -> AppResult<Option<Vec<u8>>> {
+    (cfg!(windows) || has_alpha(img)).then(|| encode_png_scaled(img, scale)).transpose()
 }
 
 /// 给 WebView 显示用的编码：不透明走 BMP（快），带透明走 PNG。
@@ -892,11 +892,11 @@ mod collage_tests {
         // 透明像素里藏着黑色：存 JPG 时是白的
         let mut img = RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 0]));
         img.put_pixel(3, 3, image::Rgba([200, 10, 10, 255]));
-        assert!(alpha_png(&img, 1.0).unwrap().is_some());
+        assert!(clipboard_png(&img, 1.0).unwrap().is_some());
         flatten_white(&mut img);
         assert_eq!(px(&img, 0, 0), [255; 4]);
         assert_eq!(px(&img, 3, 3), [200, 10, 10, 255]);
-        assert!(alpha_png(&img, 1.0).unwrap().is_none());
+        assert_eq!(clipboard_png(&img, 1.0).unwrap().is_some(), cfg!(windows));
     }
 }
 

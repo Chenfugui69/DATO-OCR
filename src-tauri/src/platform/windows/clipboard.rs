@@ -4,11 +4,14 @@
 //! 收到 `WM_CLIPBOARDUPDATE` 后**同步**取前台窗口作为来源 —— 异步再取的话前台
 //! 可能已经切走了（规格 05 §1.6）。
 
+mod uu;
+pub(crate) use uu::check_image_echo;
+
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use windows::core::w;
@@ -17,7 +20,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
-    GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -41,6 +44,8 @@ use crate::platform::{ClipboardPayload, ClipboardSnapshot, Picture};
 /// 监听窗口句柄，写剪贴板时用作 owner。
 static LISTENER: AtomicU64 = AtomicU64::new(0);
 static SENDER: OnceLock<Sender<ClipboardSnapshot>> = OnceLock::new();
+// 只保留写入序号和时间，供下一次系统通知判断图片是否很快被替换。不要缓存或重写旧图。
+static LAST_IMAGE: parking_lot::Mutex<Option<(u32, Instant)>> = parking_lot::Mutex::new(None);
 
 /// 单份备份的大小上限，超过就不备份（划词翻译后不恢复，好过卡住）。
 const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
@@ -56,6 +61,7 @@ struct Formats {
     own_secret: u32,
     viewer_ignore: u32,
     drop_effect: u32,
+    uu_origin: u32,
 }
 
 fn formats() -> &'static Formats {
@@ -83,6 +89,7 @@ fn formats() -> &'static Formats {
             own_secret: RegisterClipboardFormatW(w!("DatoOcrSecret")),
             viewer_ignore: RegisterClipboardFormatW(w!("Clipboard Viewer Ignore")),
             drop_effect: RegisterClipboardFormatW(w!("Preferred DropEffect")),
+            uu_origin: RegisterClipboardFormatW(w!("UURemote.InboundClipboard.v1")),
         }
     })
 }
@@ -181,14 +188,47 @@ fn on_update(hwnd: HWND) {
     let Some(tx) = SENDER.get() else { return };
     // 必须先同步取来源，再读内容
     let source = window_enum::foreground_window().and_then(window_enum::app_info_of);
-    let sequence = sequence_number();
     match read_snapshot(Some(hwnd)) {
         Ok(mut snapshot) => {
             snapshot.source = source;
-            snapshot.sequence = sequence;
             let _ = tx.send(snapshot);
         }
         Err(err) => tracing::debug!("读取剪贴板失败：{err}"),
+    }
+}
+
+// CloseClipboard 可以合成更多位图格式，连带改变序号。只在本次打开期间
+// 核实原 owner 仍是监听窗口，且没有其他写入或备份还原时才沿用这次图片。
+fn reconcile_image(
+    last: &mut Option<(u32, Instant)>,
+    current: u32,
+    same_image: bool,
+    own: &AtomicU64,
+) -> Option<Instant> {
+    let (written, at) = (*last)?;
+    if written == current {
+        return None;
+    }
+    if same_image && own.compare_exchange(
+        u64::from(written), u64::from(current), Ordering::SeqCst, Ordering::SeqCst,
+    ).is_ok() {
+        *last = Some((current, at));
+        return None;
+    }
+    *last = None;
+    Some(at)
+}
+
+fn check_image_change(current: u32, ours: bool) {
+    let mut last = LAST_IMAGE.lock();
+    if last.is_none() { return; }
+    let same_image = ours && has(u32::from(CF_DIB.0))
+        && !has(u32::from(CF_HDROP.0)) && !has(formats().own_secret);
+    let Some(at) = reconcile_image(&mut last, current, same_image, &crate::platform::OWN_IMAGE) else { return };
+    drop(last);
+    // 用户主动复制别的东西也会走到这里。只记录现象，不读后来的内容，不抢回剪贴板。
+    if at.elapsed() < Duration::from_secs(5) && !has(u32::from(CF_DIB.0)) && !has(formats().png) {
+        tracing::info!(elapsed_ms = at.elapsed().as_millis() as u64, "剪贴板已变化，不再提供刚复制的图片格式");
     }
 }
 
@@ -196,12 +236,14 @@ fn on_update(hwnd: HWND) {
 
 /// 打开剪贴板。别的进程可能正持有它，重试几次。
 fn open(owner: Option<HWND>) -> AppResult<ClipboardGuard> {
-    for attempt in 0..12 {
+    for attempt in 0..=12 {
         // SAFETY: 成功后由 ClipboardGuard 负责关闭。
         if unsafe { OpenClipboard(owner) }.is_ok() {
             return Ok(ClipboardGuard);
         }
-        std::thread::sleep(Duration::from_millis(10 + attempt * 5));
+        if attempt < 12 {
+            std::thread::sleep(Duration::from_millis(10 + attempt * 5));
+        }
     }
     Err(AppError::msg("剪贴板被其他程序占用"))
 }
@@ -371,6 +413,15 @@ fn read_snapshot(owner: Option<HWND>) -> AppResult<ClipboardSnapshot> {
     let mut dib: Option<Vec<u8>> = None;
     {
         let _guard = open(owner)?;
+        // 等待打开时其他应用可能已经写了新内容，序号必须和快照在同一次打开里读取。
+        snap.sequence = sequence_number();
+        // SAFETY: 已经打开并独占剪贴板，GetClipboardOwner 不会转移其所有权。
+        let ours = owner.is_some() && unsafe { GetClipboardOwner() }.ok() == owner;
+        check_image_change(snap.sequence, ours);
+        if ours && has(f.uu_origin) && has(f.png) && has(u32::from(CF_HDROP.0)) {
+            // 修复后的图片和原截图只记一次，不将临时文件再次入库。
+            return Ok(snap);
+        }
         if has(f.own_secret) {
             // 反正不会记，内容也不用读出来
             snap.privacy_flagged = true;
@@ -610,15 +661,27 @@ fn alloc(bytes: &[u8]) -> AppResult<HGLOBAL> {
     }
 }
 
-fn set(format: u32, bytes: &[u8]) -> AppResult<()> {
-    let hg = alloc(bytes)?;
-    // SAFETY: 成功后内存归系统所有；失败时由我们释放。
-    unsafe {
-        if let Err(err) = SetClipboardData(format, Some(HANDLE(hg.0))) {
-            let _ = GlobalFree(Some(hg));
-            return Err(err.into());
-        }
+/// 先备好所有格式的内存，再打开并清空剪贴板。分配失败时旧内容仍可粘贴。
+struct Prepared(HGLOBAL);
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        // SAFETY: 仅释放 alloc 分配、尚未移交系统的内存。
+        let _ = unsafe { GlobalFree(Some(self.0)) };
     }
+}
+
+fn prepare(entries: Backup) -> AppResult<Vec<(u32, Prepared)>> {
+    entries
+        .into_iter()
+        .map(|(format, bytes)| Ok((format, Prepared(alloc(&bytes)?))))
+        .collect()
+}
+
+fn set(format: u32, data: Prepared) -> AppResult<()> {
+    // SAFETY: 成功后内存归系统所有。失败或用户复制了新内容时由 Drop 释放。
+    unsafe { SetClipboardData(format, Some(HANDLE(data.0.0)))? };
+    std::mem::forget(data);
     Ok(())
 }
 
@@ -629,8 +692,8 @@ fn utf16z(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// 写剪贴板。`secret`：里面有密钥或两步验证码，要标上「别记」（Win+V 的历史、云剪贴板、别的剪贴板工具）
-pub fn write(payload: &ClipboardPayload, secret: bool) -> AppResult<()> {
+/// `secret`：里面有密钥或两步验证码，要标上「别记」（Win+V 的历史、云剪贴板、别的剪贴板工具）
+fn encode_payload(payload: &ClipboardPayload, secret: bool) -> Backup {
     let f = formats();
     // 编码在打开剪贴板之前做完，持有时间越短越好
     let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -655,10 +718,11 @@ pub fn write(payload: &ClipboardPayload, secret: bool) -> AppResult<()> {
             }
         }
         ClipboardPayload::Image { image, png, .. } => {
-            entries.push((u32::from(CF_DIB.0), encode_dib(image)));
-            if let Some(png) = png {
+            // 按接收方枚举格式的顺序，先放保留透明度的 PNG，再放通用的 CF_DIB。
+            if let Some(png) = png.as_ref().filter(|_| f.png != 0) {
                 entries.push((f.png, png.clone()));
             }
+            entries.push((u32::from(CF_DIB.0), encode_dib(image)));
         }
         ClipboardPayload::Files(files) => {
             entries.push((u32::from(CF_HDROP.0), build_hdrop(files)));
@@ -667,22 +731,83 @@ pub fn write(payload: &ClipboardPayload, secret: bool) -> AppResult<()> {
         }
     }
 
-    let owner = LISTENER.load(Ordering::SeqCst);
-    let _guard = open((owner != 0).then(|| to_hwnd(owner)))?;
-    // SAFETY: 剪贴板已打开。
-    unsafe { EmptyClipboard()? };
-    for (format, bytes) in &entries {
-        set(*format, bytes)?;
-    }
-    Ok(())
+    entries
 }
 
-pub fn clear() -> AppResult<()> {
-    let owner = LISTENER.load(Ordering::SeqCst);
-    let _guard = open((owner != 0).then(|| to_hwnd(owner)))?;
-    // SAFETY: 剪贴板已打开。
+fn write_entries(_guard: &ClipboardGuard, entries: Vec<(u32, Prepared)>) -> AppResult<u32> {
+    // SAFETY: 剪贴板已打开，直到最后一次写入及读取序列号后才关闭。
     unsafe { EmptyClipboard()? };
-    Ok(())
+    *LAST_IMAGE.lock() = None;
+    for (format, data) in entries {
+        set(format, data)?;
+    }
+    Ok(sequence_number())
+}
+
+fn open_for_write() -> AppResult<ClipboardGuard> {
+    let owner = LISTENER.load(Ordering::SeqCst);
+    open((owner != 0).then(|| to_hwnd(owner)))
+}
+
+pub fn write(payload: &ClipboardPayload, secret: bool) -> AppResult<u32> {
+    let entries = prepare(encode_payload(payload, secret))?;
+    let guard = open_for_write()?;
+    let sequence = write_entries(&guard, entries)?;
+    if let ClipboardPayload::Image { image, png, .. } = payload {
+        // 检查本次刚写好的句柄。仍持有同一次打开的锁，不会误读一次新的复制，
+        // 也不在用户按下 Ctrl+V 时重新打开系统剪贴板。
+        let f = formats();
+        let dib_ok = readable_block(u32::from(CF_DIB.0), 40 + image.as_raw().len());
+        let png_ok = png.as_ref().is_some_and(|b| f.png != 0 && readable_block(f.png, b.len()));
+        if !dib_ok && !png_ok {
+            return Err(AppError::msg("剪贴板里的图片无法读取，请重试复制"));
+        }
+        if !secret {
+            // WM_CLIPBOARDUPDATE 可能在 CloseClipboard 返回前就被监听线程取走。
+            crate::platform::OWN_IMAGE.store(u64::from(sequence), Ordering::SeqCst);
+            *LAST_IMAGE.lock() = Some((sequence, Instant::now()));
+            drop(guard);
+            tracing::info!(dib_ok, png_ok, "剪贴板图片写入检查");
+        }
+    }
+    Ok(sequence)
+}
+
+/// 只检查由本进程以 HGLOBAL 发布的数据，不请求系统合成格式，也不复制第二份像素。
+fn readable_block(format: u32, len: usize) -> bool {
+    // SAFETY: 调用方仍然持有 ClipboardGuard；句柄归系统所有，不释放。
+    unsafe {
+        let Ok(handle) = GetClipboardData(format) else { return false };
+        let block = HGLOBAL(handle.0);
+        if GlobalSize(block) < len || GlobalLock(block).is_null() {
+            return false;
+        }
+        let _ = GlobalUnlock(block);
+        true
+    }
+}
+
+/// 延时恢复、清空或补隐私标记时，在取得系统剪贴板独占权以后再比较序号。
+/// 即便打开时因其他应用占用而重试，也不能用旧备份替换用户刚复制的内容。
+fn if_current<G>(
+    expected: u32,
+    acquire: impl FnOnce() -> AppResult<G>,
+    sequence: impl FnOnce() -> u32,
+    replace: impl FnOnce(&G) -> AppResult<()>,
+) -> AppResult<bool> {
+    let guard = acquire()?;
+    if sequence() != expected {
+        return Ok(false);
+    }
+    replace(&guard)?;
+    Ok(true)
+}
+
+pub fn mark_secret_if_unchanged(payload: &ClipboardPayload, expected: u32) -> AppResult<bool> {
+    let entries = prepare(encode_payload(payload, true))?;
+    if_current(expected, open_for_write, sequence_number, |guard| {
+        write_entries(guard, entries).map(|_| ())
+    })
 }
 
 fn build_html_format(fragment: &str) -> Vec<u8> {
@@ -791,23 +916,107 @@ pub fn backup() -> Option<Backup> {
     Some(out)
 }
 
-pub fn restore(backup: Backup) {
-    let owner = LISTENER.load(Ordering::SeqCst);
-    let Ok(_guard) = open((owner != 0).then(|| to_hwnd(owner))) else {
-        return;
-    };
-    // SAFETY: 剪贴板已打开。
-    if unsafe { EmptyClipboard() }.is_err() {
-        return;
+pub fn restore_if_unchanged(backup: Backup, expected: u32) -> bool {
+    if sequence_number() != expected {
+        return false;
     }
-    for (format, bytes) in backup {
-        let _ = set(format, &bytes);
-    }
+    let Ok(backup) = prepare(backup) else { return false };
+    if_current(expected, open_for_write, sequence_number, |_guard| {
+        // SAFETY: 正持有剪贴板，且内容仍是预期的那一份。
+        unsafe { EmptyClipboard()? };
+        *LAST_IMAGE.lock() = None;
+        // 某个可选格式还原失败时，继续尝试其余格式。
+        let mut restored = backup.is_empty();
+        for (format, data) in backup {
+            restored |= set(format, data).is_ok();
+        }
+        if !restored {
+            return Err(AppError::msg("写入剪贴板失败"));
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| {
+        tracing::debug!("恢复剪贴板失败：{err}");
+        false
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_synthesized_bitmap_sequence_only_while_we_still_own_it() {
+        let at = Instant::now();
+        let mut last = Some((42, at));
+        let own = AtomicU64::new(42);
+        assert_eq!(reconcile_image(&mut last, 44, true, &own), None);
+        assert_eq!(last, Some((44, at)));
+        assert_eq!(own.load(Ordering::SeqCst), 44);
+        assert_eq!(reconcile_image(&mut last, 45, false, &own), Some(at));
+        assert_eq!(reconcile_image(&mut last, 46, true, &own), None);
+        assert_eq!(own.load(Ordering::SeqCst), 44);
+        assert!(last.is_none());
+        // 延迟的旧通知也不能覆盖一次更新的截图。
+        last = Some((42, at));
+        assert_eq!(reconcile_image(&mut last, 43, true, &own), Some(at));
+        assert_eq!(own.load(Ordering::SeqCst), 44);
+    }
+
+    #[test]
+    fn pending_restore_never_replaces_a_new_screenshot() {
+        use std::cell::Cell;
+        let sequence = Cell::new(31);
+        let replaced = Cell::new(false);
+        let result = if_current(
+            31,
+            || {
+                // 模拟等待 OpenClipboard 时截图成功，旧操作获得锁前序号已变。
+                sequence.set(32);
+                Ok(())
+            },
+            || sequence.get(),
+            |_| {
+                replaced.set(true);
+                Ok(())
+            },
+        );
+        assert!(!result.unwrap() && !replaced.get());
+        assert!(if_current(32, || Ok(()), || sequence.get(), |_| Ok(())).unwrap());
+    }
+
+    #[test]
+    fn opaque_screenshot_is_ready_as_png_and_dib_before_opening_the_clipboard() {
+        let image = RgbaImage::from_fn(9, 5, |x, y| image::Rgba([x as u8, y as u8, 33, 255]));
+        let png = crate::imaging::clipboard_png(&image, 1.5).unwrap();
+        let payload = ClipboardPayload::Image { image: image.clone(), png, scale: 1.5 };
+        let entries = encode_payload(&payload, false);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, formats().png);
+        assert_eq!(image::load_from_memory(&entries[0].1).unwrap().into_rgba8(), image);
+        assert_eq!(entries[1].0, u32::from(CF_DIB.0));
+        let mut file = vec![0; BMP_FILE_HEADER];
+        file.extend_from_slice(&entries[1].1);
+        assert_eq!(decode_dib(file).unwrap(), image);
+        // 只分配、释放内存；不触碰用户剪贴板。
+        assert_eq!(prepare(entries).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn protected_image_marks_precede_both_formats_and_bitmap_only_still_works() {
+        let image = RgbaImage::from_pixel(7, 11, image::Rgba([9, 17, 33, 80]));
+        let png = crate::imaging::clipboard_png(&image, 1.0).unwrap();
+        let payload = ClipboardPayload::Image { image: image.clone(), png, scale: 1.0 };
+        let entries = encode_payload(&payload, true);
+        let ids: Vec<_> = entries.iter().map(|e| e.0).collect();
+        let f = formats();
+        assert_eq!(ids, [f.can_include, f.can_upload, f.exclude, f.viewer_ignore, f.own_secret, f.png, u32::from(CF_DIB.0)]);
+        assert_eq!(image::load_from_memory(&entries[5].1).unwrap().into_rgba8(), image);
+        let plain = ClipboardPayload::Image { image, png: None, scale: 1.0 };
+        let dib = encode_payload(&plain, false);
+        assert_eq!(dib.len(), 1);
+        assert_eq!(dib[0].0, u32::from(CF_DIB.0));
+    }
 
     #[test]
     fn preview_rejects_network_device_and_relative_paths_without_io() {

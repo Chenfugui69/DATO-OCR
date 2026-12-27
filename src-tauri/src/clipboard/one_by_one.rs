@@ -304,8 +304,7 @@ impl Desk for Real<'_> {
 
     fn write(&mut self, piece: &Piece) -> AppResult<()> {
         // 这些只是路过剪贴板：自己的历史不记，也像验证码那样标上「别记」，不在 Win+V 和云剪贴板里留一串
-        super::write_code(self.app, &piece.payload(), self.touch.take())?;
-        self.ours = platform::clipboard_sequence();
+        self.ours = super::write_secret_tracked(self.app, &piece.payload(), self.touch.take())?;
         if let Piece::Text { text, .. } = piece {
             super::expect_echo(text, None);
         }
@@ -353,8 +352,7 @@ impl Real<'_> {
             tracing::debug!("一个一个贴：原来的剪贴板太大，没有备份，留着最后贴的那个");
             return;
         };
-        let _ignore = super::IgnoreGuard::begin(self.app);
-        platform::clipboard_restore(backup);
+        super::restore_if_unchanged(self.app, backup, self.ours);
     }
 }
 

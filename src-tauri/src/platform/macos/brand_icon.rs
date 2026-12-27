@@ -23,10 +23,10 @@ const IMAGES: [(&[u8], &[u8]); VARIANTS.len()] = [
     variant!("blue"),
     variant!("black"),
     variant!("white"),
-    variant!("yellow"),
+    variant!("classic"),
     variant!("orange"),
     variant!("pink"),
-    variant!("purple"),
+    variant!("gray"),
     variant!("wine"),
 ];
 

@@ -9,20 +9,21 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    GetActiveWindow, GetAsyncKeyState, GetFocus, IsWindowEnabled, MapVirtualKeyW, SendInput, SetFocus,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
     KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_LCONTROL, VK_LMENU,
     VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMPAD0, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, SetCursorPos,
+    BringWindowToTop, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, SetCursorPos,
     SetForegroundWindow, ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_RESTORE,
+    SM_YVIRTUALSCREEN, SW_RESTORE, GUITHREADINFO,
 };
 
-use super::util::hwnd;
+use super::util::{handle_of, hwnd};
 use crate::error::{AppError, AppResult};
 use crate::platform::fields::Typed;
 use crate::platform::WindowHandle;
@@ -34,9 +35,30 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     Some((p.x, p.y))
 }
 
-/// 把焦点还给目标窗口。非前台进程直接 `SetForegroundWindow` 会被前台锁拦下，
-/// 所以先 `AttachThreadInput` 挂到当前前台线程的输入队列上。
+/// 只记住输入控件的句柄，不读文字。焦点可能在浏览器、聊天窗口内层的子窗口。
+pub fn focused_child(window: WindowHandle) -> Option<WindowHandle> {
+    let target = hwnd(window.0);
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 只查目标线程当前的焦点，窗口已销毁或没有子控件时不记录。
+    unsafe {
+        let thread = GetWindowThreadProcessId(target, None);
+        if thread == 0 || GetGUIThreadInfo(thread, &mut gui).is_err() {
+            return None;
+        }
+        IsChild(target, gui.hwndFocus).as_bool().then(|| WindowHandle(handle_of(gui.hwndFocus)))
+    }
+}
+
 pub fn focus_window(window: WindowHandle) -> AppResult<()> {
+    restore_focus(window, None)
+}
+
+/// 优先让应用自己恢复输入焦点。对外层窗口强行 SetFocus 会把键盘从输入框移走，
+/// 即使剪贴板一直有图，反复 Ctrl+V 也只会发给外框。
+pub fn restore_focus(window: WindowHandle, child: Option<WindowHandle>) -> AppResult<()> {
     let target = hwnd(window.0);
     // SAFETY: 所有调用都容忍目标窗口已经销毁（返回失败而不是 UB）。
     unsafe {
@@ -46,6 +68,9 @@ pub fn focus_window(window: WindowHandle) -> AppResult<()> {
         // 目标或前台程序"未响应"时，挂输入队列、SetFocus、还原最小化都会同步等它处理消息，
         // 这里跑在 UI 线程上，会把我们一起拖死。只做不阻塞的 SetForegroundWindow，拿不到焦点就算了
         let fg = GetForegroundWindow();
+        if fg == target && (child.is_none() || focused_child(window).is_some()) {
+            return Ok(());
+        }
         if IsHungAppWindow(target).as_bool() || (!fg.is_invalid() && IsHungAppWindow(fg).as_bool()) {
             tracing::debug!("目标或前台窗口未响应，跳过挂输入队列");
             let _ = SetForegroundWindow(target);
@@ -54,6 +79,13 @@ pub fn focus_window(window: WindowHandle) -> AppResult<()> {
         if IsIconic(target).as_bool() {
             let _ = ShowWindow(target, SW_RESTORE);
         }
+        // 常见情况：遮罩刚收起，有权限直接还原前台。避免不必要的输入队列挂接。
+        if fg != target && SetForegroundWindow(target).as_bool()
+            && (child.is_none() || focused_child(window).is_some())
+        {
+            return Ok(());
+        }
+        let fg = GetForegroundWindow();
         let current = GetCurrentThreadId();
         let fg_thread = GetWindowThreadProcessId(fg, None);
         let target_thread = GetWindowThreadProcessId(target, None);
@@ -67,9 +99,26 @@ pub fn focus_window(window: WindowHandle) -> AppResult<()> {
         if attach_target {
             let _ = AttachThreadInput(current, target_thread, true);
         }
-        let _ = BringWindowToTop(target);
-        let ok = SetForegroundWindow(target).as_bool();
-        let _ = SetFocus(Some(target));
+        let ok = fg == target || {
+            let _ = BringWindowToTop(target);
+            SetForegroundWindow(target).as_bool()
+        };
+        // 激活窗口切换期间 GetForegroundWindow 可以暂时为空。只对本输入队列
+        // 已激活的目标恢复控件，不对其他应用调用 SetFocus。
+        if GetActiveWindow() == target {
+            if let Some(saved) = child {
+                let saved = hwnd(saved.0);
+                // 用户可能已换了输入框，或页面刷新把旧控件销毁了。
+                let current = GetFocus();
+                if (current.is_invalid() || current == target)
+                    && IsChild(target, saved).as_bool()
+                    && IsWindowVisible(saved).as_bool()
+                    && IsWindowEnabled(saved).as_bool()
+                {
+                    let _ = SetFocus(Some(saved));
+                }
+            }
+        }
         if attach_target {
             let _ = AttachThreadInput(current, target_thread, false);
         }

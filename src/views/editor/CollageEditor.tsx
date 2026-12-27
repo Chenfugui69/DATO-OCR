@@ -1,7 +1,7 @@
 import './collage.css';
 
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Check, Columns2, Pencil, Pin, RotateCcw, Rows2, Save, Undo2, type LucideIcon } from 'lucide-react';
+import { ArrowLeft, Check, Columns2, Pencil, Pin, RotateCcw, Rows2, Save, Undo2, type LucideIcon } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -26,11 +26,12 @@ interface Drag {
   preview: Tile[];
 }
 
-type Output = 'copy' | 'pin' | 'save' | 'annotate';
+type Output = 'copy' | 'pin' | 'save' | 'annotate' | 'cancelCollage';
 
 const placementsOf = (tiles: Tile[]) => tiles.map(({ index, x, y }) => ({ index, x, y }));
 
-export function CollageEditor({ docId, collage }: { docId: string; collage: EditorCollage }) {
+/** `canReturn`：从标注选图过来的，按 Esc 回去接着画。截图多选来的没有原图可回 */
+export function CollageEditor({ docId, collage, canReturn }: { docId: string; collage: EditorCollage; canReturn: boolean }) {
   const { t, i18n } = useTranslation();
   const board = useRef<HTMLDivElement>(null);
   const strip = useRef<HTMLDivElement>(null);
@@ -101,10 +102,11 @@ export function CollageEditor({ docId, collage }: { docId: string; collage: Edit
   }
 
   async function finish(action: Output, close = false) {
-    if (!ready) return;
+    if (action === 'cancelCollage' ? locked || !canReturn : !ready) return;
     setBusy(action);
     try {
-      await editor.finish({ docId, action, annotationAt: null, placements: placementsOf(tiles) }, new Uint8Array());
+      const placements = action === 'cancelCollage' ? undefined : placementsOf(tiles);
+      await editor.finish({ docId, action, annotationAt: null, placements }, new Uint8Array());
       if (close && alive.current) await editor.done(docId);
     } catch (err) {
       notify.error(err);
@@ -134,7 +136,9 @@ export function CollageEditor({ docId, collage }: { docId: string; collage: Edit
         return;
       }
       if (locked) return;
-      if (history) setSteps(history === 'undo' ? undo : redo);
+      // 按住不放的 Esc 不算：刚取消了拖动，接着就把整个排版丢了
+      if (key === 'escape' && canReturn && !e.repeat) void finish('cancelCollage');
+      else if (history) setSteps(history === 'undo' ? undo : redo);
       else if (ctrl && key === 's') void finish('save');
       else if (ctrl && key === 'p') void finish('pin');
       else if (ctrl && key === 'c') void finish('copy');
@@ -164,7 +168,15 @@ export function CollageEditor({ docId, collage }: { docId: string; collage: Edit
 
   return (
     <div className="ed-root">
-      <TitleBar title={t('editor.layout')} detail={`${bounds.width} × ${bounds.height}`} />
+      <TitleBar
+        title={t('editor.layout')}
+        detail={`${bounds.width} × ${bounds.height}`}
+        leading={canReturn && (
+          <Tooltip content={t('editor.backToImage')} shortcut="Esc">
+            <IconButton icon={ArrowLeft} label={t('editor.backToImage')} disabled={locked} onClick={() => void finish('cancelCollage')} />
+          </Tooltip>
+        )}
+      />
       <div
         ref={board}
         className="ed-layout"

@@ -1145,6 +1145,7 @@ pub fn finish(app: &AppHandle) {
             capture::FinishAction::Copy,
             Arc::new(image),
             scale,
+            Some(scale),
             source_app,
             false,
             None,
@@ -1168,7 +1169,7 @@ pub fn finish(app: &AppHandle) {
     let to_library = state(app).settings.read().capture.save_to_library;
     // 先开编辑窗口让用户看到图，再入库（长图编码 PNG 要一会儿）
     let source = editor::Source {
-        previous,
+        focus_back: previous,
         ..editor::Source::shot(None, scale)
     };
     match editor::open_shared(app, image.clone(), source) {

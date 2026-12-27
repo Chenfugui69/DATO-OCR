@@ -34,14 +34,15 @@ public static class In {
 [void][In]::SetProcessDpiAwarenessContext([IntPtr](-4))
 $vk = @{ f1=0x70; f2=0x71; f3=0x72; f4=0x73; esc=0x1B; escape=0x1B; enter=0x0D; tab=0x09; space=0x20; back=0x08; backspace=0x08; delete=0x2E;
          left=0x25; up=0x26; right=0x27; down=0x28; ctrl=0x11; shift=0x10; alt=0x12; win=0x5B }
-$allow = if ($env:CHENOCR_TEST_ALLOW) { $env:CHENOCR_TEST_ALLOW.Split(',') | ForEach-Object { $_.Trim().ToLower() } } else { @('chenocr', 'dato cor', 'pwsh', 'powershell') }
+$testProcesses = @('dato ocr', 'chenocr', 'dato cor', 'pwsh', 'powershell')
+$allow = if ($env:CHENOCR_TEST_ALLOW) { $env:CHENOCR_TEST_ALLOW.Split(',') | ForEach-Object { $_.Trim().ToLower() } } else { $testProcesses }
 function Guard([int]$x, [int]$y) {
   $p = New-Object In+PT; $p.X = $x; $p.Y = $y
   $h = [In]::GetAncestor([In]::WindowFromPoint($p), 2)
   $procId = 0; [void][In]::GetWindowThreadProcessId($h, [ref]$procId)
   $name = (Get-Process -Id $procId -ErrorAction SilentlyContinue).ProcessName
   if (-not $name -or $allow -notcontains $name.ToLower()) { throw "已拦截：($x,$y) 下面是 '$name' 的窗口，不在允许列表 [$($allow -join ',')] 里" }
-  if ($env:CHENOCR_TEST_TITLE -and @('chenocr', 'dato cor', 'pwsh', 'powershell') -notcontains $name.ToLower()) {
+  if ($env:CHENOCR_TEST_TITLE -and $testProcesses -notcontains $name.ToLower()) {
     $sb = New-Object System.Text.StringBuilder 256; [void][In]::GetWindowText($h, $sb, 256)
     if (-not $sb.ToString().Contains($env:CHENOCR_TEST_TITLE)) { throw "已拦截：($x,$y) 下面的窗口标题是 '$sb'，不含 '$env:CHENOCR_TEST_TITLE'" }
   }

@@ -231,6 +231,8 @@ export const editor = {
     docId: string;
     action: EditorAction;
     annotationAt: [number, number] | null;
+    /** 选图拼接：截图库里的哪几张，按点选的顺序 */
+    shotIds?: number[];
     placements?: Placement[];
   }, png: Uint8Array) =>
     callRaw<void>('editor_finish', meta, png),

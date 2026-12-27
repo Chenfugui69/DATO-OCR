@@ -805,7 +805,7 @@ fn pin_image_scaled(app: &AppHandle, label: &str) -> AppResult<(image::RgbaImage
 pub async fn pin_copy(app: AppHandle, label: String) -> AppResult<()> {
     blocking(move || {
         let (image, scale) = pin_image_scaled(&app, &label)?;
-        let png = crate::imaging::alpha_png(&image, scale)?;
+        let png = crate::imaging::clipboard_png(&image, scale)?;
         platform::clipboard_write(&ClipboardPayload::Image { image, png, scale })?;
         wm::toast(&app, "success", "已复制到剪贴板");
         Ok(())

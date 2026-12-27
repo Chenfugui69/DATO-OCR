@@ -26,8 +26,9 @@ fn icon_resources() -> String {
     let mut resources = String::new();
     for (folder, suffix, first) in [
         ("variants", "", brand_ids::FIRST_RESOURCE),
-        ("taskbar", "-light", brand_ids::TASKBAR_LIGHT),
-        ("taskbar", "-dark", brand_ids::TASKBAR_DARK),
+        ("taskbar", "-light", brand_ids::TRAY_LIGHT),
+        ("taskbar", "-dark", brand_ids::TRAY_DARK),
+        ("taskbar", "-window", brand_ids::WINDOW_RESOURCE),
     ] {
         for (id, number) in brand_ids::VARIANTS.iter().zip(first..) {
             let file = dir.join(folder).join(format!("{id}{suffix}.ico"));

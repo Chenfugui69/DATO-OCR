@@ -732,6 +732,7 @@ async function finish(action: FinishAction | 'cancel'): Promise<boolean> {
     // 标注按现在的框裁一遍再导出：打码块要盖满每一块里该盖的地方
     syncClip();
     const layer = await engine.exportLayer();
+    if (get().session?.sessionId !== session.sessionId) return false;
     await capture.finish(
       {
         sessionId: session.sessionId,
@@ -750,11 +751,13 @@ async function finish(action: FinishAction | 'cancel'): Promise<boolean> {
     );
     return true;
   } catch (err) {
+    // 等剪贴板写入时用户可能已取消或重开，不要把旧会话的报错或忙碌状态带过去。
+    if (action === 'copy' && get().session?.sessionId !== session.sessionId) return false;
     notify.error(err);
     reportError('capture-finish', err);
     return false;
   } finally {
-    set({ busy: false });
+    if (get().session?.sessionId === session.sessionId) set({ busy: false });
   }
 }
 

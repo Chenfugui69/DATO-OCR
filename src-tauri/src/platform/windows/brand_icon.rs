@@ -20,6 +20,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READWRITE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_RoamingAppData, IShellLinkW, SHChangeNotify,
@@ -30,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_METRICS_INDEX, SM_CXICON, SM_CXSMICON, WM_SETICON,
 };
 
-use crate::brand_ids::{FIRST_RESOURCE, TASKBAR_DARK, TASKBAR_LIGHT, VARIANTS};
+use crate::brand_ids::{FIRST_RESOURCE, TRAY_DARK, TRAY_LIGHT, VARIANTS, WINDOW_RESOURCE};
 
 /// exe 自己的图标（tauri-build 用的号）
 const EXE_ICON: u16 = 32512;
@@ -42,16 +43,22 @@ fn resource(variant: Option<usize>) -> u16 {
     }
 }
 
-/// 任务栏和托盘只显示三行点线，默认款也不能回退到带底板的 exe 图标。
-fn mark(variant: Option<usize>, dark: bool) -> u16 {
-    let index = variant.filter(|&i| i < VARIANTS.len()).unwrap_or_else(|| {
+fn variant_index(variant: Option<usize>) -> u16 {
+    variant.filter(|&i| i < VARIANTS.len()).unwrap_or_else(|| {
         VARIANTS
             .iter()
             .position(|&id| id == crate::brand_icon::DEFAULT)
             .unwrap_or(0)
-    });
-    let first = if dark { TASKBAR_DARK } else { TASKBAR_LIGHT };
-    first + index as u16
+    }) as u16
+}
+
+fn window_icon(variant: Option<usize>) -> u16 {
+    WINDOW_RESOURCE + variant_index(variant)
+}
+
+fn tray_icon(variant: Option<usize>, dark: bool) -> u16 {
+    let first = if dark { TRAY_DARK } else { TRAY_LIGHT };
+    first + variant_index(variant)
 }
 
 /// 换成第几款；None = 换回默认那款。主线程上调
@@ -62,10 +69,17 @@ pub fn apply(app: &AppHandle, variant: Option<usize>) {
 /// 多个系统事件（例如省电模式）共用主题通知，只有任务栏图形或配色变了才刷新。
 pub fn refresh_taskbar(app: &AppHandle, variant: Option<usize>) -> bool {
     static CURRENT: AtomicU16 = AtomicU16::new(0);
-    let id = mark(variant, super::system_info::dark_taskbar());
-    if CURRENT.swap(id, Ordering::Relaxed) == id {
+    let dark = super::system_info::dark_taskbar();
+    let tray = tray_icon(variant, dark);
+    let previous = CURRENT.swap(tray, Ordering::Relaxed);
+    if previous == tray {
         return false;
     }
+    // 只切换了系统主题时，仅通知调用方刷新托盘，不重写窗口和快捷方式。
+    if previous == tray_icon(variant, !dark) {
+        return true;
+    }
+    let id = window_icon(variant);
     for window in app.webview_windows().values() {
         set_window_icon(window, id);
     }
@@ -75,31 +89,38 @@ pub fn refresh_taskbar(app: &AppHandle, variant: Option<usize>) -> bool {
 
 /// 新建的窗口补上。主线程上调
 pub fn apply_to_window(window: &WebviewWindow, variant: Option<usize>) {
-    set_window_icon(window, mark(variant, super::system_info::dark_taskbar()));
+    set_window_icon(window, window_icon(variant));
 }
 
 /// 透明图标已包含 Windows 常用缩放比例对应的帧，系统直接按像素取用。
 pub fn tray(variant: Option<usize>) -> Option<Image<'static>> {
     // SAFETY: 只读系统参数
     let side = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.max(16) as u32;
-    let id = mark(variant, super::system_info::dark_taskbar());
+    let id = tray_icon(variant, super::system_info::dark_taskbar());
     Image::from_icon_resource(id, side, side)
         .map_err(|err| tracing::warn!("取托盘图标失败：{err}"))
         .ok()
 }
 
 #[test]
-fn taskbar_and_tray_use_unframed_marks_for_both_themes() {
+fn windows_and_pinned_items_use_a_plate_only_the_tray_uses_theme_marks() {
     assert_eq!(resource(None), EXE_ICON);
     for (i, &name) in VARIANTS.iter().enumerate() {
         assert_eq!(resource(Some(i)), FIRST_RESOURCE + i as u16);
-        for (dark, first) in [(false, TASKBAR_LIGHT), (true, TASKBAR_DARK)] {
-            let id = mark(Some(i), dark);
+        let window = window_icon(Some(i));
+        assert_eq!(window, WINDOW_RESOURCE + i as u16);
+        if name == crate::brand_icon::DEFAULT {
+            assert_eq!(window_icon(None), window);
+            assert_eq!(window_icon(Some(usize::MAX)), window);
+        }
+        for (dark, first) in [(false, TRAY_LIGHT), (true, TRAY_DARK)] {
+            let id = tray_icon(Some(i), dark);
             assert_eq!(id, first + i as u16);
             assert_ne!(id, resource(Some(i)));
+            assert_ne!(id, window);
             if name == crate::brand_icon::DEFAULT {
-                assert_eq!(mark(None, dark), id);
-                assert_eq!(mark(Some(usize::MAX), dark), id);
+                assert_eq!(tray_icon(None, dark), id);
+                assert_eq!(tray_icon(Some(usize::MAX), dark), id);
             }
         }
     }
@@ -195,10 +216,11 @@ unsafe fn scan(id: u16, pinned_id: u16) {
     };
     let pinned = known_folder(&FOLDERID_RoamingAppData)
         .map(|p| p.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
-    // 默认启动、只切换系统深浅色时，不去遍历桌面和开始菜单。
+    // 安装版升级后，还要检查用户自行创建或改过名字的快捷方式。
+    let old = legacy_exe(&exe);
     static DESKTOP: AtomicU16 = AtomicU16::new(EXE_ICON);
     let mut folders = vec![(pinned, pinned_id)];
-    if DESKTOP.swap(id, Ordering::Relaxed) != id {
+    if DESKTOP.swap(id, Ordering::Relaxed) != id || old.is_some() {
         folders.push((known_folder(&FOLDERID_Programs), id));
         folders.push((known_folder(&FOLDERID_Desktop), id));
     }
@@ -207,13 +229,58 @@ unsafe fn scan(id: u16, pinned_id: u16) {
         let mut links = Vec::new();
         collect_links(&dir, 0, &mut links);
         for link in links {
-            match unsafe { retarget(&link, &exe, id) } {
-                Ok(true) => tracing::info!(id, "快捷方式的图标换好了"),
+            match unsafe { retarget(&link, &exe, old.as_deref(), id) } {
+                Ok(true) => tracing::info!(id, "已更新快捷方式"),
                 Ok(false) => {}
-                Err(err) => tracing::warn!("换快捷方式的图标失败：{err}"),
+                Err(err) => tracing::warn!("更新快捷方式失败：{err}"),
             }
         }
     }
+}
+
+/// 只有登记在当前用户 NSIS 卸载项里的安装版能接管旧路径。
+/// 即使目录相同，旧路径仍有文件或无法确认已删除时也不碰。
+fn legacy_exe(exe: &Path) -> Option<PathBuf> {
+    if cfg!(debug_assertions) || crate::paths::portable_dir().is_some() {
+        return None;
+    }
+    let read = |name: PCWSTR| {
+        let mut buf = [0u16; 1024];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: 只读取 REG_SZ，输出长度为缓冲区的字节数，失败时不使用缓冲区。
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DATO OCR"),
+                name,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        }
+        .is_ok()
+        .then(|| super::util::from_wide(&buf))
+    };
+    let dir = read(w!("InstallLocation"))?;
+    let name = read(w!("MainBinaryName"))?;
+    installed_legacy_path(exe, &dir, &name, |path| {
+        std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+fn installed_legacy_path(
+    exe: &Path,
+    dir: &str,
+    name: &str,
+    missing: impl FnOnce(&Path) -> bool,
+) -> Option<PathBuf> {
+    let dir = Path::new(dir.trim_matches('"'));
+    if !dir.is_absolute() || !name.eq_ignore_ascii_case("DATO OCR.exe") || !same_file(&dir.join(name), exe) {
+        return None;
+    }
+    let old = dir.join("chenocr.exe");
+    missing(&old).then_some(old)
 }
 
 fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -243,8 +310,8 @@ fn collect_links(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// 一个快捷方式：目标正好是本程序才改，图标已经对了就不写。返回改了没有
-unsafe fn retarget(link: &Path, exe: &Path, id: u16) -> windows::core::Result<bool> {
+/// 改目标和改图标独立判断。安装程序可能已经更新目标，但图标仍指向旧文件。
+unsafe fn retarget(link: &Path, exe: &Path, old: Option<&Path>, id: u16) -> windows::core::Result<bool> {
     let file = wide(link);
     unsafe {
         let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
@@ -253,31 +320,26 @@ unsafe fn retarget(link: &Path, exe: &Path, id: u16) -> windows::core::Result<bo
 
         let mut buf = [0u16; 1024];
         shell.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
-        if !same_file(&from_wide(&buf), exe) {
+        let target = from_wide(&buf);
+        let Some(change_target) = target_change(&target, exe, old) else {
             return Ok(false);
-        }
+        };
         let mut icon_path = [0u16; 1024];
         let mut index = 0i32;
         shell.GetIconLocation(&mut icon_path, &mut index)?;
-        let now = from_wide(&icon_path);
-        // 默认那款就不写图标，快捷方式自己用 exe 的
-        let is_default = id == EXE_ICON;
-        let done = if is_default {
-            now.as_os_str().is_empty()
-        } else {
-            same_file(&now, exe) && index == -i32::from(id)
-        };
-        // 用户自己给快捷方式挑过别的图标：留着，不替他换
-        let ours = now.as_os_str().is_empty() || same_file(&now, exe);
-        if done || !ours {
+        let icon = icon_change(&from_wide(&icon_path), index, exe, old, id);
+        if !change_target && icon.is_none() {
             return Ok(false);
         }
-        if is_default {
-            shell.SetIconLocation(w!(""), 0)?;
-        } else {
-            let target = wide(exe);
-            // 负数 = 按资源号取，不是第几个
-            shell.SetIconLocation(PCWSTR(target.as_ptr()), -i32::from(id))?;
+        let path = wide(exe);
+        if change_target {
+            // 原地修改，保留用户设置的参数、工作目录、快捷键等。
+            shell.SetPath(PCWSTR(path.as_ptr()))?;
+        }
+        match icon {
+            Some(0) => shell.SetIconLocation(w!(""), 0)?,
+            Some(index) => shell.SetIconLocation(PCWSTR(path.as_ptr()), index)?,
+            None => {}
         }
         persist.Save(PCWSTR(file.as_ptr()), true)?;
         SHChangeNotify(
@@ -288,6 +350,43 @@ unsafe fn retarget(link: &Path, exe: &Path, id: u16) -> windows::core::Result<bo
         );
     }
     Ok(true)
+}
+
+/// None 表示不属于本程序。只看完整路径，不能根据快捷方式名或文件名判断。
+fn target_change(target: &Path, exe: &Path, old: Option<&Path>) -> Option<bool> {
+    if same_file(target, exe) {
+        Some(false)
+    } else {
+        old.filter(|path| same_file(target, path)).map(|_| true)
+    }
+}
+
+/// None 保留原图标，0 恢复 exe 默认图标，负数为指定资源号。
+fn icon_change(now: &Path, index: i32, exe: &Path, old: Option<&Path>, id: u16) -> Option<i32> {
+    let empty = now.as_os_str().is_empty();
+    let legacy = old.is_some_and(|path| same_file(now, path));
+    if !empty {
+        if !legacy && !same_file(now, exe) {
+            return None; // 用户自选的外部图标
+        }
+        let managed = index == 0
+            || index == -i32::from(EXE_ICON)
+            || [FIRST_RESOURCE, TRAY_LIGHT, TRAY_DARK, WINDOW_RESOURCE]
+                .into_iter()
+                .any(|first| {
+                    let start = -i32::from(first);
+                    index <= start && index > start - VARIANTS.len() as i32
+                });
+        if !managed {
+            return legacy.then_some(index); // 自选了 exe 中的其他图标，只更新路径
+        }
+    }
+    if id == EXE_ICON {
+        (!empty).then_some(0)
+    } else {
+        let want = -i32::from(id);
+        (empty || legacy || index != want).then_some(want)
+    }
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -305,4 +404,47 @@ fn wide(path: &Path) -> Vec<u16> {
 fn from_wide(buf: &[u16]) -> PathBuf {
     let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     PathBuf::from(OsString::from_wide(&buf[..end]))
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn migration_requires_the_registered_exe_and_a_vacant_old_path() {
+        let exe = Path::new(r"\\?\D:\应用\DATO OCR\DATO OCR.exe");
+        let dir = r#""D:\应用\DATO OCR""#;
+        let name = "DATO OCR.exe";
+        let old = Path::new(r"D:\应用\DATO OCR\chenocr.exe");
+        assert_eq!(installed_legacy_path(exe, dir, name, |_| true).as_deref(), Some(old));
+        assert!(installed_legacy_path(exe, dir, name, |_| false).is_none());
+        assert!(installed_legacy_path(exe, dir, "chenocr.exe", |_| true).is_none());
+        assert!(installed_legacy_path(exe, r"D:\其他\DATO OCR", name, |_| true).is_none());
+        assert!(installed_legacy_path(exe, ".", name, |_| true).is_none());
+    }
+
+    #[test]
+    fn only_matching_shortcuts_migrate_and_custom_icons_survive() {
+        let exe = Path::new(r"D:\工具\DATO OCR.exe");
+        let old = Path::new(r"D:\工具\chenocr.exe");
+        let other = Path::new(r"C:\其他\chenocr.exe");
+        assert_eq!(target_change(old, exe, None), None);
+        assert_eq!(target_change(other, exe, Some(old)), None);
+        assert_eq!(target_change(Path::new(r"d:\工具\CHENOCR.EXE"), exe, Some(old)), Some(true));
+        assert_eq!(target_change(exe, exe, Some(old)), Some(false));
+
+        let pinned = WINDOW_RESOURCE + 2;
+        let icon = |path, index| icon_change(path, index, exe, Some(old), pinned);
+        let wanted = -i32::from(pinned);
+        assert_eq!(icon(Path::new(r"C:\我的图标.ico"), 0), None);
+        assert_eq!(icon(other, 0), None);
+        assert_eq!(icon(old, 3), Some(3));
+        assert_eq!(icon(exe, 3), None);
+        assert_eq!(icon(old, -i32::from(TRAY_DARK + 1)), Some(wanted));
+        assert_eq!(icon(old, wanted), Some(wanted));
+        assert_eq!(icon(exe, wanted), None);
+        assert_eq!(icon(Path::new(""), 0), Some(wanted));
+        assert_eq!(icon_change(old, 0, exe, Some(old), EXE_ICON), Some(0));
+        assert_eq!(icon_change(Path::new(""), 0, exe, Some(old), EXE_ICON), None);
+    }
 }

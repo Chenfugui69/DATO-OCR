@@ -21,13 +21,7 @@ pub async fn library_query(app: AppHandle, query: ShotQuery) -> AppResult<ShotPa
 
 #[tauri::command]
 pub async fn library_delete(app: AppHandle, ids: Vec<i64>) -> AppResult<()> {
-    blocking(move || {
-        for id in ids {
-            library::delete(&app, id)?;
-        }
-        Ok(())
-    })
-    .await
+    blocking(move || library::delete(&app, &ids).map(|_| ())).await
 }
 
 #[tauri::command]
@@ -55,7 +49,7 @@ pub async fn library_copy(app: AppHandle, id: i64) -> AppResult<()> {
             return Ok(());
         }
         let (image, scale) = library::load_scaled(&app, id)?;
-        let png = crate::imaging::alpha_png(&image, scale)?;
+        let png = crate::imaging::clipboard_png(&image, scale)?;
         platform::clipboard_write(&ClipboardPayload::Image { image, png, scale })?;
         wm::toast(&app, "success", "已复制到剪贴板");
         Ok(())
@@ -73,7 +67,7 @@ fn shots_payload(app: &AppHandle, ids: &[i64]) -> AppResult<ClipboardPayload> {
         [] => Err(AppError::msg("没有选中的记录")),
         [one] if one.kind != library::KIND_GIF => {
             let (image, scale) = library::load_scaled(app, one.id)?;
-            let png = crate::imaging::alpha_png(&image, scale)?;
+            let png = crate::imaging::clipboard_png(&image, scale)?;
             Ok(ClipboardPayload::Image { image, png, scale })
         }
         _ => Ok(ClipboardPayload::Files(
