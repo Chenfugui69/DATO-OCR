@@ -18,11 +18,56 @@ const DEFAULT_MINUTES: i64 = 5;
 /// 写得再长也只认这么久：过了十分钟还没用的，多半不会再用了，别一直挂着
 const MAX_MINUTES: i64 = 10;
 
+/// 验证码是怎么来的。设置里各有各的开关
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Sms,
+    Mail,
+}
+
+/// 哪几种：一条验证码从哪几条路来过、现在提示哪几种
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kinds {
+    pub sms: bool,
+    pub mail: bool,
+}
+
+impl Kinds {
+    pub fn has(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Sms => self.sms,
+            Kind::Mail => self.mail,
+        }
+    }
+
+    pub fn add(&mut self, kind: Kind) {
+        match kind {
+            Kind::Sms => self.sms = true,
+            Kind::Mail => self.mail = true,
+        }
+    }
+
+    /// 有没有一样的
+    pub fn meets(self, other: Self) -> bool {
+        (self.sms && other.sms) || (self.mail && other.mail)
+    }
+}
+
+impl From<Kind> for Kinds {
+    fn from(kind: Kind) -> Self {
+        let mut kinds = Self::default();
+        kinds.add(kind);
+        kinds
+    }
+}
+
 /// 一条收到的验证码。没有 `Debug`：里面有验证码
 #[derive(Clone)]
 pub struct Received {
     pub id: u64,
     pub code: String,
+    /// 从哪几条路来的：同一个码短信、邮件都发了的，有一种开着就提示
+    pub kinds: Kinds,
     /// 谁发来的：短信开头【】里的名字；没有就是从哪收到的（「信息」、发件人、设备名）
     pub from: String,
     /// 短信里写明了只给哪个网站用（`@example.com #123456`）
@@ -40,7 +85,7 @@ struct Recent {
 }
 
 impl Recent {
-    fn push(&mut self, code: &str, source: &str, origin: &str, now: i64) -> bool {
+    fn push(&mut self, kind: Kind, code: &str, source: &str, origin: &str, now: i64) -> bool {
         let code = code.trim();
         // 内容可能是别的设备同步过来的，什么都有可能；这里收下的，用户点一下就会替他打进别的程序
         if !typeable(code) {
@@ -49,7 +94,8 @@ impl Recent {
         self.prune(now);
         let until = now + minutes_valid(origin).unwrap_or(DEFAULT_MINUTES).clamp(1, MAX_MINUTES) * 60_000;
         if let Some(old) = self.items.iter_mut().find(|r| r.code == code) {
-            // 同一条从两条路来（自己连着邮箱，别的设备又同步过来一次）：只更新时间
+            // 同一条从两条路来（自己连着邮箱，别的设备又同步过来一次；短信和邮件各发了一遍）：记下来路，更新时间
+            old.kinds.add(kind);
             old.at_ms = now;
             old.until_ms = old.until_ms.max(until);
             old.bound = old.bound.take().or_else(|| bound_site(origin, code));
@@ -59,6 +105,7 @@ impl Recent {
         self.items.push(Received {
             id: self.next,
             code: code.to_string(),
+            kinds: kind.into(),
             from: signature(origin).unwrap_or_else(|| source.trim().chars().take(40).collect()),
             bound: bound_site(origin, code),
             at_ms: now,
@@ -78,29 +125,28 @@ impl Recent {
         self.items.len() != before
     }
 
-    /// 还能提示的，新的在前
-    fn fresh(&self, now: i64) -> Vec<Received> {
-        self.items.iter().rev().filter(|r| !r.used && now < r.until_ms).cloned().collect()
+    /// 还能提示的（`on` = 哪几种开着），新的在前
+    fn usable(&self, on: Kinds, now: i64) -> impl Iterator<Item = &Received> {
+        self.items.iter().rev().filter(move |r| r.kinds.meets(on) && !r.used && now < r.until_ms)
     }
 }
 
 static RECENT: Mutex<Recent> = Mutex::new(Recent { items: Vec::new(), next: 0 });
 
-/// 收到一个。`origin` 是短信、邮件的原文，只用来看有效期、发件人和绑定的网站，不留下来。
-/// 返回 false = 不像验证码，没收
-pub fn push(code: &str, source: &str, origin: &str) -> bool {
-    RECENT.lock().push(code, source, origin, now_ms())
+/// 收到一个。那种关着的别拿来（见 `code_hint::received`）。
+/// `origin` 是短信、邮件的原文，只用来看有效期、发件人和绑定的网站，不留下来。返回 false = 不像验证码，没收
+pub fn push(kind: Kind, code: &str, source: &str, origin: &str) -> bool {
+    RECENT.lock().push(kind, code, source, origin, now_ms())
 }
 
-/// 还没过期、没填过的，新的在前
-pub fn fresh() -> Vec<Received> {
-    RECENT.lock().fresh(now_ms())
+/// 还没过期、没填过、那种开着的，新的在前
+pub fn fresh(on: Kinds) -> Vec<Received> {
+    RECENT.lock().usable(on, now_ms()).cloned().collect()
 }
 
 /// 有没有能提示的
-pub fn any() -> bool {
-    let now = now_ms();
-    RECENT.lock().items.iter().any(|r| !r.used && now < r.until_ms)
+pub fn any(on: Kinds) -> bool {
+    RECENT.lock().usable(on, now_ms()).next().is_some()
 }
 
 /// 按编号取（点开看、填入时）
@@ -173,16 +219,49 @@ mod tests {
     use super::*;
 
     const T: i64 = 1_800_000_000_000;
+    const BOTH: Kinds = Kinds { sms: true, mail: true };
+
+    fn list_on(r: &Recent, on: Kinds, now: i64) -> Vec<String> {
+        r.usable(on, now).map(|r| r.code.clone()).collect()
+    }
 
     fn list(r: &Recent, now: i64) -> Vec<String> {
-        r.fresh(now).into_iter().map(|r| r.code).collect()
+        list_on(r, BOTH, now)
+    }
+
+    /// 只提示开着的那种；收下之后才关掉的，马上就不算了
+    #[test]
+    fn only_the_kinds_that_are_on_are_offered() {
+        let mut r = Recent::default();
+        r.push(Kind::Sms, "111111", "信息", "", T);
+        r.push(Kind::Mail, "222222", "GitHub", "", T + 1);
+        assert_eq!(list(&r, T + 2), ["222222", "111111"]);
+        assert_eq!(list_on(&r, Kind::Sms.into(), T + 2), ["111111"]);
+        assert_eq!(list_on(&r, Kind::Mail.into(), T + 2), ["222222"]);
+        assert!(list_on(&r, Kinds::default(), T + 2).is_empty());
+    }
+
+    /// 同一个码短信、邮件各来了一遍：哪种开着都提示，还是一条
+    #[test]
+    fn a_code_that_came_both_ways_needs_only_one_kind_on() {
+        for (first, second) in [(Kind::Sms, Kind::Mail), (Kind::Mail, Kind::Sms)] {
+            let mut r = Recent::default();
+            r.push(first, "482913", "", "", T);
+            assert!(list_on(&r, second.into(), T).is_empty());
+            r.push(second, "482913", "", "", T + 1000);
+            assert_eq!(r.items.len(), 1);
+            for on in [first.into(), second.into(), BOTH] {
+                assert_eq!(list_on(&r, on, T + 1000), ["482913"], "{on:?}");
+            }
+            assert!(list_on(&r, Kinds::default(), T + 1000).is_empty());
+        }
     }
 
     #[test]
     fn expires_and_keeps_the_newest_five() {
         let mut r = Recent::default();
         for i in 0..7 {
-            assert!(r.push(&format!("10000{i}"), "信息", "", T + i));
+            assert!(r.push(Kind::Sms, &format!("10000{i}"), "信息", "", T + i));
         }
         assert_eq!(list(&r, T + 10), ["100006", "100005", "100004", "100003", "100002"]);
         assert!(!r.prune(T + 10));
@@ -193,8 +272,8 @@ mod tests {
     #[test]
     fn the_same_code_again_only_refreshes() {
         let mut r = Recent::default();
-        r.push("482913", "信息", "【淘宝】验证码 482913，5分钟内有效", T);
-        r.push("482913", "MacBook", "", T + 60_000);
+        r.push(Kind::Sms, "482913", "信息", "【淘宝】验证码 482913，5分钟内有效", T);
+        r.push(Kind::Sms, "482913", "MacBook", "", T + 60_000);
         assert_eq!(r.items.len(), 1);
         assert_eq!(r.items[0].from, "淘宝");
         assert_eq!(r.items[0].until_ms, T + 6 * 60_000);
@@ -203,18 +282,18 @@ mod tests {
     #[test]
     fn used_ones_are_not_offered_again() {
         let mut r = Recent::default();
-        r.push("482913", "信息", "", T);
+        r.push(Kind::Sms, "482913", "信息", "", T);
         r.items[0].used = true;
         assert!(list(&r, T).is_empty());
         // 又同步过来一次，还是用过的
-        r.push("482913", "MacBook", "", T + 1000);
+        r.push(Kind::Sms, "482913", "MacBook", "", T + 1000);
         assert!(list(&r, T + 1000).is_empty());
     }
 
     #[test]
     fn the_clock_going_back_drops_them() {
         let mut r = Recent::default();
-        r.push("482913", "信息", "", T);
+        r.push(Kind::Sms, "482913", "信息", "", T);
         assert!(!r.prune(T - 1000), "差一点点是校时");
         assert!(r.prune(T - 3_600_000));
     }
@@ -225,9 +304,9 @@ mod tests {
         let mut r = Recent::default();
         for bad in ["", "123", "12345678901", "1234\n", "12 34", "1234\r\nrm", "验证码1234", "12-34", "１２３４"] {
             // 两头的空白会先去掉，中间的不行
-            assert_eq!(r.push(bad, "", "", T), bad.trim() == "1234", "{bad:?}");
+            assert_eq!(r.push(Kind::Sms, bad, "", "", T), bad.trim() == "1234", "{bad:?}");
         }
-        assert!(r.push("AB12CD", "", "", T));
+        assert!(r.push(Kind::Sms, "AB12CD", "", "", T));
     }
 
     #[test]
@@ -249,7 +328,7 @@ mod tests {
             assert_eq!(minutes_valid(text), want, "{text}");
         }
         let mut r = Recent::default();
-        r.push("1234", "", "验证码 1234，60分钟内有效", T);
+        r.push(Kind::Sms, "1234", "", "验证码 1234，60分钟内有效", T);
         assert_eq!(r.items[0].until_ms, T + 10 * 60_000, "最多认十分钟");
     }
 

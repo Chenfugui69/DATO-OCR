@@ -27,9 +27,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{AppError, AppResult};
-use crate::otp::recent;
+use crate::otp::recent::{self, Kind, Kinds};
 use crate::platform::fields::{self, Field, Row};
 use crate::platform::{self, FloatingKind, PhysicalRect};
+use crate::settings::CodeSettings;
 use crate::state::state;
 use crate::{events, lifecycle, totp, wm};
 
@@ -87,10 +88,20 @@ pub fn reconfigure(app: &AppHandle) {
     });
 }
 
+/// 收到的验证码提示哪几种。总开关关着就是一种都不提示
+fn kinds(codes: &CodeSettings) -> Kinds {
+    Kinds { sms: codes.hint_enabled && codes.hint_sms, mail: codes.hint_enabled && codes.hint_mail }
+}
+
 /// 要不要盯着输入框：开着、而且手里有东西可填。都没有就不启动
 fn wanted(app: &AppHandle) -> bool {
     let codes = state(app).settings.read().codes.clone();
-    codes.hint_enabled && ((codes.hint_received && recent::any()) || (codes.hint_totp && totp::any(app)))
+    needed(&codes, recent::any, || totp::any(app))
+}
+
+/// `received`：手里有没有这几种收到的验证码；`totp`：有没有两步验证（要查数据库，用不着就不查）
+fn needed(codes: &CodeSettings, received: impl FnOnce(Kinds) -> bool, totp: impl FnOnce() -> bool) -> bool {
+    codes.hint_enabled && (received(kinds(codes)) || (codes.hint_totp && totp()))
 }
 
 fn apply(app: &AppHandle) {
@@ -129,11 +140,10 @@ pub fn tick(app: &AppHandle) {
 }
 
 /// 收到一个验证码（短信、邮件、别的设备同步来的）。`origin` 是原文，只看不留
-pub fn received(app: &AppHandle, code: &str, source: &str, origin: &str) {
-    let codes = state(app).settings.read().codes.clone();
-    let on = codes.hint_enabled && codes.hint_received;
-    // 关着就不留：用不上的验证码没道理在内存里放着
-    if on && recent::push(code, source, origin) {
+pub fn received(app: &AppHandle, kind: Kind, code: &str, source: &str, origin: &str) {
+    let on = kinds(&state(app).settings.read().codes).has(kind);
+    // 这种关着就不留：用不上的验证码没道理在内存里放着
+    if on && recent::push(kind, code, source, origin) {
         reconfigure(app);
     }
 }
@@ -646,6 +656,29 @@ pub fn block_asked_site(app: &AppHandle) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 短信、邮件、两步验证各管各的；都关着、或者开着的那几种手里没有，就不盯输入框
+    #[test]
+    fn watching_needs_something_to_offer() {
+        let codes = |hint_sms, hint_mail, hint_totp| CodeSettings { hint_sms, hint_mail, hint_totp, ..Default::default() };
+        let (sms, mail, none) = (Kinds::from(Kind::Sms), Kinds::from(Kind::Mail), Kinds::default());
+        for (codes, have, totp, want) in [
+            (codes(true, false, false), sms, true, true),
+            (codes(true, false, false), mail, true, false),
+            (codes(false, true, false), mail, true, true),
+            (codes(false, true, false), sms, true, false),
+            (codes(false, false, true), sms, true, true),
+            (codes(false, false, true), sms, false, false),
+            (codes(true, true, true), none, false, false),
+            (codes(false, false, false), sms, true, false),
+            (CodeSettings { hint_enabled: false, ..codes(true, true, true) }, sms, true, false),
+        ] {
+            assert_eq!(needed(&codes, |on| have.meets(on), || totp), want, "{codes:?} {have:?} {totp}");
+        }
+        let off = CodeSettings { hint_enabled: false, ..codes(true, true, true) };
+        assert_eq!(kinds(&off), none, "总开关关着，收到了也不留");
+        assert_eq!(kinds(&codes(false, true, true)), mail);
+    }
 
     /// 页面里的留边和这里给的窗口大小要对得上，窄了阴影会被窗口的边切断
     #[test]

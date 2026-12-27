@@ -304,7 +304,7 @@ impl Watcher {
         let codes = state(&self.app).settings.read().codes.clone();
         let services = if codes.hint_totp { totp::recent(&self.app, usize::MAX).unwrap_or_default() } else { Vec::new() };
         // 手里正拿着刚收到的验证码：哪一页都可能是
-        let worth = (codes.hint_received && recent::any())
+        let worth = recent::any(super::kinds(&codes))
             || detect::worth_asking(&title, services.iter().map(|b| b.issuer.as_str()));
         if worth {
             self.open_tree(front.pid);
@@ -399,7 +399,7 @@ impl Watcher {
         }
         // 点过叉的地方：之后新收到的验证码还是要说一声，用户正等着它
         let closed = self.closed.get(site.key()).copied().filter(|at| now_ms() - at < CLOSED_FOR_MS);
-        let mut received = if codes.hint_received { recent::fresh() } else { Vec::new() };
+        let mut received = recent::fresh(super::kinds(&codes));
         received.retain(|r| closed.is_none_or(|at| r.at_ms > at));
         let saved = if codes.hint_totp && closed.is_none() { totp::recent(&self.app, usize::MAX).unwrap_or_default() } else { Vec::new() };
         let offer = rules::decide(verdict, &site, &Stock { received: &received, totp: &saved });

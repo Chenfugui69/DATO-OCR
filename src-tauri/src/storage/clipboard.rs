@@ -1138,6 +1138,9 @@ mod tests {
         assert_eq!(db.with(|c| expired_otp_ids(c, later)).unwrap(), vec![a]);
         assert!(db.with(|c| expired_otp_ids(c, 0)).unwrap().is_empty());
 
+        // 发给别的电脑时还写着是 iPhone 来的：那边靠它分短信和邮件（`sync::code_kind`）
+        let sent = db.with(|c| sync_source(c, b)).unwrap();
+        assert_eq!((sent.device_id, sent.device_kind.as_deref()), (None, Some("iphone")));
         let item = db.with(|c| get_item(c, b)).unwrap();
         assert_eq!(item.kind, "otp");
         assert_eq!(

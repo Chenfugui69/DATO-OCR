@@ -8,7 +8,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::AppResult;
@@ -31,6 +31,7 @@ pub struct Settings {
     pub ai: AiSettings,
     pub mcp: McpSettings,
     pub record: RecordSettings,
+    #[serde(deserialize_with = "read_codes")]
     pub codes: CodeSettings,
     /// 老设置文件里没有这一节时不用 `Default`（那是给全新安装的，带存储上限），见 `StorageSettings::upgraded`
     #[serde(default = "StorageSettings::upgraded")]
@@ -337,8 +338,10 @@ impl Default for Settings {
 pub struct CodeSettings {
     /// 总开关：在输入框旁边提示验证码。关了照旧进剪贴板，只是不弹小条
     pub hint_enabled: bool,
-    /// 提示收到的验证码（短信、邮件、别的设备同步来的）
-    pub hint_received: bool,
+    /// 提示短信里的验证码（iPhone 转发到这台 Mac 的、手机发来的、别的电脑同步来的短信）
+    pub hint_sms: bool,
+    /// 提示邮件里的验证码（自己连着邮箱读到的、别的电脑同步来的邮件）
+    pub hint_mail: bool,
     /// 提示两步验证的验证码
     pub hint_totp: bool,
     /// 小条上先用星号盖住，点眼睛才显示
@@ -355,7 +358,8 @@ impl Default for CodeSettings {
     fn default() -> Self {
         Self {
             hint_enabled: true,
-            hint_received: true,
+            hint_sms: hint_sms_by_default(crate::platform::os_major()),
+            hint_mail: true,
             hint_totp: true,
             hint_mask: true,
             hint_hover: true,
@@ -363,6 +367,26 @@ impl Default for CodeSettings {
             extra: Map::new(),
         }
     }
+}
+
+/// 短信验证码默认提不提示。macOS 26 起系统自己会在各个程序的输入框旁边弹，两个一起弹就重了，默认让给系统；
+/// 更早的 macOS 和 Windows 上默认开。`os_major` 见 [`crate::platform::os_major`]：不是 macOS 给 0，
+/// 用旧 SDK 编出来的在 macOS 26 上问到的是 16
+fn hint_sms_by_default(os_major: isize) -> bool {
+    os_major < 16
+}
+
+/// 读「验证码」这一节。短信和邮件以前合用一个开关 `hintReceived`：它是什么，拆开的两个就都是什么；
+/// 文件里已经有新开关的听新开关的。要在读的时候换，不能等到 `sanitized`：那时没写的已经补成默认值，
+/// 分不出是不是用户自己选的。换完就删掉，之后存的配置里不再有它
+fn read_codes<'de, D: Deserializer<'de>>(from: D) -> Result<CodeSettings, D::Error> {
+    let mut map = Map::<String, Value>::deserialize(from)?;
+    if let Some(Value::Bool(old)) = map.remove("hintReceived") {
+        for key in ["hintSms", "hintMail"] {
+            map.entry(key).or_insert(Value::Bool(old));
+        }
+    }
+    serde_json::from_value(Value::Object(map)).map_err(serde::de::Error::custom)
 }
 
 /// 「不提示的网站」最多记多少个
@@ -2867,13 +2891,51 @@ mod tests {
         // 0 = 还没记过，校正时不能被夹成最小值
         assert_eq!((s.ai.panel.window_width, s.ai.panel.window_height), (0, 0));
         assert_eq!(s.codes, CodeSettings::default());
-        assert!(s.codes.hint_enabled && s.codes.hint_received && s.codes.hint_totp && s.codes.hint_mask && s.codes.hint_hover);
+        assert!(s.codes.hint_enabled && s.codes.hint_mail && s.codes.hint_totp && s.codes.hint_mask && s.codes.hint_hover);
+        assert_eq!(s.codes.hint_sms, hint_sms_by_default(crate::platform::os_major()));
         // 原来的值照旧
         assert_eq!(s.hotkeys.capture, "F6");
         assert_eq!(s.hotkeys.paste_next, "Alt+N");
         assert_eq!(s.appearance.theme, "dark");
         assert_eq!((s.ai.panel.width, s.ai.panel.height), (700, 800));
         assert!(!s.general.close_to_tray);
+    }
+
+    /// 短信验证码：系统自己会弹的（macOS 26 起，旧 SDK 编出来的问到的是 16）默认关，别的都默认开
+    #[test]
+    fn text_codes_are_left_to_the_system_where_it_offers_them() {
+        for (os_major, want) in [(0, true), (13, true), (15, true), (16, false), (26, false), (27, false)] {
+            assert_eq!(hint_sms_by_default(os_major), want, "{os_major}");
+        }
+    }
+
+    /// 「短信和邮件里的」拆成两个开关：老的是什么两个就都是什么，写了新的听新的，换完不留旧的
+    #[test]
+    fn the_old_received_switch_splits_in_two() {
+        let default = CodeSettings::default();
+        for (codes, sms, mail) in [
+            (r#"{"hintReceived":true}"#, true, true),
+            (r#"{"hintReceived":false}"#, false, false),
+            (r#"{"hintMask":true}"#, default.hint_sms, default.hint_mail),
+            // 用过新版、退回旧版又升上来：旧版会把 hintReceived 补回来，两样都有
+            (r#"{"hintReceived":true,"hintSms":false,"hintMail":true}"#, false, true),
+            (r#"{"hintReceived":false,"hintSms":true}"#, true, false),
+            // 手改成了别的东西：当没写
+            (r#"{"hintReceived":"yes"}"#, default.hint_sms, default.hint_mail),
+        ] {
+            let text = format!(r#"{{"appearance":{{"theme":"dark"}},"codes":{codes}}}"#);
+            let (s, saved, backups) = load_from(text.as_bytes());
+            assert_eq!((s.codes.hint_sms, s.codes.hint_mail, backups), (sms, mail, 0), "{codes}");
+            assert!(s.codes.extra.is_empty() && saved.pointer("/codes/hintReceived").is_none(), "{codes}");
+            assert_eq!(saved.pointer("/codes/hintSms"), Some(&Value::Bool(sms)), "{codes}");
+            // 存盘再读，不会又变
+            let (again, saved_again, _) = load_from(saved.to_string().as_bytes());
+            assert_eq!((&again.codes, &saved_again), (&s.codes, &saved), "{codes}");
+        }
+        // 这一节里别的值写错了：只丢那一个，开关照样换过来
+        let (s, _, backups) = load_from(br#"{"codes":{"hintReceived":false,"hintMask":"no"}}"#);
+        assert!(!s.codes.hint_sms && !s.codes.hint_mail && s.codes.hint_mask);
+        assert_eq!(backups, 1);
     }
 
     #[test]

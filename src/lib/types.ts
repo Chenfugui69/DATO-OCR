@@ -202,8 +202,10 @@ export type AppIconId = (typeof APP_ICONS)[number];
 export interface CodeSettings {
   /** 总开关；关了照旧进剪贴板，只是不弹小条 */
   hintEnabled: boolean;
-  /** 提示收到的验证码（短信、邮件、别的设备同步来的） */
-  hintReceived: boolean;
+  /** 提示短信里的验证码（iPhone 转发来的、手机发来的、别的电脑同步来的短信）。macOS 26 起默认关：系统自己会弹 */
+  hintSms: boolean;
+  /** 提示邮件里的验证码（自己连着邮箱读到的、别的电脑同步来的邮件） */
+  hintMail: boolean;
   /** 提示两步验证的验证码 */
   hintTotp: boolean;
   /** 先用星号盖住，点眼睛才显示 */

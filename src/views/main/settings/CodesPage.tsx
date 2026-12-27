@@ -68,8 +68,12 @@ function HintGroup({ settings, set }: SettingsPageProps) {
             </Row>
           )}
           <Grid>
-            <Row title={t('settings.page.hintReceived')}>
-              <Switch checked={codes.hintReceived} onChange={(v) => set((d) => void (d.codes.hintReceived = v))} />
+            {/* Mac 上系统自己也会弹短信验证码；Windows 上没有这回事，不用说 */}
+            <Row title={t('settings.page.hintSms')} hint={isMac && t('settings.page.hintSmsMac')}>
+              <Switch checked={codes.hintSms} onChange={(v) => set((d) => void (d.codes.hintSms = v))} />
+            </Row>
+            <Row title={t('settings.page.hintMail')}>
+              <Switch checked={codes.hintMail} onChange={(v) => set((d) => void (d.codes.hintMail = v))} />
             </Row>
             <Row title={t('nav.totp')}>
               <Switch checked={codes.hintTotp} onChange={(v) => set((d) => void (d.codes.hintTotp = v))} />

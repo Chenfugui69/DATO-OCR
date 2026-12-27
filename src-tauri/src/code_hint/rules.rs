@@ -241,6 +241,7 @@ mod tests {
         Received {
             id,
             code: "123456".into(),
+            kinds: crate::otp::recent::Kind::Sms.into(),
             from: "淘宝".into(),
             bound: bound.map(String::from),
             at_ms: 0,

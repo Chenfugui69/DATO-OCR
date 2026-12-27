@@ -25,6 +25,7 @@ use crate::state::state;
 use crate::storage::{clipboard as repo, now_ms};
 use crate::wm;
 
+use recent::{Kind, Kinds};
 pub use sms_text::extract;
 
 /// 同步记录里标记"这是验证码"
@@ -35,19 +36,47 @@ const EXPIRE_CHECK: Duration = Duration::from_secs(5);
 /// 同一个验证码这么久之内只算一次
 const SEEN_WINDOW: Duration = Duration::from_secs(180);
 
+struct Seen {
+    code: String,
+    at: Instant,
+    /// 从哪几条路来过
+    kinds: Kinds,
+}
+
 /// 最近见过的验证码。同一个验证码可能从几条路来：这台设备自己连邮箱读到一次，别的设备读到后又同步过来一次；
 /// 邮件在两个文件夹里各出现一次……只提示第一次。
-static SEEN: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
 
-/// 这个验证码是不是刚才没见过（顺手记下）。返回 false = 刚处理过，别再提示了。
-pub fn first_sight(code: &str) -> bool {
-    let mut seen = SEEN.lock();
-    seen.retain(|(_, at)| at.elapsed() < SEEN_WINDOW);
-    if seen.iter().any(|(c, _)| c == code) {
-        return false;
+/// 这个验证码刚才见没见过
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sight {
+    /// 头一次
+    First,
+    /// 见过，不过是另一种（先来的短信，这次是邮件）：不用再复制、再提示一遍，
+    /// 输入框旁边的提示还是要告诉一声 —— 先来的那种可能关着
+    OtherKind,
+    /// 刚处理过
+    Again,
+}
+
+/// 看见了一个验证码（顺手记下）
+pub fn sight(code: &str, kind: Kind) -> Sight {
+    note(&mut SEEN.lock(), code, kind)
+}
+
+fn note(seen: &mut Vec<Seen>, code: &str, kind: Kind) -> Sight {
+    seen.retain(|s| s.at.elapsed() < SEEN_WINDOW);
+    match seen.iter_mut().find(|s| s.code == code) {
+        Some(s) if s.kinds.has(kind) => Sight::Again,
+        Some(s) => {
+            s.kinds.add(kind);
+            Sight::OtherKind
+        }
+        None => {
+            seen.push(Seen { code: code.to_string(), at: Instant::now(), kinds: kind.into() });
+            Sight::First
+        }
     }
-    seen.push((code.to_string(), Instant::now()));
-    true
 }
 
 pub fn start(app: &AppHandle) {
@@ -91,6 +120,7 @@ pub fn start(app: &AppHandle) {
                     // 短信只有 iPhone 收得到，转发到 Mac 的也是从 iPhone 来的
                     let source = crate::i18n::text("信息");
                     let from = Found {
+                        kind: Kind::Sms,
                         origin: &msg.text,
                         source: &source,
                         app_path: msg.app_path.as_deref(),
@@ -104,6 +134,7 @@ pub fn start(app: &AppHandle) {
 
 /// 验证码是从哪认出来的
 struct Found<'a> {
+    kind: Kind,
     /// 原文（短信全文 / 邮件的主题和开头一段）
     origin: &'a str,
     /// 历史里显示的来源（「信息」/ 发件人）
@@ -115,12 +146,15 @@ struct Found<'a> {
 }
 
 fn deliver(app: &AppHandle, code: &str, from: &Found) {
-    if !first_sight(code) {
+    let sight = sight(code, from.kind);
+    if sight != Sight::Again {
+        // 光标可能正在验证码框里等着：先给输入框旁边的提示，再去写剪贴板、存历史。历史关着也照样提示
+        crate::code_hint::received(app, from.kind, code, from.source, from.origin);
+    }
+    if sight != Sight::First {
         tracing::debug!("这个验证码刚处理过，不再提示");
         return;
     }
-    // 光标可能正在验证码框里等着：先给输入框旁边的提示，再去写剪贴板、存历史。历史关着也照样提示
-    crate::code_hint::received(app, code, from.source, from.origin);
     let st = state(app);
     let id = if st.settings.read().clipboard.enabled {
         crate::clipboard::store_otp(
@@ -193,6 +227,18 @@ fn remove_expired(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只复制、提示第一次；换了一条路来的要认得出来，输入框旁边的提示靠它
+    #[test]
+    fn the_same_code_by_another_way_is_told_apart() {
+        let mut seen = Vec::new();
+        assert_eq!(note(&mut seen, "482913", Kind::Sms), Sight::First);
+        assert_eq!(note(&mut seen, "482913", Kind::Sms), Sight::Again);
+        assert_eq!(note(&mut seen, "482913", Kind::Mail), Sight::OtherKind);
+        assert_eq!(note(&mut seen, "482913", Kind::Mail), Sight::Again);
+        assert_eq!(note(&mut seen, "482913", Kind::Sms), Sight::Again);
+        assert_eq!(note(&mut seen, "739102", Kind::Mail), Sight::First);
+    }
 
     /// 打码开着时，右下角那句话里不能有数字
     #[test]

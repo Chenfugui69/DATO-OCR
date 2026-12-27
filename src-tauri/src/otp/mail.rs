@@ -659,6 +659,7 @@ fn check_new(
                 app,
                 &found.code,
                 &Found {
+                    kind: super::Kind::Mail,
                     origin: &found.origin,
                     source: &found.sender,
                     app_path: None,

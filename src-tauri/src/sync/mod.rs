@@ -29,6 +29,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Listener};
 
 use crate::error::{AppError, AppResult};
+use crate::otp::recent::Kind;
+use crate::otp::Sight;
 use crate::platform;
 use crate::state::state;
 use crate::storage::sync::{self as peers, Peer};
@@ -623,8 +625,8 @@ fn take(app: &AppHandle, record: SyncRecord, via: Via, live: bool) {
         }
     }
     // 这台设备自己也刚读到同一个验证码（两边都连着同一个邮箱）就不再提示一遍
-    if live && is_code && crate::otp::first_sight(record.text.as_deref().unwrap_or_default()) {
-        let code = record.text.as_deref().unwrap_or_default();
+    let code = record.text.as_deref().unwrap_or_default();
+    if live && is_code && crate::otp::sight(code, code_kind(&record)) == Sight::First {
         let from = &record.origin_name;
         let mask = st.settings.read().clipboard.otp_mask;
         let message = if written {
@@ -641,7 +643,22 @@ fn take(app: &AppHandle, record: SyncRecord, via: Via, live: bool) {
 /// 用户特意从手机发来的一段话，不能因为里面有验证码就按「到时自动删」处理
 fn offer_code(app: &AppHandle, record: &SyncRecord) {
     if let Some((code, origin)) = code_in(record) {
-        crate::code_hint::received(app, &code, &record.origin_name, origin);
+        crate::code_hint::received(app, code_kind(record), &code, &record.origin_name, origin);
+    }
+}
+
+/// 是不是手机、平板来的
+fn from_phone(record: &SyncRecord) -> bool {
+    matches!(record.device.as_deref(), Some("iphone" | "ipad" | "android"))
+}
+
+/// 里面的验证码算短信还是邮件。电脑从短信里认出来的，`device` 写的也是 iphone（见 `otp::start`，转手几台都不变）；
+/// 从邮件里认出来的写的是那台电脑（mac、macbook、pc、laptop）
+fn code_kind(record: &SyncRecord) -> Kind {
+    if from_phone(record) {
+        Kind::Sms
+    } else {
+        Kind::Mail
     }
 }
 
@@ -653,8 +670,7 @@ fn code_in(record: &SyncRecord) -> Option<(String, &str)> {
     if record.tag.as_deref() == Some(crate::otp::TAG) {
         return Some((text.trim().to_string(), record.detail.as_deref().unwrap_or_default()));
     }
-    let from_phone = matches!(record.device.as_deref(), Some("iphone" | "ipad" | "android"));
-    if record.tag.is_some() || record.kind != "text" || !from_phone || text.chars().count() > LONGEST {
+    if record.tag.is_some() || record.kind != "text" || !from_phone(record) || text.chars().count() > LONGEST {
         return None;
     }
     crate::otp::extract(text).map(|code| (code, text))
@@ -1461,5 +1477,18 @@ mod tests {
         assert_eq!(code(&record("text", &long, None, Some("iphone"), None)), None, "一篇文章");
         // 带着标记也不全信：内容要在收下时再查（recent::push）
         assert_eq!(code(&record("text", "a\nb", Some("otp"), None, None)), Some(("a\nb".into(), String::new())));
+    }
+
+    /// 短信、邮件各有各的开关：别的电脑读的短信写的是 iphone，读的邮件写的是那台电脑；手机发来的都算短信
+    #[test]
+    fn synced_codes_know_texts_from_mail() {
+        for device in ["iphone", "ipad", "android"] {
+            for tag in [Some("otp"), None] {
+                assert_eq!(code_kind(&record("text", "482913", tag, Some(device), None)), Kind::Sms, "{device}");
+            }
+        }
+        for device in [Some("mac"), Some("macbook"), Some("pc"), Some("laptop"), None] {
+            assert_eq!(code_kind(&record("text", "482913", Some("otp"), device, None)), Kind::Mail, "{device:?}");
+        }
     }
 }

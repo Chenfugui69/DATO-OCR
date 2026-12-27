@@ -1,7 +1,7 @@
 {
   "added": [
     "两步验证：网站给的二维码一截图就能加进来，验证码在软件里看，点一下就复制；密钥加密保存，可以备份和恢复",
-    "验证码提示：光标在验证码框里时，旁边会弹出验证码，点一下填进去；在设置里打开短信、邮箱验证码后，收到的也能这样填",
+    "验证码提示：光标在验证码框里时，旁边会弹出验证码，点一下填进去；在设置里打开短信、邮箱验证码后，收到的也能这样填；短信、邮箱、两步验证可以分别开关",
     "拼图：一次截图连着框几块，拼成一张；编辑图片时按 B，还能从截图库再选最多 9 张。拼好后可以挪位置、调间距，没导出就关窗也会先存进截图库",
     "自动打码：一键盖住头像、昵称、手机号、邮箱、证件号、银行卡号和密钥，分低、中、高三档，每档盖什么可以自己选。发给别人之前，请再看一眼有没有漏掉的",
     "批量识字：一次识别一批图片和 PDF，结果可以导出成 txt 或 md",
@@ -42,13 +42,14 @@
     "划词翻译里设了不翻译的语言，按钮有时还是会弹出来",
     "剪贴板多选粘贴的顺序和勾选的顺序不一致",
     "Mac 上剪贴板面板盖住程序坞时，右键菜单和悬浮大图被面板挡住",
+    "Mac 上点贴图、右键菜单、剪贴板面板时，开着的主窗口会跟着跳出来",
     "Mac 上很高的长截图识别不出文字",
     "设置文件有一处损坏，就会把所有设置恢复成默认"
   ],
   "en": {
     "added": [
       "Two-factor codes: take a screenshot of a site's QR code to add it, then click a code to copy it. Keys are stored encrypted, and you can back them up and restore them",
-      "Code hints: when the cursor is in a verification code box, the code pops up next to it and one click fills it in. Codes from Messages and email work too once you turn them on in Settings",
+      "Code hints: when the cursor is in a verification code box, the code pops up next to it and one click fills it in. Codes from Messages and email work too once you turn them on in Settings, with separate switches for texts, email and two-factor codes",
       "Collage: select several areas in one screenshot and get a single image. While editing an image, press B to add up to nine more from the library. You can then move pieces and adjust spacing, and closing without exporting saves the collage to the library first",
       "Auto redact covers avatars, names, phone numbers, emails, ID numbers, card numbers and keys in one click. There are three levels, and you choose what each one hides. Please check the result before you share it",
       "Batch text recognition: recognize many images and PDFs at once and export the results as txt or md",
@@ -89,6 +90,7 @@
       "The translate button sometimes appeared for languages you had chosen to skip",
       "Clipboard items could be pasted in a different order from the one you selected",
       "On Mac, the clipboard panel covered its own right-click menu and hover preview when it was set to sit over the Dock",
+      "On Mac, clicking a pinned image, a right-click menu or the clipboard panel brought up the main window if it was open",
       "On Mac, no text was recognized in very tall scrolling captures",
       "One damaged value in the settings file reset all settings"
     ]
