@@ -1,7 +1,7 @@
 //! 别的程序里正在打字的那个输入框（输入框旁边的验证码提示用，见 `crate::code_hint`）。
 //!
 //! 两半：
-//! - **盯着焦点换没换**（[`watch`]）：一条线程上装 `SetWinEventHook`，只听前台换了、焦点换了、前台窗口的标题变了。
+//! - **盯着焦点换没换**（[`watch`]）：一条线程上装 `SetWinEventHook`，听前台、焦点变化，以及前台程序的标题变化和控件操作。
 //!   不用 UIA 自己的焦点事件：那会让所有程序都多做事。
 //! - **问那个输入框**（[`focused`]、[`at`]……）：UIA 都排在自己的一条线程（`code-hint-uia`）上，不和划词共用，
 //!   等太久就当对方没回话。
@@ -36,8 +36,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, InternalGetWindowText, PeekMessageW,
-    PostThreadMessageW, TranslateMessage, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, MSG,
-    OBJID_WINDOW, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+    PostThreadMessageW, TranslateMessage, EVENT_OBJECT_FOCUS, EVENT_OBJECT_INVOKED, EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_QUIT,
 };
 
 use super::util::{from_wide, handle_of};
@@ -445,8 +446,8 @@ pub fn focus(key: &FieldKey) -> bool {
 
 thread_local! {
     static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
-    /// 听前台那个程序改标题的钩子（换了程序就换一个）
-    static TITLE: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
+    /// 只听当前前台程序的标题和控件操作，切换程序就换掉。
+    static FRONT_HOOKS: Cell<Vec<HWINEVENTHOOK>> = const { Cell::new(Vec::new()) };
 }
 
 struct State {
@@ -503,45 +504,48 @@ unsafe fn run(state: &State) {
         if hooks.iter().any(HWINEVENTHOOK::is_invalid) {
             tracing::warn!("验证码提示：盯焦点的钩子没装全");
         }
-        follow_title();
+        follow_front();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        for hook in hooks.into_iter().chain(TITLE.take()).filter(|h| !h.is_invalid()) {
+        for hook in hooks.into_iter().chain(FRONT_HOOKS.take()).filter(|h| !h.is_invalid()) {
             let _ = UnhookWinEvent(hook);
         }
     }
 }
 
-/// 只听前台那个程序：全都听的话，每个程序里每个控件改名字都要来一下
-fn follow_title() {
+/// 浏览器在同一页展开下一步时，有时只报按钮激活或鼠标捕获结束，不另装全局鼠标钩子。
+fn follow_front() {
     // SAFETY: 都在装钩子的那条线程上。
     unsafe {
-        if let Some(old) = TITLE.take() {
+        for old in FRONT_HOOKS.take() {
             let _ = UnhookWinEvent(old);
         }
         let Some((_, pid)) = front_window() else { return };
-        let hook = SetWinEventHook(
-            EVENT_OBJECT_NAMECHANGE,
-            EVENT_OBJECT_NAMECHANGE,
-            None,
-            Some(on_event),
-            pid as u32,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-        TITLE.set((!hook.is_invalid()).then_some(hook));
+        let events = [EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_INVOKED, EVENT_SYSTEM_CAPTUREEND];
+        let hooks = events.into_iter().map(|event| {
+            SetWinEventHook(event, event, None, Some(on_event), pid as u32, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+        });
+        FRONT_HOOKS.set(hooks.filter(|h| !h.is_invalid()).collect());
     }
 }
 
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, _child: i32, _thread: u32, _time: u32) {
     let what = match event {
         EVENT_SYSTEM_FOREGROUND => {
-            follow_title();
+            follow_front();
             Event::App
         }
         EVENT_OBJECT_FOCUS => Event::Focus,
+        // 只在已经为验证码打开过无障碍树的程序里补查。普通网页的按键、点击不主动开树。
+        EVENT_OBJECT_INVOKED | EVENT_SYSTEM_CAPTUREEND => {
+            let Some(pid) = front_pid() else { return };
+            if !OPENED.lock().as_ref().is_some_and(|opened| opened.contains(&pid)) {
+                return;
+            }
+            Event::Click
+        }
         // SAFETY: 无参数的查询。只要窗口自己的标题，里面的控件改名字不算
         EVENT_OBJECT_NAMECHANGE if object == OBJID_WINDOW.0 && window == unsafe { GetForegroundWindow() } => Event::Title,
         _ => return,

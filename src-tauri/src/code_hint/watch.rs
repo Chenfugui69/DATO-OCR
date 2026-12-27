@@ -232,9 +232,10 @@ impl Watcher {
             }
             Msg::Field(Event::Focus) => {
                 soon(SETTLE);
-                // Windows 上听不到点鼠标，焦点换了就算用户正在用。macOS 不能这样：关树这一下自己就会带来一次通知
+                // Windows 点「下一步」可能只报焦点变化，标题不变。macOS 关树本身就会报焦点变化。
                 if cfg!(windows) {
                     self.fruitless = None;
+                    self.stirred = true;
                 }
             }
             Msg::Field(Event::Title) => {

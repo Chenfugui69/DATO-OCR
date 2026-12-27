@@ -20,8 +20,7 @@ pub enum Event {
     Focus,
     /// 窗口标题变了（多半是换了网页）
     Title,
-    /// 点了一下鼠标：有的程序换了焦点不说（Windows 上听不到，不会来）
-    #[cfg_attr(windows, allow(dead_code))]
+    /// 点击或激活控件，有的程序在这之后才显示输入框
     Click,
 }
 
