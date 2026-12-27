@@ -5,7 +5,7 @@
 
 use crate::otp::recent::Received;
 use crate::platform::fields::{FrontApp, Page};
-use crate::totp::sites::{host_matches, normalize_host};
+use crate::totp::sites::{host_matches, normalize_host, usable_on};
 use crate::totp::Brief;
 
 use super::detect::Verdict;
@@ -200,7 +200,7 @@ pub fn decide(verdict: Verdict, site: &Site, stock: &Stock) -> Option<Offer> {
 
 /// 这一条是不是存着给这里用的
 fn belongs(brief: &Brief, site: &Site) -> bool {
-    let knows = |host: &str| brief.hosts.iter().any(|h| host_matches(host, h));
+    let knows = |host: &str| brief.hosts.iter().any(|h| usable_on(host, h));
     match site {
         // 嵌在别家网页里的：地址栏里那家也得是记过的，不然就当没对上，让用户自己看清楚再说
         Site::Web { host, top } => knows(host) && (related(host, top) || knows(top)),
@@ -308,6 +308,16 @@ mod tests {
         }
         assert!(decide(Verdict::Code, &web("https://gist.github.com/"), &stock) == choices(&[], &[1, 3]));
         assert!(decide(Verdict::No, &web("https://github.com/"), &stock).is_none());
+    }
+
+    /// 刚在 Google 的设置页扫了码，下一步就在那一页填
+    #[test]
+    fn the_setup_page_is_offered_right_after_scanning() {
+        let totp = [brief(2, &["accounts.google.com"], &[]), brief(1, &["accounts.google.com"], &[])];
+        let stock = Stock { received: &[], totp: &totp };
+        assert!(decide(Verdict::TwoFactor, &web("https://myaccount.google.com/two-step-verification/authenticator"), &stock) == choices(&[], &[2, 1]));
+        assert!(decide(Verdict::TwoFactor, &web("https://sites.google.com/view/x"), &stock) == Some(Offer::Unmatched));
+        assert_eq!(usual_place(&totp[0], &web("https://myaccount.google.com/")), None);
     }
 
     /// 长得像的网址一个都不能认

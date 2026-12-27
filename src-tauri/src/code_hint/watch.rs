@@ -48,8 +48,16 @@ const HOVER_IDLE: Duration = Duration::from_millis(500);
 const HOVER_LEAVE: Duration = Duration::from_millis(500);
 /// 树开着，这么久没碰到像样的输入框就关
 const TREE_KEEP: Duration = Duration::from_secs(180);
-/// 连着两次不回话的程序，这么久不再问它
-const REST: Duration = Duration::from_secs(60);
+/// 连着两次不回话的程序，这么久不再问它。别太久：浏览器打开一个重的网页时会忙上一两秒，用户正等着小条
+const REST: Duration = Duration::from_secs(8);
+/// 用户点了、切回来了、换了页，而这一页像是要验证码的：之后这几个时候再各看一眼。
+/// 点「下一步」弹出来的输入框要等动画、等网页去问服务器，第一眼多半还没有；浏览器说焦点换了的那一声也可能漏掉
+const AGAIN: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1200),
+    Duration::from_millis(2500),
+    Duration::from_millis(5000),
+];
 /// 点了叉，这个网站这么久不再弹
 const CLOSED_FOR_MS: i64 = 10 * 60_000;
 /// 刚填完，网页自己会换焦点（六格的一格一格跳），别又弹出来
@@ -102,8 +110,10 @@ struct Watcher {
     rx: Receiver<Msg>,
     /// 什么时候再看一眼焦点在哪
     due: Option<Instant>,
-    /// 树打开之后补查的
+    /// 之后还要补查的：树打开以后、用户点了以后、不回话的程序歇够了以后
     later: Vec<Instant>,
+    /// 用户刚点了、切回来了、换了页：这一页值得看的话，要排上 [`AGAIN`]
+    stirred: bool,
     tree: Option<Tree>,
     /// 开过树、白开了的那一页（程序、标题）：没换页就不再为它开
     fruitless: Option<(i32, String)>,
@@ -147,6 +157,7 @@ impl Watcher {
             rx,
             due: Some(now),
             later: Vec::new(),
+            stirred: true,
             tree: None,
             fruitless: None,
             page: (0, String::new()),
@@ -211,11 +222,13 @@ impl Watcher {
             Msg::Field(Event::Click) => {
                 soon(AFTER_CLICK);
                 self.fruitless = None;
+                self.stirred = true;
             }
             Msg::Field(Event::App) => {
                 soon(SETTLE);
                 self.later.clear();
                 self.fruitless = None;
+                self.stirred = true;
             }
             Msg::Field(Event::Focus) => {
                 soon(SETTLE);
@@ -224,7 +237,10 @@ impl Watcher {
                     self.fruitless = None;
                 }
             }
-            Msg::Field(Event::Title) => soon(SETTLE),
+            Msg::Field(Event::Title) => {
+                soon(SETTLE);
+                self.stirred = true;
+            }
             Msg::Recheck => {
                 soon(Duration::ZERO);
                 // 手里的东西变了：刚才白看了的这一页，现在可能用得上了
@@ -282,7 +298,11 @@ impl Watcher {
         }
         let found = self.focused();
         match found {
-            Some(found) => self.show(found, false),
+            Some(found) => {
+                // 找到了，不用再补查。还在动的由 `show` 自己排下一次
+                self.later.clear();
+                self.show(found, false);
+            }
             None => {
                 self.spent = None;
                 // 鼠标停在上面弹出来的不归焦点管
@@ -306,8 +326,14 @@ impl Watcher {
         // 手里正拿着刚收到的验证码：哪一页都可能是
         let worth = recent::any(super::kinds(&codes))
             || detect::worth_asking(&title, services.iter().map(|b| b.issuer.as_str()));
+        let stirred = std::mem::take(&mut self.stirred);
         if worth {
             self.open_tree(front.pid);
+            if stirred {
+                // 连着点好几下，只留最后一下的；树刚打开时排的那两次在这几次的范围里，不用另外留
+                let now = Instant::now();
+                self.later = AGAIN.iter().map(|after| now + *after).collect();
+            }
         }
         self.hovering = worth && codes.hint_hover;
         if fields::needs_tree(front.pid, &front.id) {
@@ -346,7 +372,11 @@ impl Watcher {
                 *times += 1;
                 if *times >= 2 {
                     *until = Instant::now() + REST;
-                    tracing::debug!(pid, "这个程序不回话，过一会儿再问它");
+                    // 像是要验证码的那一页（树开着）：歇够了自己再看一眼，不等用户再点
+                    if self.tree.is_some() {
+                        self.later.push(*until + SETTLE);
+                    }
+                    tracing::info!("前面的程序不回话，过一会儿再看有没有验证码框");
                 }
                 None
             }

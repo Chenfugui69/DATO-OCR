@@ -5,6 +5,7 @@ use objc2_app_kit::{NSApplication, NSImage};
 use objc2_foundation::{NSData, NSProcessInfo};
 use tauri::{AppHandle, WebviewWindow};
 
+use crate::brand_icon::DEFAULT;
 use crate::brand_ids::VARIANTS;
 
 /// 每款两份：原图给 macOS 13–15；macOS 26 起系统会给包里的图标重新套外形、加高光和阴影，运行时换上去的图
@@ -30,20 +31,24 @@ const IMAGES: [(&[u8], &[u8]); VARIANTS.len()] = [
     variant!("wine"),
 ];
 
-/// 换成第几款；None = 换回包里那款。主线程上调
+/// 换成第几款；None = 默认那款。主线程上调。
+///
+/// 默认那款也要给图，不能传空让系统「用回包里的」：程序坞自己记着这个程序以前的图标，
+/// 从 0.3.5（默认是现在的「原版」）升上来的，传空显示的还是旧的那张
 pub fn apply(_app: &AppHandle, variant: Option<usize>) {
     let Some(mtm) = MainThreadMarker::new() else {
         tracing::warn!("换程序坞图标要在主线程上做，这次没换");
         return;
     };
     let app = NSApplication::sharedApplication(mtm);
-    let image = variant.and_then(|i| IMAGES.get(i)).and_then(|(plain, rendered)| {
+    let index = variant.or_else(|| VARIANTS.iter().position(|id| *id == DEFAULT));
+    let image = index.and_then(|i| IMAGES.get(i)).and_then(|(plain, rendered)| {
         // 用旧 SDK 编出来的程序，在 macOS 26 上问到的是 16（系统跳过了 16–25 这些号）
         let new_look = NSProcessInfo::processInfo().operatingSystemVersion().majorVersion >= 16;
         let data = NSData::with_bytes(if new_look { rendered } else { plain });
         NSImage::initWithData(NSImage::alloc(), &data)
     });
-    // SAFETY: 主线程上；传空就是用回包里的图标
+    // SAFETY: 主线程上；图坏了是空，等于用包里的图标
     unsafe { app.setApplicationIconImage(image.as_deref()) };
 }
 

@@ -37,10 +37,12 @@ pub fn apply(app: &AppHandle) {
     tray::icon_changed(app);
 }
 
-/// Windows 默认款也要为任务栏设置专用图标。托盘图标创建时已经按系统主题选好了。
+/// 默认款也要设：macOS 的程序坞可能还记着旧版的图标，Windows 的任务栏有专用图标。
+/// 托盘图标创建时已经按系统主题选好了。
 pub fn start(app: &AppHandle) {
-    if let Some(variant) = chosen(app) {
-        platform::brand_icon::apply(app, Some(variant));
+    let variant = chosen(app);
+    if cfg!(target_os = "macos") || variant.is_some() {
+        platform::brand_icon::apply(app, variant);
     } else {
         platform::brand_icon::refresh_taskbar(app, None);
     }

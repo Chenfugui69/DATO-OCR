@@ -383,13 +383,14 @@ pub fn any(app: &AppHandle) -> bool {
     recent(app, 1).is_ok_and(|found| !found.is_empty())
 }
 
-/// 能在提示里用的：没删、按时间变的（按次数的点一下少一个，不能自动给）。最近用过的在前。不解密
+/// 能在提示里用的：没删、按时间变的（按次数的点一下少一个，不能自动给）。最近用过的、刚加的在前。不解密
 fn usable(rows: Vec<Account>) -> Vec<Brief> {
     let mut rows: Vec<Account> = rows
         .into_iter()
         .filter(|a| a.deleted_at.is_none() && a.kind == Kind::Totp)
         .collect();
-    rows.sort_by_key(|a| std::cmp::Reverse(a.last_used_at));
+    // 刚加的还没用过，可网站马上就要填它：同一家有好几个账号时，它要排在以前那几个前面
+    rows.sort_by_key(|a| std::cmp::Reverse(a.last_used_at.unwrap_or(0).max(a.created_at)));
     rows.iter().map(|a| Brief::new(a, false)).collect()
 }
 
@@ -910,6 +911,7 @@ mod tests {
     fn hints_use_the_right_ones() {
         let _serial = SERIAL.lock();
         let mut rows = db_with(&[("A", KEY_A, &HERE), ("B", KEY_B, &HERE), ("C", KEY_C, &HERE)]);
+        rows.iter_mut().for_each(|a| a.created_at = 1);
         rows[0].last_used_at = Some(5);
         rows[1].last_used_at = Some(9);
         rows[2].kind = Kind::Hotp;
@@ -917,6 +919,20 @@ mod tests {
         assert_eq!(names, ["B", "A"]);
         rows[1].deleted_at = Some(1);
         assert_eq!(usable(rows).len(), 1);
+    }
+
+    /// 同一家存了两个账号：刚扫进来的排前面；用过旧的那个之后，旧的回到前面
+    #[test]
+    fn the_newest_account_is_offered_first() {
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let mut rows = db_with(&[("旧", secret, &HERE), ("新", "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", &HERE)]);
+        rows.sort_by_key(|a| a.id);
+        let names = |rows: &[Account]| usable(rows.to_vec()).into_iter().map(|b| b.issuer).collect::<Vec<_>>();
+        (rows[0].created_at, rows[0].last_used_at) = (1000, Some(2000));
+        (rows[1].created_at, rows[1].last_used_at) = (3000, None);
+        assert_eq!(names(&rows), ["新", "旧"]);
+        rows[0].last_used_at = Some(4000);
+        assert_eq!(names(&rows), ["旧", "新"]);
     }
 
     #[test]
